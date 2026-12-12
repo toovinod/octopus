@@ -12,8 +12,12 @@ export const GitRpcHandlers = GitRpcs.toLayer(
 			getFileDiff: ({ workspaceId, path, oldPath }) =>
 				git.getFileDiff(workspaceId, path, oldPath).pipe(orInternalError("read the diff of the file")),
 			getGitStatus: ({ workspaceId }) => git.getStatus(workspaceId).pipe(orInternalError("read the git status")),
-			commit: ({ workspaceId, message, paths }) =>
-				git.commit(workspaceId, message, paths).pipe(orInternalError("commit the changes")),
+			listIndexChanges: ({ workspaceId }) =>
+				git.listIndexChanges(workspaceId).pipe(orInternalError("read the staging area")),
+			setFileStaged: ({ workspaceId, path, staged }) =>
+				git.setFileStaged(workspaceId, path, staged).pipe(orInternalError("update the staging area")),
+			commit: ({ workspaceId, message, paths, stagedOnly }) =>
+				git.commit(workspaceId, message, paths, stagedOnly).pipe(orInternalError("commit the changes")),
 			push: ({ workspaceId }) => git.push(workspaceId).pipe(orInternalError("push the branch")),
 			createPullRequest: ({ workspaceId, title, body, draft }) =>
 				git.createPullRequest(workspaceId, { title, body, draft }).pipe(orInternalError("open the pull request")),

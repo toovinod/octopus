@@ -897,3 +897,33 @@ describe("GitService diff never leaves the workspace", () => {
 		expect(result.absolute).toBeNull();
 	});
 });
+
+test("index operations preserve partial work, literal names and unrelated files", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const git = yield* GitService;
+			const { id, path } = yield* createWorkspace(dir);
+			const name = "a*.txt";
+			yield* fs.writeFileString(join(path, name), "one\n");
+			yield* fs.writeFileString(join(path, "abc.txt"), "unrelated\n");
+			yield* git.setFileStaged(id, name, true);
+			yield* fs.writeFileString(join(path, name), "two\n");
+			expect(yield* git.listIndexChanges(id)).toContainEqual({
+				path: name,
+				staged: true,
+				unstaged: true,
+				conflict: false,
+			});
+			expect(yield* Effect.isFailure(git.setFileStaged(id, ".", true))).toBe(true);
+			yield* git.commit(id, "index only", null, true);
+			expect(yield* runGit(path, ["show", "HEAD:" + name])).toBe("one");
+			expect(yield* fs.readFileString(join(path, name))).toBe("two\n");
+			expect(yield* runGit(path, ["status", "--porcelain"])).toContain("?? abc.txt");
+			yield* git.setFileStaged(id, name, true);
+			yield* git.setFileStaged(id, name, false);
+			expect(yield* runGit(path, ["diff", "--cached", "--name-only"])).toBe("");
+			expect(yield* fs.readFileString(join(path, name))).toBe("two\n");
+			expect(yield* Effect.isFailure(git.commit(id, "empty", null, true))).toBe(true);
+		}),
+	));

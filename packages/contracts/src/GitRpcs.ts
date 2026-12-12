@@ -75,12 +75,36 @@ export class GitRpcs extends RpcGroup.make(
 		success: GitStatus,
 		error: Schema.Union([WorkspaceNotFoundError, WorkspaceArchivedError, GitTimeoutError, DaemonInternalError]),
 	}),
-	// paths null commits every change, untracked files included.
+	Rpc.make("listIndexChanges", {
+		payload: { workspaceId: Schema.String },
+		success: Schema.Array(
+			Schema.Struct({
+				path: Schema.String,
+				staged: Schema.Boolean,
+				unstaged: Schema.Boolean,
+				conflict: Schema.Boolean,
+			}),
+		),
+		error: Schema.Union([WorkspaceNotFoundError, WorkspaceArchivedError, GitTimeoutError, DaemonInternalError]),
+	}),
+	Rpc.make("setFileStaged", {
+		payload: { workspaceId: Schema.String, path: Schema.NonEmptyString, staged: Schema.Boolean },
+		error: Schema.Union([
+			CommitFailedError,
+			WorkspaceNotFoundError,
+			WorkspaceArchivedError,
+			GitTimeoutError,
+			DaemonInternalError,
+		]),
+	}),
+	// With stagedOnly, commit the existing index without adding working-tree changes.
+
 	Rpc.make("commit", {
 		payload: {
 			workspaceId: Schema.String,
 			message: Schema.NonEmptyString,
 			paths: Schema.NullOr(Schema.Array(Schema.String)),
+			stagedOnly: Schema.optionalKey(Schema.Boolean),
 		},
 		success: CommitResult,
 		error: Schema.Union([
