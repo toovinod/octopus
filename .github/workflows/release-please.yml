@@ -116,11 +116,13 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          bundle_args=(--ci --bundles app,dmg)
           signing_variables=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID)
           if [ -z "$APPLE_CERTIFICATE" ]; then
             # Tauri treats a set but empty variable as a certificate to import, so unset them all.
             unset "${signing_variables[@]}"
-            echo "::notice::APPLE_CERTIFICATE is not set, so this build is not signed or notarized."
+            bundle_args+=(--config '{"bundle":{"macOS":{"signingIdentity":"-"}}}')
+            echo "::notice::Using an ad hoc signature without Apple notarization."
           else
             for name in "${signing_variables[@]}"; do
               if [ -z "${!name}" ]; then
@@ -132,7 +134,7 @@ jobs:
           bundle_log=$(mktemp)
           trap 'rm -f "$bundle_log"' EXIT
           for attempt in 1 2 3; do
-            if bun run tauri bundle --bundles dmg >"$bundle_log" 2>&1; then
+            if bun run tauri bundle "${bundle_args[@]}" >"$bundle_log" 2>&1; then
               cat "$bundle_log"
               exit 0
             else
@@ -146,6 +148,10 @@ jobs:
             echo "::warning::hdiutil reported a busy resource on attempt $attempt. Retrying the DMG bundle."
             sleep "$((attempt * 5))"
           done
+      - name: Verify packaged macOS signatures, version and architecture
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: bash verify-macos.sh src-tauri/target/release/bundle/dmg/*.dmg
       - name: Sign version-bound macOS update
         if: runner.os == 'macOS' && vars.OCTOPUS_UPDATE_PUBLIC_KEY != ''
         working-directory: apps/desktop

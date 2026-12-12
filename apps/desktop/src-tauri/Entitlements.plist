@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- octopusd is a bun build --compile binary, and its JavaScript engine needs these under the hardened runtime
+	<!-- octopusd is a standalone Bun executable, and its JavaScript engine needs these under the hardened runtime
 	     that notarization requires. See https://bun.com/docs/guides/runtime/codesign-macos-executable.
 	     The main app does not need them, but Tauri signs every binary in the bundle, sidecars included, with this one
 	     file (sign() in tauri-bundler's macos/sign.rs) and has no per-binary setting. Signing octopusd separately would
