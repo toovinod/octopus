@@ -1,4 +1,4 @@
-import { dependencyLayout, mergeRows, taskGraph } from "./taskGraph.ts";
+import { dependencyLayout, reviewQueue, mergeRows, taskGraph } from "./taskGraph.ts";
 import { expect, test } from "bun:test";
 
 test("snapshots discard stale data and replayed updates replace rows once", () => {
@@ -51,4 +51,32 @@ test("cyclic and missing links keep every task inspectable", () => {
 	expect(graph.cyclic).toBe(true);
 	expect(graph.positions.size).toBe(3);
 	expect(graph.edges).toHaveLength(2);
+});
+
+test("review queue separates worktree history, links reviews and excludes read-only or shared work", () => {
+	const base = {
+		id: "work",
+		workspaceId: "root",
+		executionWorkspaceId: "child",
+		status: "completed",
+		isolated: true,
+		checkpoint: null,
+		updatedAt: "now",
+	} as const;
+	const review = { ...base, id: "review", role: "review", sourceTaskId: "work", status: "failed" } as const;
+	const merged = { ...base, id: "merged", worktreeOutcome: "integrated" } as const;
+	expect(
+		reviewQueue([
+			merged,
+			review,
+			{ ...base, role: "research" },
+			{ ...base, executionWorkspaceId: "root" },
+			{ ...base, checkpoint: { sessionId: "s", messageId: "m" } },
+			{ ...base, status: "running" },
+			base,
+		]),
+	).toEqual([
+		{ task: base, reviews: [review] },
+		{ task: merged, reviews: [] },
+	]);
 });

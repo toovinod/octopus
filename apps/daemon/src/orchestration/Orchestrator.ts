@@ -722,7 +722,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					)
 						return yield* rejectTask("Workspace in use.");
 					const result = yield* trees.archive(task.executionWorkspaceId, task.workspaceId);
-					yield* lock.withPermit(Effect.flatMap(store.get(id), (latest) => store.save(latest, {}, "archived", result)));
+					yield* lock.withPermit(
+						Effect.flatMap(store.get(id), (latest) =>
+							store.save(latest, { worktreeOutcome: "archived" }, "archived", result),
+						),
+					);
 					return result;
 				}
 				case "conflicts":
@@ -739,7 +743,19 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							)
 								return yield* rejectTask("Wait for active agents before integrating.");
 						}
-						return yield* trees.integrate(source, task.workspaceId);
+						const result = yield* trees.integrate(source, task.workspaceId);
+						yield* lock.withPermit(
+							Effect.gen(function* () {
+								const latest = yield* store.get(id);
+								if (
+									latest.attempt === task.attempt &&
+									latest.status === "completed" &&
+									latest.executionWorkspaceId === source
+								)
+									yield* store.save(latest, { worktreeOutcome: "integrated" }, "integrated", result);
+							}),
+						);
+						return result;
 					}
 					const paths = new Set(yield* trees.changes(source, task.workspaceId));
 					const overlaps = new Set<string>();

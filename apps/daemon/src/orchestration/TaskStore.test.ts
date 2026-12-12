@@ -100,5 +100,10 @@ test("journal restores missing task and run projections, isolates receipts and c
 			const snapshot = Option.getOrThrow(yield* Stream.runHead(store.watch(workspace.id)));
 			expect(snapshot.tasks).toEqual([finished]);
 			expect(snapshot.events.map((e) => e.kind)).toEqual(["queued", "starting", "failed", "queued", "completed"]);
+			const integrated = yield* store.save(finished, { worktreeOutcome: "integrated" }, "integrated");
+			yield* db.query((client) => client.delete(task).where(eq(task.id, row.id)));
+			yield* store.recover;
+			expect((yield* store.get(row.id)).worktreeOutcome).toBe("integrated");
+			expect((yield* store.save(integrated, { status: "running" })).worktreeOutcome).toBeNull();
 		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 	));

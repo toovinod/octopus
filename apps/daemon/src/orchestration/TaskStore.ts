@@ -157,7 +157,12 @@ export const makeTaskStore = Effect.gen(function* () {
 		deliveries: readonly Delivery[] = [],
 		receipt?: Receipt,
 	) {
-		const state = { ...current, ...patch, updatedAt: yield* nowIso };
+		const state = {
+			...current,
+			...patch,
+			...(current.worktreeOutcome && patch.status && patch.status !== current.status ? { worktreeOutcome: null } : {}),
+			updatedAt: yield* nowIso,
+		};
 		yield* commit([{ state, kind: kind ?? patch.status ?? "updated", detail: detail ?? "" }], deliveries, receipt);
 		return state;
 	});

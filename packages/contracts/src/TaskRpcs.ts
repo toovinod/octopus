@@ -43,6 +43,7 @@ export const TaskInput = Schema.Struct({
 export type TaskInput = typeof TaskInput.Type;
 export const Task = Schema.Struct({
 	...TaskInput.fields,
+	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),
 	id: Schema.String,
