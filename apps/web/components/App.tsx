@@ -63,7 +63,7 @@ const useShortcuts = (toggleNavigation: () => void) =>
 					prompt.click();
 					return;
 				}
-				const field = document.querySelector<HTMLTextAreaElement>("textarea[data-message-composer]");
+				const field = document.querySelector<HTMLTextAreaElement | HTMLInputElement>("[data-message-composer]");
 				if (field && !field.disabled) {
 					event.preventDefault();
 					field.focus();
