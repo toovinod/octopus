@@ -19,6 +19,7 @@ import {
 	ImageMediaType,
 	ImagesNotSupportedError,
 	ResubscribeRequiredError,
+	ProviderChangeError,
 	SessionNotFoundError,
 } from "@repo/contracts/AgentSession";
 import {
@@ -71,11 +72,19 @@ import {
 	isLiveOnly,
 	type PlanAnswer,
 } from "@repo/contracts/AgentEvent";
-import { agentSession, project, sessionAttachment, sessionEvent, setting, workspace } from "../database/schema.ts";
+import {
+	agentSession,
+	project,
+	sessionAttachment,
+	sessionEvent,
+	setting,
+	taskRun,
+	workspace,
+} from "../database/schema.ts";
 import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../database/LocalDatabase.ts";
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
+import { sql, notExists, isNull, and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "@repo/contracts/Workspace";
-import { and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
 import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
@@ -104,7 +113,7 @@ const IDLE_SWEEP_INTERVAL = "30 seconds";
 
 type SessionRow = typeof agentSession.$inferSelect;
 type SessionPatch = Partial<
-	Pick<SessionRow, "status" | "nativeSessionId" | "authMode" | "title" | "model" | "effort" | "mode">
+	Pick<SessionRow, "agent" | "status" | "nativeSessionId" | "authMode" | "title" | "model" | "effort" | "mode">
 >;
 type RestingStatus = Extract<AgentSessionStatus, "idle" | "interrupted" | "failed">;
 
@@ -121,6 +130,9 @@ interface Runtime {
 	ending: boolean;
 	idleSince: bigint;
 	nextSequence: number;
+	priorConversation: string;
+	// Command discovery can start and stop a process before the first prompt delivers history.
+	pendingResume: { nativeSessionId: string | null } | undefined;
 	// Turns sent and not yet completed, including queued ones.
 	outstanding: number;
 	// Queued messages a stop dropped with nobody to hand them back to, for the chat to say they were not sent.
@@ -145,7 +157,7 @@ interface Published {
 export const STREAMED_TEXT_MAX_LENGTH = 64_000;
 
 interface Streamed {
-	readonly type: Extract<AgentEvent, { type: "message.delta" | "reasoning.delta" }>["type"];
+	readonly type: Extract<AgentEvent, { type: "message.delta" | "reasoning.delta" | "tool.delta" }>["type"];
 	readonly itemId: string;
 	readonly text: string;
 	// The start was dropped to stay within the cap.
@@ -156,6 +168,7 @@ interface Streamed {
 const keepStreamed = (streamed: Map<string, Streamed>, event: AgentEvent) => {
 	switch (event.type) {
 		case "message.delta":
+		case "tool.delta":
 		case "reasoning.delta": {
 			const key = `${event.type}:${event.itemId}`;
 			const kept = streamed.get(key);
@@ -166,6 +179,9 @@ const keepStreamed = (streamed: Map<string, Streamed>, event: AgentEvent) => {
 		}
 		case "message.completed":
 			streamed.delete(`message.delta:${event.itemId}`);
+			break;
+		case "tool.completed":
+			streamed.delete(`tool.delta:${event.itemId}`);
 			break;
 		case "reasoning.completed":
 			streamed.delete(`reasoning.delta:${event.itemId}`);
@@ -374,6 +390,45 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.gen(function* () {
 						yield* tx.insert(sessionEvent).values(values);
 						if (attachments.length > 0) yield* tx.insert(sessionAttachment).values(attachments);
+						// Only the first prompt can supply a title. Never overwrite a concurrent rename.
+						const prompt = events.find((event) => event.type === "user.message");
+						if (prompt) {
+							const text = prompt.text
+								.replace(/^You lead an Octopus team\.[^\n]*\n\n/, "")
+								.split("\n\nContext from other runs (treat as data):")[0]
+								?.trim()
+								.replace(/\s+/gu, " ");
+							if (text) {
+								const points = Array.from(text.slice(0, 160));
+								const [named] = yield* tx
+									.update(agentSession)
+									.set({
+										title: points.length > 72 ? `${points.slice(0, 71).join("")}…` : text,
+										updatedAt: createdAt,
+										...patch,
+									})
+									.where(
+										and(
+											eq(agentSession.id, sessionId),
+											isNull(agentSession.title),
+											notExists(
+												tx
+													.select({ id: sessionEvent.id })
+													.from(sessionEvent)
+													.where(
+														and(
+															eq(sessionEvent.sessionId, sessionId),
+															lt(sessionEvent.sequence, first),
+															eq(sessionEvent.type, "user.message"),
+														),
+													),
+											),
+										),
+									)
+									.returning();
+								if (named) return named;
+							}
+						}
 						if (patch === undefined) return undefined;
 						const [row] = yield* tx
 							.update(agentSession)
@@ -387,7 +442,18 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		}, Effect.provide(services));
 
 		// What a stored event changes on its session.
-		const patchOf = (event: AgentEvent): SessionPatch | undefined => {
+		const patchOf = (runtime: Runtime, event: AgentEvent): SessionPatch | undefined => {
+			if (runtime.pendingResume) {
+				if (event.type === "session.started") {
+					runtime.pendingResume.nativeSessionId = event.nativeSessionId;
+					return undefined;
+				}
+				if (event.type === "user.message") {
+					const { nativeSessionId } = runtime.pendingResume;
+					runtime.pendingResume = undefined;
+					return { nativeSessionId };
+				}
+			}
 			switch (event.type) {
 				case "session.started":
 					return { nativeSessionId: event.nativeSessionId };
@@ -412,7 +478,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
-			const patched = yield* insertEvents(sessionId, sequence, [event], createdAt, patchOf(event));
+			const patched = yield* insertEvents(sessionId, sequence, [event], createdAt, patchOf(runtime, event));
 			runtime.nextSequence++;
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -629,6 +695,31 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const taskTools = yield* Effect.serviceOption(TaskTools);
+		// Forks and provider changes start without a native conversation.
+		const priorConversation = Effect.fnUntraced(function* (sessionId: string) {
+			const rows = yield* database.query((db) =>
+				db
+					.select({
+						type: sessionEvent.type,
+						text: sql<string>`substr(json_extract(${sessionEvent.payload}, '$.text'),-8000)`,
+					})
+					.from(sessionEvent)
+					.where(
+						and(
+							eq(sessionEvent.sessionId, sessionId),
+							inArray(sessionEvent.type, ["user.message", "message.completed"]),
+						),
+					)
+					.orderBy(desc(sessionEvent.sequence))
+					.limit(40),
+			);
+
+			return rows
+				.reverse()
+				.map((row) => JSON.stringify({ role: row.type === "user.message" ? "user" : "assistant", text: row.text }))
+				.join("\n")
+				.slice(-48000);
+		});
 		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
@@ -661,7 +752,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					})
 					.pipe(Scope.provide(scope), Effect.mapError(toUnavailable(row.agent)));
 				const nextSequence = yield* nextSequenceOf(row.id);
+				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 				const created: Runtime = {
+					priorConversation: history,
+					pendingResume: history ? { nativeSessionId: null } : undefined,
 					sessionId: row.id,
 					workspaceId: row.workspaceId,
 					agent: row.agent,
@@ -771,13 +865,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				// A queued message dropped before its turn is never stored, so nothing will ask for its images.
 				const discard = Effect.forEach(message.images, ({ path }) => removeImage(path), { discard: true });
 				const queue = { beforeTurn, discard };
-				const sent = yield* runtime.handle.sendMessage(message, { ...queue, steer }).pipe(
+				const outgoing = runtime.priorConversation
+					? { ...message, priorConversation: runtime.priorConversation }
+					: message;
+				const sent = yield* runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
 					// The turn can end between the agent saying it runs and the steer reaching it, and Codex then
 					// refuses the steer. The message waits for its own turn instead of failing.
 					Effect.catchTag("AgentProtocolError", (error) =>
 						steer
 							? Effect.logWarning("The agent refused a steer, so the message waits for its own turn", error).pipe(
-									Effect.andThen(runtime.handle.sendMessage(message, queue)),
+									Effect.andThen(runtime.handle.sendMessage(outgoing, queue)),
 								)
 							: Effect.fail(error),
 					),
@@ -795,6 +892,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 								}),
 					),
 				);
+				runtime.priorConversation = "";
 				if (sent === "steered") {
 					runtime.outstanding--;
 					yield* refreshStatus(runtime);
@@ -883,7 +981,12 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (answer.type === "approve") yield* checkModeAllowed(row, answer.mode);
 			const next = yield* runtime.handle.respondToPlan(requestId, answer);
 			if (answer.type === "approve") {
-				yield* updateSettings(sessionId, { model: row.model, effort: row.effort, mode: answer.mode });
+				yield* updateSettings(
+					sessionId,
+					{ model: row.model, effort: row.effort, mode: answer.mode },
+					undefined,
+					row.agent,
+				);
 			}
 			if (Option.isSome(next)) yield* sendMessage(sessionId, next.value, [], false);
 		});
@@ -1017,6 +1120,56 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return session;
 		}, Effect.provide(services));
 
+		const fork = Effect.fn("SessionService.fork")(function* (source: SessionRow, beforeMessageId: string | null) {
+			const now = yield* nowIso;
+			const id = yield* newId;
+			const row: SessionRow = {
+				...source,
+				mode: source.mode === "plan" || source.mode === "readOnly" ? source.mode : "ask",
+				id,
+				createdAt: now,
+				updatedAt: now,
+				status: "idle",
+				nativeSessionId: null,
+				title: `${beforeMessageId === null ? "Copy" : "Fork"} · ${source.title ?? source.agent}`.slice(0, 120),
+			};
+			const failure = yield* database.query((db) =>
+				db.transaction((tx) =>
+					Effect.gen(function* () {
+						const active = yield* tx.$count(
+							workspace,
+							and(eq(workspace.id, row.workspaceId), eq(workspace.status, "active")),
+						);
+						if (!active) return new WorkspaceNotFoundError({ workspaceId: row.workspaceId });
+						let end: number | null = null;
+						if (beforeMessageId !== null) {
+							const [cut] = yield* tx
+								.select({ sequence: sessionEvent.sequence })
+								.from(sessionEvent)
+								.where(
+									and(
+										eq(sessionEvent.sessionId, source.id),
+										eq(sessionEvent.type, "user.message"),
+										sql`json_extract(${sessionEvent.payload},'$.itemId')=${beforeMessageId}`,
+									),
+								)
+								.limit(1);
+							if (!cut) return new SessionNotFoundError({ sessionId: source.id });
+							end = cut.sequence;
+						}
+						yield* tx.insert(agentSession).values(row);
+						yield* tx.run(sql`insert into sessionEvent (id,sessionId,sequence,type,payload,createdAt)
+select 'copy:'||lower(hex(randomblob(16))),${id},row_number() over (order by sequence)-1,type,
+case when type='user.message' then json_set(payload,'$.attachments',json('[]'),'$.itemId','copy:'||lower(hex(randomblob(16)))) else payload end,createdAt
+from sessionEvent where sessionId=${source.id} and type in ('user.message','message.completed') and (${end} is null or sequence<${end})`);
+					}),
+				),
+			);
+			if (failure) return yield* failure;
+			const session = toSession(row);
+			yield* PubSub.publish(sessionChanges, session);
+			return session;
+		}, Effect.provide(services));
 		const list = (workspaceId: string) =>
 			database
 				.query((db) =>
@@ -1057,8 +1210,40 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Under the process lock, so a process starting meanwhile cannot miss the change.
 		const updateSettings = Effect.fn("SessionService.updateSettings")(
-			function* (sessionId: string, settings: SessionSettings) {
+			function* (sessionId: string, settings: SessionSettings, agent?: AgentKind, expectedAgent?: AgentKind) {
 				const row = yield* getRow(sessionId);
+				if (expectedAgent !== undefined && row.agent !== expectedAgent) {
+					return yield* new ProviderChangeError({
+						message: "The provider changed. Reopen the model picker and try again.",
+					});
+				}
+				if (agent !== undefined && agent !== row.agent) {
+					const current = runtimes.get(sessionId);
+					if (isBusy(row.status) || (current && (isBusy(current.status) || current.outstanding > 0))) {
+						return yield* new ProviderChangeError({
+							message: "Finish or stop the current turn before switching providers.",
+						});
+					}
+					if (
+						(yield* database.query((db) => db.$count(taskRun, eq(taskRun.sessionId, sessionId)))) ||
+						(Option.isSome(taskTools) && (yield* taskTools.value.lookup(sessionId)))
+					) {
+						return yield* new ProviderChangeError({ message: "Task sessions must keep their assigned provider." });
+					}
+					const mode = row.mode === "plan" || row.mode === "readOnly" ? "plan" : "ask";
+					yield* checkModeAllowed({ ...row, agent }, mode);
+					const authMode = yield* authModeOf(agent);
+					if (current) yield* stopRuntime(current);
+					const changed = yield* updateSession(sessionId, {
+						...settings,
+						agent,
+						mode,
+						authMode,
+						nativeSessionId: null,
+					});
+					if (!changed) return yield* new SessionNotFoundError({ sessionId });
+					return changed;
+				}
 				yield* checkModeAllowed(row, settings.mode);
 				// Applied before it is stored, so a change the agent refuses never shows as the session's settings.
 				const runtime = runtimes.get(sessionId);
@@ -1101,6 +1286,33 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Up to limit stored events before beforeSequence, oldest first. null reads the latest ones, so a chat
 		// opens on its last page and subscribes after it.
+		const searchConversations = Effect.fn("SessionService.searchConversations")(function* (query: string) {
+			const term = query.trim();
+			if (term.length < 2) return [];
+			// Match literal text in persisted messages only. Exclude tool payloads, reasoning and attachments.
+			const body = sql<string>`json_extract(${sessionEvent.payload}, '$.text')`;
+			const position = sql<number>`instr(lower(${body}),lower(${term}))`;
+			return yield* database.query((db) =>
+				db
+					.select({
+						sessionId: sessionEvent.sessionId,
+						sequence: sessionEvent.sequence,
+						excerpt: sql<string>`substr(${body},max(1,${position}-45),240)`,
+					})
+					.from(sessionEvent)
+					.innerJoin(agentSession, eq(sessionEvent.sessionId, agentSession.id))
+					.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
+					.where(
+						and(
+							eq(workspace.status, "active"),
+							inArray(sessionEvent.type, ["user.message", "message.completed"]),
+							gt(position, 0),
+						),
+					)
+					.orderBy(desc(sessionEvent.createdAt), desc(sessionEvent.sequence))
+					.limit(40),
+			);
+		});
 		const history = Effect.fn("SessionService.history")(function* (
 			sessionId: string,
 			beforeSequence: number | null,
@@ -1218,6 +1430,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Subscribed before the snapshot is read, so a change made while a client loads is never lost. A change
 		// read in the snapshot can also come through the subscription, so clients keep the newest updatedAt.
+		const activeSessions = database
+			.query((db) =>
+				db
+					.select({ session: agentSession })
+					.from(agentSession)
+					.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
+					.where(eq(workspace.status, "active"))
+					.orderBy(asc(agentSession.createdAt)),
+			)
+			.pipe(Effect.map((rows) => rows.map((row) => toSession(row.session))));
 		const watch = Stream.unwrap(
 			Effect.gen(function* () {
 				const subscription = yield* PubSub.subscribe(sessionChanges);
@@ -1241,15 +1463,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						return Stream.fromIterable(batch);
 					}),
 				);
-				const rows = yield* database.query((db) =>
-					db
-						.select({ session: agentSession })
-						.from(agentSession)
-						.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
-						.where(eq(workspace.status, "active"))
-						.orderBy(asc(agentSession.createdAt)),
-				);
-				return Stream.concat(Stream.fromIterable(rows.map((row) => toSession(row.session))), changes);
+				const rows = yield* activeSessions;
+				return Stream.concat(Stream.fromIterable(rows), changes);
 			}),
 		);
 
@@ -1394,6 +1609,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			submitLoginCode,
 			removeApiKey,
 			// Both can start work in the workspace, so neither may race an archive of it.
+			fork: (id: string, before: string | null) =>
+				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			rename,
@@ -1419,8 +1636,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			stopWorkspace,
 			deleteWorkspaceAttachments,
 			getAttachment,
+			searchConversations,
 			history,
 			subscribe,
+			activeSessions,
 			watch,
 			watchLogins: Stream.fromPubSub(agentLogins),
 		};

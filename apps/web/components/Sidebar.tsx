@@ -1,5 +1,8 @@
 "use client";
+import { workspaceLabel as shortName } from "../lib/workspaceLabel.ts";
 
+import { ordinaryWorkspace } from "../lib/threadNavigation.ts";
+import { ThreadShelf } from "./ThreadShelf.tsx";
 import { useShortcutLabel } from "../lib/shortcutKey.ts";
 import {
 	Sidebar as SidebarRoot,
@@ -35,87 +38,44 @@ import {
 import {
 	ChevronRightIcon,
 	FolderPlusIcon,
-	GitPullRequestIcon,
 	MoreHorizontalIcon,
 	PlusIcon,
 	RotateCcwIcon,
 	SearchIcon,
+	DownloadIcon,
 	SettingsIcon,
 	SquarePenIcon,
 } from "lucide-react";
+import { errorMessage } from "../lib/daemonRuntime.ts";
 import {
-	type AppState,
-	newChat,
+	startFolderThread,
+	toast,
+	startCurrentThread,
 	openDialog,
-	selectSession,
 	selectWorkspace,
-	sessionTitle,
 	unarchiveWorkspace,
 	useAppState,
 } from "../lib/store.ts";
-import type { AgentSession, AgentSessionStatus } from "@repo/contracts/AgentSession";
 import type { Workspace } from "@repo/contracts/Workspace";
 import type { Project } from "@repo/contracts/Project";
 import { Kbd } from "@repo/ui/components/kbd";
-import { StatusDot } from "./StatusDot.tsx";
 import { cn } from "@repo/ui/lib/utils";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Hint } from "./Hint.tsx";
-
-const STATUS_RANK: Record<AgentSessionStatus, number> = {
-	awaitingApproval: 4,
-	failed: 3,
-	running: 2,
-	interrupted: 1,
-	idle: 0,
-};
-
-// A workspace shows the most urgent status of its chats.
-const workspaceStatus = (sessions: ReadonlyArray<AgentSession>) =>
-	sessions.reduce<AgentSessionStatus | null>(
-		(worst, session) => (worst === null || STATUS_RANK[session.status] > STATUS_RANK[worst] ? session.status : worst),
-		null,
-	);
-
-const byCreated = <A extends { readonly createdAt: string }>(a: A, b: A) => a.createdAt.localeCompare(b.createdAt);
-
-const useTree = (projects: AppState["projects"], workspaces: AppState["workspaces"], sessions: AppState["sessions"]) =>
-	useMemo(() => {
-		const sessionsByWorkspace = new Map<string, Array<AgentSession>>();
-		for (const session of Object.values(sessions)) {
-			const list = sessionsByWorkspace.get(session.workspaceId) ?? [];
-			list.push(session);
-			sessionsByWorkspace.set(session.workspaceId, list);
-		}
-		return Object.values(projects)
-			.sort(byCreated)
-			.map((project) => ({
-				project,
-				archived: Object.values(workspaces)
-					.filter((workspace) => workspace.projectId === project.id && workspace.status === "archived")
-					// Most recently archived first: that is usually the one to bring back.
-					.sort((a, b) => (b.archivedAt ?? "").localeCompare(a.archivedAt ?? "")),
-				workspaces: Object.values(workspaces)
-					.filter((workspace) => workspace.projectId === project.id && workspace.status === "active")
-					.sort(byCreated)
-					.map((workspace) => ({
-						workspace,
-						sessions: (sessionsByWorkspace.get(workspace.id) ?? []).sort(byCreated),
-					})),
-			}));
-	}, [projects, workspaces, sessions]);
 
 export const Sidebar = () => {
 	const projects = useAppState((current) => current.projects);
 	const workspaces = useAppState((current) => current.workspaces);
-	const sessions = useAppState((current) => current.sessions);
-	const tree = useTree(projects, workspaces, sessions);
-
+	const folders = Object.values(projects).sort((a, b) => a.name.localeCompare(b.name));
+	const active = Object.values(workspaces).filter((w) => ordinaryWorkspace(w) && w.status === "active");
+	const startThread = (projectId: string) => {
+		void startFolderThread(projectId).catch((failure: unknown) => toast(errorMessage(failure)));
+	};
 	return (
 		<SidebarRoot collapsible="none" className="w-full">
 			<SidebarHeader className="pt-3">
 				<SidebarMenu className="gap-0.5">
-					<SidebarAction icon={<SquarePenIcon />} label="New chat" shortcut="T" onClick={() => void newChat()} />
+					<SidebarAction icon={<SquarePenIcon />} label="New thread" shortcut="T" onClick={startCurrentThread} />
 					<SidebarAction
 						icon={<SearchIcon />}
 						label="Search"
@@ -124,26 +84,42 @@ export const Sidebar = () => {
 					/>
 				</SidebarMenu>
 			</SidebarHeader>
-			<SidebarContent>
-				<SidebarGroup>
-					<SidebarGroupLabel>Projects</SidebarGroupLabel>
-					<Hint label="Add a project">
-						<SidebarGroupAction aria-label="Add a project" onClick={() => openDialog({ kind: "newProject" })}>
-							<FolderPlusIcon />
-						</SidebarGroupAction>
-					</Hint>
-					<SidebarGroupContent>
-						<SidebarMenu className="gap-0.5">
-							{tree.length === 0 ? (
-								<p className="px-2 py-1 text-xs text-muted-foreground">Add a project folder to start.</p>
-							) : (
-								tree.map((node) => <ProjectNode key={node.project.id} {...node} />)
-							)}
-						</SidebarMenu>
-					</SidebarGroupContent>
-				</SidebarGroup>
+			<SidebarContent className="overflow-x-hidden">
+				<ThreadShelf>
+					{(threads) => (
+						<SidebarGroup>
+							<SidebarGroupLabel>Folders</SidebarGroupLabel>
+							<Hint label="Add a project">
+								<SidebarGroupAction aria-label="Add a project" onClick={() => openDialog({ kind: "newProject" })}>
+									<FolderPlusIcon />
+								</SidebarGroupAction>
+							</Hint>
+							<SidebarGroupContent>
+								<SidebarMenu className="gap-0.5">
+									{folders.length === 0 ? (
+										<p className="px-2 py-1 text-xs text-muted-foreground">Add a project folder to start.</p>
+									) : (
+										folders.map((project) => (
+											<ProjectNode
+												startThread={startThread}
+												key={project.id}
+												project={project}
+												workspaces={active.filter((w) => w.projectId === project.id)}
+												archived={Object.values(workspaces).filter(
+													(w) => w.projectId === project.id && w.status === "archived" && ordinaryWorkspace(w),
+												)}
+											>
+												{threads(project.id)}
+											</ProjectNode>
+										))
+									)}
+								</SidebarMenu>
+							</SidebarGroupContent>
+						</SidebarGroup>
+					)}
+				</ThreadShelf>
 			</SidebarContent>
-			<SidebarFooter className="border-t border-sidebar-border">
+			<SidebarFooter className="flex-row items-center border-t border-sidebar-border">
 				<SidebarMenu>
 					<SidebarAction
 						icon={<SettingsIcon />}
@@ -152,6 +128,15 @@ export const Sidebar = () => {
 						onClick={() => openDialog({ kind: "settings", tab: "accounts" })}
 					/>
 				</SidebarMenu>
+				<button
+					type="button"
+					title="Updates"
+					aria-label="Updates"
+					className="rounded-lg p-2 text-muted-foreground hover:bg-accent"
+					onClick={() => openDialog({ kind: "settings", tab: "updates" })}
+				>
+					<DownloadIcon size={15} />
+				</button>
 			</SidebarFooter>
 		</SidebarRoot>
 	);
@@ -179,15 +164,27 @@ const SidebarAction = ({
 
 const ProjectMenuItems = ({
 	project,
+	workspaces,
 	Item,
 	Separator,
 }: {
 	readonly project: Project;
+	readonly workspaces: readonly Workspace[];
 	readonly Item: typeof DropdownMenuItem | typeof ContextMenuItem;
 	readonly Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator;
 }) => (
 	<>
-		<Item onSelect={() => openDialog({ kind: "newWorkspace", projectId: project.id })}>New workspace</Item>
+		<Item onSelect={() => openDialog({ kind: "newWorkspace", projectId: project.id })}>New workspace…</Item>
+		{workspaces.map((w) => (
+			<Item key={w.id} onSelect={() => selectWorkspace(w.id)}>
+				Open {workspaceLabel(w)}
+			</Item>
+		))}
+		{workspaces.map((w) => (
+			<Item key={w.id} onSelect={() => openDialog({ kind: "workspaceSettings", workspaceId: w.id })}>
+				{workspaceLabel(w)} settings…
+			</Item>
+		))}
 		<Separator />
 		<Item variant="destructive" onSelect={() => openDialog({ kind: "removeProject", projectId: project.id })}>
 			Remove from Octopus
@@ -199,9 +196,13 @@ const ProjectNode = ({
 	project,
 	workspaces,
 	archived,
+	startThread,
+	children,
 }: {
 	readonly project: Project;
-	readonly workspaces: ReadonlyArray<{ readonly workspace: Workspace; readonly sessions: ReadonlyArray<AgentSession> }>;
+	readonly workspaces: readonly Workspace[];
+	readonly startThread: (projectId: string) => void;
+	readonly children: React.ReactNode;
 	readonly archived: ReadonlyArray<Workspace>;
 }) => {
 	const [open, setOpen] = useState(true);
@@ -220,15 +221,23 @@ const ProjectNode = ({
 					</SidebarMenuButton>
 				</ContextMenuTrigger>
 				<ContextMenuContent>
-					<ProjectMenuItems project={project} Item={ContextMenuItem} Separator={ContextMenuSeparator} />
+					<ProjectMenuItems
+						workspaces={workspaces}
+						project={project}
+						Item={ContextMenuItem}
+						Separator={ContextMenuSeparator}
+					/>
 				</ContextMenuContent>
 			</ContextMenu>
-			<Hint label="New workspace">
+			<Hint label="New thread">
 				<SidebarMenuAction
 					showOnHover
 					className="right-7"
-					aria-label={`New workspace in ${project.name}`}
-					onClick={() => openDialog({ kind: "newWorkspace", projectId: project.id })}
+					aria-label={`New thread in ${project.name}`}
+					onClick={() => {
+						setOpen(true);
+						startThread(project.id);
+					}}
 				>
 					<PlusIcon />
 				</SidebarMenuAction>
@@ -240,30 +249,26 @@ const ProjectNode = ({
 					</SidebarMenuAction>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="start">
-					<ProjectMenuItems project={project} Item={DropdownMenuItem} Separator={DropdownMenuSeparator} />
+					<ProjectMenuItems
+						workspaces={workspaces}
+						project={project}
+						Item={DropdownMenuItem}
+						Separator={DropdownMenuSeparator}
+					/>
 				</DropdownMenuContent>
 			</DropdownMenu>
 			{open ? (
 				<SidebarMenuSub className="mr-0 gap-0.5 pr-0">
-					{workspaces.length === 0 ? (
-						<SidebarMenuSubItem>
-							<SidebarMenuSubButton asChild size="sm" className="w-full text-muted-foreground">
-								<button type="button" onClick={() => openDialog({ kind: "newWorkspace", projectId: project.id })}>
-									Create a workspace
-								</button>
-							</SidebarMenuSubButton>
-						</SidebarMenuSubItem>
-					) : (
-						workspaces.map((node) => <WorkspaceNode key={node.workspace.id} {...node} />)
-					)}
-					{archived.length === 0 ? null : <ArchivedNode archived={archived} />}
+					{children}
+					{archived.length > 0 && <ArchivedNode archived={archived} />}
 				</SidebarMenuSub>
 			) : null}
 		</SidebarMenuItem>
 	);
 };
 
-const workspaceLabel = (workspace: Workspace) => (workspace.kind === "inPlace" ? "Project folder" : workspace.name);
+const workspaceLabel = (workspace: Workspace) =>
+	workspace.kind === "inPlace" ? "Project folder" : shortName(workspace.name);
 
 // Archived workspaces stay out of the way, collapsed under their project, until one is restored.
 const ArchivedNode = ({ archived }: { readonly archived: ReadonlyArray<Workspace> }) => {
@@ -318,82 +323,6 @@ const ArchivedNode = ({ archived }: { readonly archived: ReadonlyArray<Workspace
 					))}
 				</SidebarMenuSub>
 			) : null}
-		</SidebarMenuSubItem>
-	);
-};
-
-const WorkspaceNode = ({
-	workspace,
-	sessions,
-}: {
-	readonly workspace: Workspace;
-	readonly sessions: ReadonlyArray<AgentSession>;
-}) => {
-	const selected = useAppState((current) => current.selectedWorkspaceId === workspace.id);
-	const attention = useAppState((current) => current.attention);
-	const anyAttention = sessions.find((session) => attention[session.id] !== undefined);
-	const openSettings = () => openDialog({ kind: "workspaceSettings", workspaceId: workspace.id });
-	return (
-		<SidebarMenuSubItem>
-			<ContextMenu>
-				<ContextMenuTrigger asChild>
-					<SidebarMenuSubButton
-						asChild
-						size="sm"
-						isActive={selected}
-						className={cn("w-full pr-7", !selected && "text-muted-foreground")}
-					>
-						<button type="button" onClick={() => selectWorkspace(workspace.id)}>
-							<StatusDot
-								status={workspaceStatus(sessions)}
-								attention={anyAttention === undefined ? undefined : attention[anyAttention.id]}
-							/>
-							{workspace.pullRequestUrl === null ? null : <GitPullRequestIcon className="text-muted-foreground" />}
-							<span>{workspaceLabel(workspace)}</span>
-						</button>
-					</SidebarMenuSubButton>
-				</ContextMenuTrigger>
-				<ContextMenuContent>
-					<ContextMenuItem onSelect={() => void newChat(workspace.id)}>New chat</ContextMenuItem>
-					<ContextMenuItem onSelect={openSettings}>Workspace settings</ContextMenuItem>
-				</ContextMenuContent>
-			</ContextMenu>
-			<Hint label="Workspace settings">
-				<SidebarMenuAction showOnHover className="top-0.5" aria-label="Workspace settings" onClick={openSettings}>
-					<MoreHorizontalIcon />
-				</SidebarMenuAction>
-			</Hint>
-			{selected && sessions.length > 0 ? (
-				<SidebarMenuSub className="mr-0 gap-0.5 pr-0">
-					{sessions.map((session) => (
-						<ChatNode key={session.id} session={session} attention={attention[session.id]} />
-					))}
-				</SidebarMenuSub>
-			) : null}
-		</SidebarMenuSubItem>
-	);
-};
-
-const ChatNode = ({
-	session,
-	attention,
-}: {
-	readonly session: AgentSession;
-	readonly attention: AppState["attention"][string] | undefined;
-}) => {
-	const selected = useAppState((current) => current.selectedSessionId === session.id);
-	return (
-		<SidebarMenuSubItem>
-			<SidebarMenuSubButton
-				asChild
-				size="sm"
-				className={cn("w-full justify-between text-left", selected ? "text-foreground" : "text-muted-foreground")}
-			>
-				<button type="button" onClick={() => selectSession(session.id)}>
-					<span className="min-w-0 flex-1 truncate">{sessionTitle(session)}</span>
-					<StatusDot status={session.status} attention={attention} />
-				</button>
-			</SidebarMenuSubButton>
 		</SidebarMenuSubItem>
 	);
 };

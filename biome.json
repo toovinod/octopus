@@ -27,7 +27,14 @@
 	"linter": {
 		"enabled": true,
 		"rules": {
-			"preset": "recommended"
+			"preset": "recommended",
+			"style": {
+				"noEnum": "error"
+			},
+			"suspicious": {
+				"noExplicitAny": "error",
+				"noTsIgnore": "error"
+			}
 		},
 		"domains": {
 			"next": "recommended",
@@ -46,6 +53,35 @@
 			"json": {
 				"formatter": {
 					"expand": "always"
+				}
+			}
+		},
+		{
+			"includes": ["apps/web/lib/modelCatalog.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noNestedTernary": "error"
+					}
+				}
+			}
+		},
+		{
+			"includes": [
+				"apps/daemon/src/**/*.ts",
+				"packages/contracts/src/**/*.ts",
+				"!**/*.test.ts",
+				"!**/fixtures/**",
+				"!**/testing/**"
+			],
+			"linter": {
+				"rules": {
+					"suspicious": {
+						"noConsole": "error"
+					},
+					"style": {
+						"noProcessEnv": "error"
+					}
 				}
 			}
 		}

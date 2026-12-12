@@ -18,6 +18,7 @@ import {
 	PlanNotFoundError,
 	QuestionNotFoundError,
 	ResubscribeRequiredError,
+	ProviderChangeError,
 	SessionBusyError,
 	SessionNotFoundError,
 } from "./AgentSession.ts";
@@ -77,6 +78,12 @@ export class SessionRpcs extends RpcGroup.make(
 		success: AgentSession,
 		error: Schema.Union([WorkspaceNotFoundError, DaemonInternalError]),
 	}),
+	Rpc.make("forkSession", {
+		payload: { sessionId: Schema.String, beforeMessageId: Schema.NullOr(Schema.String) },
+		success: AgentSession,
+		error: Schema.Union([WorkspaceNotFoundError, SessionNotFoundError, DaemonInternalError]),
+	}),
+	Rpc.make("listActiveSessions", { success: Schema.Array(AgentSession), error: DaemonInternalError }),
 	Rpc.make("listSessions", {
 		payload: { workspaceId: Schema.String },
 		success: Schema.Array(AgentSession),
@@ -91,12 +98,14 @@ export class SessionRpcs extends RpcGroup.make(
 	Rpc.make("updateSessionSettings", {
 		payload: {
 			sessionId: Schema.String,
+			expectedAgent: Schema.optional(AgentKind),
+			agent: Schema.optional(AgentKind),
 			model: Schema.String,
 			effort: Schema.NullOr(Schema.String),
 			mode: AgentMode,
 		},
 		success: AgentSession,
-		error: Schema.Union([SessionNotFoundError, ModeNotAllowedError, DaemonInternalError]),
+		error: Schema.Union([SessionNotFoundError, ProviderChangeError, ModeNotAllowedError, DaemonInternalError]),
 	}),
 	// steer sends the text into the running turn when the agent supports it, otherwise it queues.
 	Rpc.make("sendMessage", {
@@ -162,6 +171,7 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			SessionNotFoundError,
 			PlanNotFoundError,
+			ProviderChangeError,
 			ModeNotAllowedError,
 			SessionBusyError,
 			AgentUnavailableError,
@@ -185,6 +195,11 @@ export class SessionRpcs extends RpcGroup.make(
 	Rpc.make("stopSession", {
 		payload: { sessionId: Schema.String },
 		error: Schema.Union([SessionNotFoundError, DaemonInternalError]),
+	}),
+	Rpc.make("searchConversations", {
+		payload: { query: Schema.String.check(Schema.isMaxLength(160)) },
+		success: Schema.Array(Schema.Struct({ sessionId: Schema.String, sequence: Schema.Int, excerpt: Schema.String })),
+		error: DaemonInternalError,
 	}),
 	// Up to limit stored events before beforeSequence, oldest first. null reads the latest page. A chat opens on
 	// that page, subscribes after its last event, and loads older pages as the user scrolls up.

@@ -6,7 +6,8 @@
 	"scripts": {
 		"dev": "turbo run build --filter=daemon --output-logs=errors-only && tauri dev",
 		"build": "tauri build --no-bundle",
-		"tauri": "tauri"
+		"tauri": "tauri",
+		"package:local": "turbo run build --filter=daemon --filter=web && tauri build --bundles app && bash local-macos.sh"
 	},
 	"devDependencies": {
 		"@tauri-apps/cli": "2.12.4"

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+	GitForkIcon,
 	BrainIcon,
 	CheckIcon,
 	ChevronRightIcon,
@@ -24,6 +25,7 @@ import type {
 	ToolCall,
 } from "@repo/contracts/AgentEvent";
 import {
+	copyThread,
 	answerQuestion,
 	openDialog,
 	openWorkspaceFile,
@@ -40,7 +42,7 @@ import type { ChatItem } from "../lib/chatReducer.ts";
 import { callDaemon } from "../lib/daemonRuntime.ts";
 import { logWarning } from "../lib/logWarning.ts";
 import { rememberToggle, toggledRow } from "../lib/rowToggles.ts";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ExternalLink } from "./ExternalLink.tsx";
 import { Predicate } from "effect";
 import { Button } from "@repo/ui/components/button";
@@ -62,58 +64,102 @@ const OUTCOME_LABELS: Record<ApprovalOutcome, string> = {
 };
 
 // One entry of the chat timeline. Memoized: during streaming only the growing message re-renders.
-export const ChatItemView = memo(({ item, sessionId }: { readonly item: ChatItem; readonly sessionId: string }) => {
-	switch (item.kind) {
-		case "user":
-			return (
-				<div className="group flex flex-col items-end gap-1.5">
-					{item.attachments.length === 0 ? null : (
-						<div className="flex flex-wrap justify-end gap-1.5">
-							{item.attachments.map((attachment) => (
-								<Attachment key={attachment.id} sessionId={sessionId} attachmentId={attachment.id} />
-							))}
+export const ChatItemView = memo(
+	({
+		item,
+		sessionId,
+		expandReasoning,
+		teamLead,
+	}: {
+		readonly expandReasoning: boolean;
+		readonly teamLead: boolean;
+		readonly item: ChatItem;
+		readonly sessionId: string;
+	}) => {
+		switch (item.kind) {
+			case "user": {
+				const intro = teamLead
+					? item.text.match(/^You lead an Octopus team\. Use delegate_task [^\n]+\n\n(?=\S)/)?.[0]
+					: undefined;
+				const prompt = intro ? item.text.slice(intro.length) : item.text;
+				return (
+					<div className="group flex flex-col items-end gap-1.5">
+						{item.attachments.length === 0 ? null : (
+							<div className="flex flex-wrap justify-end gap-1.5">
+								{item.attachments.map((attachment) => (
+									<Attachment key={attachment.id} sessionId={sessionId} attachmentId={attachment.id} />
+								))}
+							</div>
+						)}
+						{intro && (
+							<details className="max-w-[85%] text-xs text-muted-foreground">
+								<summary className="cursor-pointer text-right">Team instructions</summary>
+								<p className="mt-2">{intro}</p>
+							</details>
+						)}
+						{prompt === "" ? null : (
+							<div className="max-w-[85%] rounded-xl bg-muted px-3 py-2 whitespace-pre-wrap">{prompt}</div>
+						)}
+						<div className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+							<Button
+								variant="ghost"
+								size="xs"
+								title="Copy earlier text and edit this prompt in a new thread"
+								onClick={() => void copyThread(sessionId, { messageId: item.messageId, text: prompt })}
+							>
+								<GitForkIcon />
+								Fork here
+							</Button>
+							{!item.messageId.startsWith("copy:") && (
+								<Button
+									variant="ghost"
+									size="xs"
+									className="text-muted-foreground "
+									onClick={() => openDialog({ kind: "revert", sessionId, messageId: item.messageId })}
+								>
+									<Undo2Icon />
+									Revert to here
+								</Button>
+							)}
 						</div>
-					)}
-					{item.text === "" ? null : (
-						<div className="max-w-[85%] rounded-xl bg-muted px-3 py-2 whitespace-pre-wrap">{item.text}</div>
-					)}
-					<Button
-						variant="ghost"
-						size="xs"
-						className="text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-						onClick={() => openDialog({ kind: "revert", sessionId, messageId: item.messageId })}
+					</div>
+				);
+			}
+			case "assistant":
+				return <AssistantMessage text={item.text} streaming={item.streaming} />;
+			case "reasoning":
+				return (
+					<ThinkingBlock
+						expanded={expandReasoning}
+						key={String(expandReasoning)}
+						rowKey={`${sessionId}:${item.key}:${expandReasoning}`}
+						text={item.text}
+						streaming={item.streaming}
+					/>
+				);
+			case "tool":
+				return <ToolCard rowKey={`${sessionId}:${item.key}`} item={item} />;
+			case "approval":
+				return <ApprovalCard item={item} sessionId={sessionId} />;
+			case "plan":
+				return <PlanCard item={item} sessionId={sessionId} />;
+			case "question":
+				return <QuestionCard item={item} sessionId={sessionId} />;
+			case "notice":
+				return (
+					<div
+						className={cn(
+							"flex items-center gap-2 text-xs",
+							item.tone === "error" ? "text-destructive" : "text-attention",
+						)}
 					>
-						<Undo2Icon />
-						Revert to here
-					</Button>
-				</div>
-			);
-		case "assistant":
-			return <AssistantMessage text={item.text} streaming={item.streaming} />;
-		case "reasoning":
-			return <ThinkingBlock rowKey={`${sessionId}:${item.key}`} text={item.text} streaming={item.streaming} />;
-		case "tool":
-			return <ToolCard rowKey={`${sessionId}:${item.key}`} item={item} />;
-		case "approval":
-			return <ApprovalCard item={item} sessionId={sessionId} />;
-		case "plan":
-			return <PlanCard item={item} sessionId={sessionId} />;
-		case "question":
-			return <QuestionCard item={item} sessionId={sessionId} />;
-		case "notice":
-			return (
-				<div
-					className={cn(
-						"flex items-center gap-2 text-xs",
-						item.tone === "error" ? "text-destructive" : "text-attention",
-					)}
-				>
-					<TriangleAlertIcon className="size-3.5 shrink-0" />
-					<span>{item.text}</span>
-				</div>
-			);
-	}
-});
+						<TriangleAlertIcon className="size-3.5 shrink-0" />
+						<span>{item.text}</span>
+					</div>
+				);
+		}
+	},
+);
 
 // Fenced code arrives as <pre><code class="language-x">, with the text as the code element's children.
 const fencedCode = (node: ExtraProps["node"]) => {
@@ -168,14 +214,14 @@ const MarkdownLink = ({
 
 // Shows the plain code at once, then the highlighted version when Shiki has loaded and finished.
 const CodeBlock = ({ code, language }: { readonly code: string; readonly language: string }) => {
-	const [html, setHtml] = useState<string | null>(null);
+	const [result, setResult] = useState<{ code: string; language: string; html: string } | null>(null);
 	useEffect(() => {
 		let live = true;
 		import("../lib/highlightCode.ts")
 			.then(({ highlightCode }) => highlightCode(code, language))
 			.then(
 				(highlighted) => {
-					if (live) setHtml(highlighted);
+					if (live) setResult({ code, language, html: highlighted });
 				},
 				// Plain code is the fallback, and it is already on screen.
 				(error: unknown) => logWarning("Code highlighting failed, showing plain code", error),
@@ -184,14 +230,14 @@ const CodeBlock = ({ code, language }: { readonly code: string; readonly languag
 			live = false;
 		};
 	}, [code, language]);
-	return html === null ? (
+	return result?.code !== code || result.language !== language ? (
 		<pre>
 			<code>{code}</code>
 		</pre>
 	) : (
 		// Shiki escapes the code it renders, so its HTML holds no markup from the agent.
 		// biome-ignore lint/security/noDangerouslySetInnerHtml: Shiki output, see above.
-		<div dangerouslySetInnerHTML={{ __html: html }} />
+		<div dangerouslySetInnerHTML={{ __html: result.html }} />
 	);
 };
 
@@ -206,7 +252,7 @@ const PROSE =
 
 // How often a streaming message is parsed again. Parsing the whole message on every frame is the slowest part
 // of streaming a long reply.
-const STREAMING_RENDER_MS = 150;
+const STREAMING_RENDER_MS = 60;
 
 const useThrottledText = (text: string) => {
 	const [shown, setShown] = useState(text);
@@ -227,7 +273,14 @@ const useThrottledText = (text: string) => {
 const AssistantMessage = ({ text, streaming }: { readonly text: string; readonly streaming: boolean }) => {
 	const throttled = useThrottledText(text);
 	return (
-		<div className={cn(PROSE, "text-foreground")}>
+		<div
+			aria-busy={streaming}
+			className={cn(
+				PROSE,
+				"text-foreground",
+				streaming && "after:inline-block after:h-3 after:w-1.5 after:animate-pulse after:rounded-sm after:bg-running",
+			)}
+		>
 			<MarkdownText text={streaming ? throttled : text} />
 		</div>
 	);
@@ -244,17 +297,18 @@ const useRowOpen = (rowKey: string, byDefault: boolean) => {
 	return [open, toggle] as const;
 };
 
-// Collapsed by default: the thinking is there for whoever wants it, and the reply stays the focus.
 const ThinkingBlock = ({
+	expanded,
 	rowKey,
 	text,
 	streaming,
 }: {
+	readonly expanded: boolean;
 	readonly rowKey: string;
 	readonly text: string;
 	readonly streaming: boolean;
 }) => {
-	const [open, toggle] = useRowOpen(rowKey, false);
+	const [open, toggle] = useRowOpen(rowKey, expanded);
 	const throttled = useThrottledText(text);
 	return (
 		<div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
@@ -265,7 +319,7 @@ const ThinkingBlock = ({
 				aria-expanded={open}
 			>
 				<BrainIcon className="size-3.5 shrink-0" />
-				<span className={cn(streaming && "animate-pulse")}>Thinking</span>
+				<span className={cn(streaming && "animate-pulse")}>{streaming ? "Thinking…" : "Reasoning summary"}</span>
 				<ChevronRightIcon className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} />
 			</button>
 			{open ? (
@@ -360,6 +414,26 @@ const TOOL_ICONS = {
 	other: WrenchIcon,
 } as const;
 
+const ToolOutput = ({ text, running }: { text: string; running: boolean }) => {
+	const ref = useRef<HTMLPreElement>(null);
+	const follow = useRef(running);
+	useLayoutEffect(() => {
+		const node = ref.current;
+		if (node && follow.current) node.scrollTop = node.scrollHeight;
+	});
+	return (
+		<pre
+			ref={ref}
+			onScroll={({ currentTarget: node }) => {
+				follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 16;
+			}}
+			className="max-h-64 overflow-auto border-t border-border px-2.5 py-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere text-muted-foreground"
+		>
+			{text}
+		</pre>
+	);
+};
+
 const ToolCard = ({
 	rowKey,
 	item,
@@ -367,23 +441,26 @@ const ToolCard = ({
 	readonly rowKey: string;
 	readonly item: Extract<ChatItem, { kind: "tool" }>;
 }) => {
-	const [open, toggle] = useRowOpen(rowKey, item.status === "failed");
+	const [open, toggle] = useRowOpen(rowKey, item.status === "failed" || item.status === "running");
 	const Icon = TOOL_ICONS[item.tool.kind];
 	const detail =
-		item.tool.kind === "fileChange" ? item.tool.changes.map((change) => change.diff).join("\n") : item.output;
+		item.tool.kind === "fileChange" && !item.output
+			? item.tool.changes.map((change) => change.diff).join("\n")
+			: item.output;
 	return (
 		<div className="rounded-lg border border-border bg-card">
 			<button
 				type="button"
 				onClick={toggle}
-				disabled={detail === null || detail === ""}
+				disabled={!detail}
+				title={toolTitle(item.tool)}
 				className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs"
-				aria-expanded={open}
+				aria-expanded={open && !!detail}
 			>
 				<Icon className="size-3.5 shrink-0 text-muted-foreground" />
 				<span className="min-w-0 flex-1 truncate font-mono">{toolTitle(item.tool)}</span>
 				{item.status === "running" ? (
-					<LoaderIcon className="size-3.5 shrink-0 animate-spin text-running" />
+					<LoaderIcon aria-label="Running" className="size-3.5 shrink-0 animate-spin text-running" />
 				) : item.status === "completed" ? (
 					<CheckIcon className="size-3.5 shrink-0 text-success" />
 				) : (
@@ -398,11 +475,7 @@ const ToolCard = ({
 					/>
 				)}
 			</button>
-			{open && detail !== null ? (
-				<pre className="max-h-64 overflow-auto border-t border-border px-2.5 py-2 font-mono text-xs whitespace-pre-wrap text-muted-foreground">
-					{detail}
-				</pre>
-			) : null}
+			{open && detail ? <ToolOutput text={detail} running={item.status === "running"} /> : null}
 		</div>
 	);
 };

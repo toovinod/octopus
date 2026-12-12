@@ -1,4 +1,5 @@
 "use client";
+import { timeFrame } from "../lib/responsiveness.ts";
 
 import { ArrowUpIcon, ChevronDownIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
 import {
@@ -39,6 +40,7 @@ import {
 import { modeLabels, nextMode, orderedModes } from "../lib/agentModes.ts";
 import { type Suggestion, SuggestionList, suggestionOptionId, useSuggestions } from "./ComposerSuggestions.tsx";
 import { insertSuggestion, tokenAt } from "../lib/composerSuggestions.ts";
+import { ModelPicker } from "./ModelPicker.tsx";
 import { Hint } from "./Hint.tsx";
 import { Button } from "@repo/ui/components/button";
 import { cn } from "@repo/ui/lib/utils";
@@ -72,6 +74,7 @@ export const Composer = memo(
 		const model = agent?.models.find((item) => item.id === session.model);
 		const busy = session.status === "running" || session.status === "awaitingApproval";
 		const steer = busy && agent?.capabilities.steerWhileRunning === true;
+		const { sendShortcut, spellCheck } = useAppState((s) => s.settings);
 		const failedSends = useAppState((current) => failedSendsOf(current, session.id));
 		const queued = useAppState((current) => queuedOf(current, session.id));
 		const [caret, setCaret] = useState(0);
@@ -90,7 +93,10 @@ export const Composer = memo(
 		}, [token?.start, token?.query]);
 
 		useEffect(() => {
-			textRef.current?.focus();
+			const field = textRef.current;
+			field?.setAttribute("writingsuggestions", "false");
+			// Focusing a blank editor on mount summons the macOS writing overlay.
+			// Leave focus with navigation until the user explicitly starts editing.
 		}, []);
 
 		const addFiles = async (files: ReadonlyArray<File>) => {
@@ -148,7 +154,7 @@ export const Composer = memo(
 				{/* biome-ignore lint/a11y/noStaticElementInteractions: dropping images is an extra way in, the + button is the accessible one. */}
 				<div
 					className={cn(
-						"relative flex flex-col rounded-xl border border-border bg-card transition-colors focus-within:border-input",
+						"relative flex flex-col rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/10",
 						dragging && "border-running",
 					)}
 					onDragOver={(event) => {
@@ -192,6 +198,11 @@ export const Composer = memo(
 					)}
 					<Textarea
 						ref={textRef}
+						data-message-composer=""
+						autoComplete="off"
+						spellCheck={spellCheck}
+						autoCorrect="off"
+						autoCapitalize="off"
 						rows={1}
 						role="combobox"
 						aria-label="Message"
@@ -201,9 +212,14 @@ export const Composer = memo(
 						aria-activedescendant={suggestions.length > 0 ? suggestionOptionId(suggestionsId, shown) : undefined}
 						value={draft.text}
 						placeholder={
-							busy ? (steer ? "Steer the agent" : "Queue a message for when the turn ends") : "Ask for a change"
+							busy
+								? steer
+									? "Steer the agent"
+									: "Queue a message for when the turn ends"
+								: "Ask Octopus, @mention a file, or type / for commands"
 						}
 						onChange={(event) => {
+							timeFrame("Composer input");
 							// Never in a transition: a controlled field that updates late drops keys and moves the caret.
 							const text = event.target.value;
 							setDraft((current) => ({ ...current, text }));
@@ -221,8 +237,9 @@ export const Composer = memo(
 							}
 						}}
 						onKeyDown={(event) => {
+							if (event.nativeEvent.isComposing) return;
 							const picked = suggestions[shown];
-							if (picked !== undefined && token !== null && !event.nativeEvent.isComposing) {
+							if (picked !== undefined && token !== null) {
 								const move = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
 								if (move !== 0) {
 									event.preventDefault();
@@ -240,7 +257,16 @@ export const Composer = memo(
 									return;
 								}
 							}
-							if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+							if (event.key === "Escape") {
+								event.preventDefault();
+								event.currentTarget.blur();
+								return;
+							}
+							if (
+								event.key === "Enter" &&
+								!event.shiftKey &&
+								(sendShortcut === "enter" || event.metaKey || event.ctrlKey)
+							) {
 								event.preventDefault();
 								send();
 							}
@@ -249,9 +275,9 @@ export const Composer = memo(
 								void updateSessionSettings(session.id, { mode: nextMode(agent.capabilities.modes, session.mode) });
 							}
 						}}
-						className="max-h-60 min-h-11 resize-none rounded-none border-0 bg-transparent px-3.5 pt-3 pb-1 shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0 md:text-sm dark:bg-transparent"
+						className="max-h-60 min-h-14 resize-none rounded-none border-0 bg-transparent px-3.5 pt-3 pb-1 shadow-none placeholder:text-muted-foreground focus-visible:ring-0 md:text-sm dark:bg-transparent"
 					/>
-					<div className="flex items-center gap-1 px-2 pb-2">
+					<div className="flex flex-wrap items-center gap-1 px-2 pb-2">
 						<Hint label={model?.supportsImages === false ? "This model cannot read images" : "Attach images"}>
 							<Button
 								variant="ghost"
@@ -411,71 +437,6 @@ const ModePicker = ({ session, agent }: { readonly session: AgentSession; readon
 					</DialogFooter>
 				</DialogContent>
 			</Dialog>
-		</>
-	);
-};
-
-const ModelPicker = ({ session, agent }: { readonly session: AgentSession; readonly agent: AgentInfo | undefined }) => {
-	const model = agent?.models.find((item) => item.id === session.model);
-	return (
-		<>
-			<DropdownMenu>
-				<DropdownMenuTrigger asChild>
-					<Button variant="ghost" size="xs" className="text-muted-foreground">
-						{model?.label ?? session.model}
-						<ChevronDownIcon />
-					</Button>
-				</DropdownMenuTrigger>
-				<DropdownMenuContent align="start" className="w-64">
-					<DropdownMenuLabel className="text-xs text-muted-foreground">
-						{agent?.kind === "codex" ? "Codex" : "Claude"} model, from the next turn
-					</DropdownMenuLabel>
-					<DropdownMenuRadioGroup
-						value={session.model}
-						onValueChange={(id) => {
-							const next = agent?.models.find((item) => item.id === id);
-							if (next !== undefined) {
-								void updateSessionSettings(session.id, { model: next.id, effort: next.defaultEffort });
-							}
-						}}
-					>
-						{agent?.models.map((item) => (
-							<DropdownMenuRadioItem key={item.id} value={item.id}>
-								<div className="flex flex-col">
-									<span>{item.label}</span>
-									<span className="text-xs text-muted-foreground">{item.description}</span>
-								</div>
-							</DropdownMenuRadioItem>
-						))}
-					</DropdownMenuRadioGroup>
-				</DropdownMenuContent>
-			</DropdownMenu>
-			{model === undefined || model.efforts.length === 0 ? null : (
-				<DropdownMenu>
-					<DropdownMenuTrigger asChild>
-						<Button variant="ghost" size="xs" className="text-muted-foreground capitalize">
-							{session.effort ?? model.defaultEffort ?? "Effort"}
-							<ChevronDownIcon />
-						</Button>
-					</DropdownMenuTrigger>
-					<DropdownMenuContent align="start">
-						<DropdownMenuLabel className="text-xs text-muted-foreground">Reasoning effort</DropdownMenuLabel>
-						<DropdownMenuRadioGroup
-							value={session.effort ?? model.defaultEffort ?? ""}
-							onValueChange={(effort) => {
-								const picked = model.efforts.find((item) => item === effort);
-								if (picked !== undefined) void updateSessionSettings(session.id, { effort: picked });
-							}}
-						>
-							{model.efforts.map((effort) => (
-								<DropdownMenuRadioItem key={effort} value={effort} className="capitalize">
-									{effort}
-								</DropdownMenuRadioItem>
-							))}
-						</DropdownMenuRadioGroup>
-					</DropdownMenuContent>
-				</DropdownMenu>
-			)}
 		</>
 	);
 };

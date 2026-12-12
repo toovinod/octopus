@@ -186,6 +186,9 @@ describe("CodexAdapter", () => {
 			),
 		);
 		expect(events.at(-1)).toEqual({ type: "turn.completed", turnId: "turn-1", result: { status: "completed" } });
+		expect(events.filter((event) => event.type === "tool.delta")).toEqual(
+			Array.from({ length: 4 }, () => ({ type: "tool.delta", itemId: "cmd-1", text: "." })),
+		);
 	});
 
 	test("skips messages it cannot read, answers such a request with an error, and keeps the session", async () => {
@@ -349,6 +352,17 @@ describe("CodexAdapter", () => {
 		expect(events).toContainEqual({ type: "session.started", nativeSessionId: "thread-new" });
 		expect(events.find((event) => event.type === "error")).toMatchObject({ willRetry: false });
 		expect(events.at(-1)).toMatchObject({ type: "turn.completed", result: { status: "completed" } });
+	});
+
+	test("streams MCP progress and retains only text from the result", async () => {
+		const events = await runSession((handle) =>
+			Effect.gen(function* () {
+				yield* handle.sendMessage(userMessage("mcp progress"));
+				return yield* takeUntil(handle, "turn.completed");
+			}),
+		);
+		expect(events).toContainEqual({ type: "tool.delta", itemId: "tool-1", text: "Searching\n" });
+		expect(events.find((event) => event.type === "tool.completed")).toMatchObject({ output: "Found" });
 	});
 
 	test("cuts huge diffs, each and per event, with a marker", async () => {

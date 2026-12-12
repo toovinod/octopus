@@ -1,0 +1,2 @@
+CREATE INDEX `taskParentLookup` ON `task` (json_extract("state", '$.parentId'),`id`);--> statement-breakpoint
+CREATE INDEX `taskActiveSessionLookup` ON `task` (json_extract("state", '$.sessionId')) WHERE "task"."status" in ('starting','running','awaitingApproval');

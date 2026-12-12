@@ -13,59 +13,188 @@ import {
 	useAppState,
 } from "../lib/store.ts";
 import type { AgentAvailability, AgentInfo } from "@repo/contracts/AgentSession";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
+import { Tabs, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
 import type { Settings } from "../lib/settings.ts";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@repo/ui/components/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@repo/ui/components/dialog";
 import { openExternal, playChime } from "../lib/desktop.ts";
 import { Switch } from "@repo/ui/components/switch";
 import { Button } from "@repo/ui/components/button";
 import { Input } from "@repo/ui/components/input";
 import { Label } from "@repo/ui/components/label";
+import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
 import { useState } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
-const SETTINGS_TABS = ["accounts", "appearance", "notifications"] as const;
-type SettingsTab = (typeof SETTINGS_TABS)[number];
-const isSettingsTab = (value: string): value is SettingsTab => SETTINGS_TABS.some((tab) => tab === value);
+import { Responsiveness } from "./Responsiveness.tsx";
+import { Activity } from "lucide-react";
+import { Updates } from "./Updates.tsx";
+import { Download, Bell, MessagesSquare, Palette, PanelsTopLeft, Search, TerminalSquare, Workflow } from "lucide-react";
+
+const sections = [
+	["accounts", "Providers", Workflow, "accounts claude codex subscription sign in login api key"],
+	["appearance", "Appearance", Palette, "theme dark light palette colors text size font"],
+	[
+		"chat",
+		"Chat",
+		MessagesSquare,
+		"composer send shortcut enter spelling keyboard reasoning thinking summary lead subagent",
+	],
+	["notifications", "Notifications", Bell, "alerts desktop sound chime"],
+	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
+	["terminal", "Terminal", TerminalSquare, "shell font size cursor blink"],
+	["performance", "Performance", Activity, "latency metrics diagnostics timings speed startup login shell environment"],
+	["updates", "Updates", Download, "about version install release maintenance"],
+] as const;
+type Section = (typeof sections)[number][0];
 
 export const SettingsDialog = () => {
-	const dialog = useAppState((current) => current.dialog);
-	const open = dialog?.kind === "settings";
+	const dialog = useAppState((s) => s.dialog);
 	return (
-		<Dialog open={open} onOpenChange={(next) => !next && openDialog(null)}>
-			{dialog?.kind === "settings" ? (
-				<DialogContent className="flex h-[32rem] flex-col sm:max-w-xl">
-					<DialogHeader>
-						<DialogTitle>Settings</DialogTitle>
-					</DialogHeader>
-					<Tabs
-						value={dialog.tab}
-						onValueChange={(tab) => {
-							if (isSettingsTab(tab)) openDialog({ kind: "settings", tab });
-						}}
-						className="min-h-0 flex-1 gap-3"
-					>
-						<TabsList>
-							<TabsTrigger value="accounts">Accounts</TabsTrigger>
-							<TabsTrigger value="appearance">Appearance</TabsTrigger>
-							<TabsTrigger value="notifications">Notifications</TabsTrigger>
-						</TabsList>
-						<TabsContent value="accounts" className="overflow-y-auto">
-							<Accounts />
-						</TabsContent>
-						<TabsContent value="appearance">
-							<Appearance />
-						</TabsContent>
-						<TabsContent value="notifications">
-							<Notifications />
-						</TabsContent>
-					</Tabs>
-				</DialogContent>
-			) : null}
+		<Dialog open={dialog?.kind === "settings"} onOpenChange={(next) => !next && openDialog(null)}>
+			{dialog?.kind === "settings" && <Preferences tab={dialog.tab} />}
 		</Dialog>
 	);
 };
+
+function Preferences({ tab }: { tab: Section }) {
+	const [query, setQuery] = useState("");
+	const matches = sections.filter(([, label, , keywords]) =>
+		query
+			.trim()
+			.toLowerCase()
+			.split(/\s+/)
+			.every((word) => `${label} ${keywords}`.toLowerCase().includes(word)),
+	);
+	const section = matches.find(([id]) => id === tab) ?? matches[0];
+	return (
+		<DialogContent className="flex h-[min(42rem,90vh)] gap-0 overflow-hidden p-0 sm:max-w-4xl">
+			<aside className="flex w-[28%] max-w-56 shrink-0 flex-col gap-4 border-r bg-muted/35 p-3">
+				<DialogTitle className="px-2 pt-2 text-base">Settings</DialogTitle>
+				<DialogDescription className="sr-only">
+					Search preferences and manage providers for this device.
+				</DialogDescription>
+				<div className="relative">
+					<Search className="absolute top-2.5 left-2.5 size-4 text-muted-foreground" />
+					<Input
+						type="search"
+						aria-label="Search settings"
+						placeholder="Search settings"
+						className="pl-8"
+						value={query}
+						onChange={(e) => setQuery(e.target.value)}
+					/>
+				</div>
+				<nav aria-label="Settings categories" className="flex flex-col gap-1 overflow-y-auto">
+					{matches.map(([id, label, Icon]) => (
+						<button
+							type="button"
+							key={id}
+							aria-current={section?.[0] === id ? "page" : undefined}
+							onClick={() => openDialog({ kind: "settings", tab: id })}
+							className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-muted-foreground hover:bg-muted aria-[current=page]:bg-accent aria-[current=page]:text-foreground"
+						>
+							<Icon className="size-4" strokeWidth={1.6} />
+							{label}
+						</button>
+					))}
+				</nav>
+			</aside>
+			{section ? (
+				<div key={section[0]} className="min-w-0 flex-1 overflow-y-auto px-8 py-6">
+					<h2 className="mb-6 font-semibold">{section[1]}</h2>
+					{section[0] === "accounts" ? (
+						<Accounts />
+					) : section[0] === "appearance" ? (
+						<Appearance />
+					) : section[0] === "notifications" ? (
+						<Notifications />
+					) : section[0] === "performance" ? (
+						<Responsiveness />
+					) : section[0] === "updates" ? (
+						<Updates />
+					) : (
+						<Options tab={section[0]} />
+					)}
+				</div>
+			) : (
+				<div role="status" className="m-auto text-center text-sm">
+					No matching settings
+					<Button variant="link" onClick={() => setQuery("")}>
+						Clear search
+					</Button>
+				</div>
+			)}
+		</DialogContent>
+	);
+}
+
+function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
+	const s = useAppState((state) => state.settings);
+	return (
+		<div className="flex flex-col gap-5 rounded-xl border p-5">
+			{tab === "chat" ? (
+				<>
+					<Choice<Settings["sendShortcut"]>
+						label="Send message"
+						value={s.sendShortcut}
+						options={[
+							["enter", "Enter"],
+							["modified", "⌘ / Ctrl + Enter"],
+						]}
+						onChange={(sendShortcut) => updateSettings({ sendShortcut })}
+					/>
+					<p className="text-xs text-muted-foreground">Shift + Enter always inserts a new line.</p>
+					<Label className="flex justify-between">
+						Check spelling in drafts
+						<Switch checked={s.spellCheck} onCheckedChange={(spellCheck) => updateSettings({ spellCheck })} />
+					</Label>
+					{(["leadReasoning", "subagentReasoning"] as const).map((key) => (
+						<Choice<Settings[typeof key]>
+							key={key}
+							label={key === "leadReasoning" ? "Chat and lead reasoning" : "Subagent reasoning"}
+							value={s[key]}
+							options={[
+								["hidden", "Hidden"],
+								["collapsed", "Collapsed"],
+								["expanded", "Expanded"],
+							]}
+							onChange={(value) => updateSettings({ [key]: value })}
+						/>
+					))}
+					<p className="text-xs text-muted-foreground">Applies to summaries shared by the provider when available.</p>
+				</>
+			) : tab === "terminal" ? (
+				<>
+					<Choice<Settings["terminalSize"]>
+						label="Text size"
+						value={s.terminalSize}
+						options={[
+							["12", "12 px"],
+							["14", "14 px"],
+							["16", "16 px"],
+						]}
+						onChange={(terminalSize) => updateSettings({ terminalSize })}
+					/>
+					<Label className="flex justify-between">
+						Blink cursor
+						<Switch checked={s.cursorBlink} onCheckedChange={(cursorBlink) => updateSettings({ cursorBlink })} />
+					</Label>
+				</>
+			) : (
+				<Choice<Settings["diffMode"]>
+					label="Diff layout"
+					value={s.diffMode}
+					options={[
+						["unified", "Unified"],
+						["split", "Side by side"],
+					]}
+					onChange={(diffMode) => updateSettings({ diffMode })}
+				/>
+			)}
+		</div>
+	);
+}
 
 const Accounts = () => {
 	const agents = useAppState((current) => current.agents);
@@ -276,6 +405,7 @@ const Appearance = () => {
 					["dark", "Dark"],
 				]}
 			/>
+			<PalettePicker />
 			<Choice<Settings["fontSize"]>
 				label="Text size"
 				value={settings.fontSize}

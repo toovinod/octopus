@@ -7,7 +7,7 @@ import type { Workspace } from "@repo/contracts/Workspace";
 import { useEffect, useRef, useState } from "react";
 import { PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@repo/ui/components/button";
-import { toast } from "../lib/store.ts";
+import { getState, toast, useAppState } from "../lib/store.ts";
 import { cn } from "@repo/ui/lib/utils";
 import { useTheme } from "next-themes";
 
@@ -17,22 +17,54 @@ const RESIZE_SETTLE_MS = 100;
 
 export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Workspace; readonly visible: boolean }) => {
 	const [terminals, setTerminals] = useState<ReadonlyArray<TerminalInfo>>([]);
+	const [loading, setLoading] = useState(true);
+	const [failure, setFailure] = useState<string | null>(null);
 	const [selected, setSelected] = useState<string | null>(null);
 
 	useEffect(() => {
+		if (!loading) return;
 		let live = true;
 		callDaemon((daemon) => daemon.listTerminals({ workspaceId: workspace.id })).then(
 			(list) => {
 				if (!live) return;
+				setLoading(false);
 				setTerminals(list);
 				setSelected(list[0]?.id ?? null);
 			},
-			(error: unknown) => toast(errorMessage(error)),
+			(error: unknown) => {
+				if (live) {
+					setLoading(false);
+					setFailure(errorMessage(error));
+				}
+			},
 		);
 		return () => {
 			live = false;
 		};
-	}, [workspace.id]);
+	}, [workspace.id, loading]);
+
+	if (loading)
+		return (
+			<p role="status" className="p-4 text-xs text-muted-foreground">
+				Loading terminals…
+			</p>
+		);
+	if (failure !== null)
+		return (
+			<div className="space-y-2 p-4 text-xs">
+				<p role="alert">{failure}</p>
+				<Button
+					size="sm"
+					variant="secondary"
+					onClick={() => {
+						setFailure(null);
+						setLoading(true);
+					}}
+				>
+					Retry
+				</Button>
+			</div>
+		);
 
 	const open = async () => {
 		const opened = await callDaemon((daemon) =>
@@ -63,12 +95,12 @@ export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Work
 
 	return (
 		<div className="flex h-full flex-col">
-			<div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-border px-2">
+			<div className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border px-2">
 				{terminals.map((terminal, index) => (
 					<div
 						key={terminal.id}
 						className={cn(
-							"group flex h-6 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs",
+							"group flex h-6 shrink-0 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs",
 							terminal.id === selected ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
 						)}
 					>
@@ -104,7 +136,7 @@ export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Work
 				</div>
 			) : (
 				terminals.map((terminal) => (
-					<TerminalView key={terminal.id} terminalId={terminal.id} visible={visible && terminal.id === selected} />
+					<VisitedTerminal key={terminal.id} terminalId={terminal.id} visible={visible && terminal.id === selected} />
 				))
 			)}
 		</div>
@@ -117,16 +149,26 @@ const cssColor = (name: string) => getComputedStyle(document.documentElement).ge
 const terminalTheme = () => ({
 	background: cssColor("--background"),
 	foreground: cssColor("--foreground"),
-	cursor: cssColor("--foreground"),
-	selectionBackground: "rgba(90, 169, 230, 0.3)",
+	cursor: cssColor("--ring"),
+	selectionBackground: `${cssColor("--ring")}4d`,
 });
 
 // xterm touches the DOM when it loads, so it is imported in the effect, never during prerendering.
+// Existing shells keep running in the daemon. Attach xterm and its stream only after first selection.
+function VisitedTerminal({ terminalId, visible }: { readonly terminalId: string; readonly visible: boolean }) {
+	const [visited, setVisited] = useState(false);
+	if (visible && !visited) setVisited(true);
+	return visited ? <TerminalView terminalId={terminalId} visible={visible} /> : null;
+}
+
 const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; readonly visible: boolean }) => {
 	const hostRef = useRef<HTMLDivElement>(null);
 	const fitRef = useRef<(() => void) | null>(null);
+	const optionsRef = useRef<(() => void) | null>(null);
+	const { terminalSize, cursorBlink } = useAppState((s) => s.settings);
 	const themeRef = useRef<(() => void) | null>(null);
 	const { resolvedTheme } = useTheme();
+	const palette = useAppState((s) => (resolvedTheme === "light" ? s.settings.lightPalette : s.settings.darkPalette));
 
 	useEffect(() => {
 		const host = hostRef.current;
@@ -138,8 +180,8 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 			const terminal = new Terminal({
 				scrollback: SCROLLBACK_LINES,
 				fontFamily: cssColor("--font-geist-mono") || "ui-monospace, monospace",
-				fontSize: 12,
-				cursorBlink: true,
+				fontSize: Number(getState().settings.terminalSize),
+				cursorBlink: getState().settings.cursorBlink,
 				theme: terminalTheme(),
 			});
 			themeRef.current = () => {
@@ -151,9 +193,15 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 			// Writes and resizes after the shell exited fail harmlessly. The attach stream reports the exit.
 			// Dragging the panel resizes on every frame, so only the size it settles on goes to the daemon.
 			let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+			let resizeFrame = 0;
+			let lastCols = 0,
+				lastRows = 0;
 			const resize = () => {
-				if (host.clientWidth === 0) return;
+				if (disposed || host.clientWidth === 0 || host.clientHeight === 0) return;
 				fit.fit();
+				if (terminal.cols === lastCols && terminal.rows === lastRows) return;
+				lastCols = terminal.cols;
+				lastRows = terminal.rows;
 				clearTimeout(resizeTimer);
 				resizeTimer = setTimeout(() => {
 					void callDaemon((daemon) =>
@@ -161,8 +209,18 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 					).catch(() => undefined);
 				}, RESIZE_SETTLE_MS);
 			};
-			fitRef.current = resize;
-			const observer = new ResizeObserver(resize);
+			const scheduleFit = () => {
+				cancelAnimationFrame(resizeFrame);
+				resizeFrame = requestAnimationFrame(resize);
+			};
+			fitRef.current = scheduleFit;
+			optionsRef.current = () => {
+				const settings = getState().settings;
+				terminal.options.fontSize = Number(settings.terminalSize);
+				terminal.options.cursorBlink = settings.cursorBlink;
+				scheduleFit();
+			};
+			const observer = new ResizeObserver(scheduleFit);
 			observer.observe(host);
 			const screen = { reset: () => terminal.reset(), write: (data: string) => terminal.write(data) };
 			const typed = terminalInput(screen);
@@ -174,6 +232,10 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 				screen,
 			);
 			cleanup = () => {
+				optionsRef.current = null;
+				fitRef.current = null;
+				themeRef.current = null;
+				cancelAnimationFrame(resizeFrame);
 				clearTimeout(resizeTimer);
 				stop();
 				input.dispose();
@@ -191,12 +253,16 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 		if (visible) fitRef.current?.();
 	}, [visible]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: update the existing terminal in place when preferences change.
+	useEffect(() => {
+		optionsRef.current?.();
+	}, [terminalSize, cursorBlink]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a theme change is the signal to read the colours again.
 	useEffect(() => {
 		// A frame later, once the new theme's class is on the page and its variables apply.
 		const frame = requestAnimationFrame(() => themeRef.current?.());
 		return () => cancelAnimationFrame(frame);
-	}, [resolvedTheme]);
+	}, [resolvedTheme, palette]);
 
 	return <div ref={hostRef} className={cn("min-h-0 flex-1 px-2 py-1", !visible && "hidden")} />;
 };

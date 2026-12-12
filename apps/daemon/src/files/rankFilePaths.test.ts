@@ -26,3 +26,9 @@ describe("rankFilePaths", () => {
 		expect(rankFilePaths(paths, "", 2)).toEqual(["README.md", "src/lib/store.ts"]);
 	});
 });
+
+test("fuzzy queries handle supplementary characters and repeated letters", () => {
+	const index = indexFilePaths(["icons/🐙-draft.ts", "icons/🐙-drift.ts"]);
+	expect(rankFilePaths(index, "🐙da", 5)).toEqual(["icons/🐙-draft.ts"]);
+	expect(rankFilePaths(index, "🐙🐙", 5)).toEqual([]);
+});

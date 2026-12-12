@@ -5,6 +5,21 @@ import { Schema } from "effect";
 export const TaskRole = Schema.Literals(["implementation", "review", "research"]);
 const requestId = Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)));
 const optionalId = Schema.NullOr(Schema.String);
+export const HandoffTarget = Schema.Struct({
+	agent: AgentKind,
+	model: Schema.String,
+	workspace: Schema.optionalKey(Schema.Literals(["current", "isolated"])),
+	include: Schema.optionalKey(
+		Schema.Struct({
+			objective: Schema.Boolean,
+			progress: Schema.Boolean,
+			files: Schema.Boolean,
+			findings: Schema.Boolean,
+			outstanding: Schema.Boolean,
+		}),
+	),
+	instructions: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(8000))),
+});
 export const TaskInput = Schema.Struct({
 	workspaceId: Schema.String,
 	requestId,
@@ -89,6 +104,11 @@ export class TaskRpcs extends RpcGroup.make(
 	Rpc.make("taskDiagnostics", {
 		payload: { id: Schema.String, before: Schema.NullOr(Schema.Int) },
 		success: TaskDiagnostics,
+		error: TaskError,
+	}),
+	Rpc.make("taskOrigin", {
+		payload: { sessionId: Schema.String },
+		success: Schema.NullOr(Schema.Struct({ workspaceId: Schema.String, taskId: Schema.String, attempt: Schema.Int })),
 		error: TaskError,
 	}),
 	Rpc.make("watchTasks", {

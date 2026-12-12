@@ -248,8 +248,28 @@ const runTurn = async (
 		notify("item/completed", { item, threadId, turnId });
 		return completeTurn("completed");
 	}
+	if (text.includes("mcp progress")) {
+		const item = { type: "mcpToolCall", id: "tool-1", server: "docs", tool: "find", status: "inProgress", error: null };
+		notify("item/started", { item, threadId, turnId });
+		notify("item/mcpToolCall/progress", { itemId: item.id, threadId, turnId, message: "Searching" });
+		notify("item/completed", {
+			item: {
+				...item,
+				status: "completed",
+				result: {
+					content: [
+						{ type: "text", text: "Found" },
+						{ type: "image", data: "ignored" },
+					],
+				},
+			},
+			threadId,
+			turnId,
+		});
+		return completeTurn("completed");
+	}
 	if (text.includes("long command")) {
-		// Octopus shows only the finished output, but each streamed chunk proves the command is alive.
+		// Each streamed chunk proves the command is alive.
 		notify("item/started", { item: command, threadId, turnId });
 		for (let index = 0; index < 4; index++) {
 			await new Promise((resolve) => setTimeout(resolve, 100));

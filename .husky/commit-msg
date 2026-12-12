@@ -1,0 +1,12 @@
+#!/bin/sh
+case "$(head -n 1 "$1")" in
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*) exit 0 ;;
+esac
+if ! head -n 1 "$1" | grep -Eq '^(feat|fix|refactor|test|docs|chore|perf|style|ci|build|revert)(\([^)]+\))?!?: [^[:space:]]'; then
+  echo "Expected a conventional commit subject" >&2
+  exit 1
+fi
+if grep -Eiq '^co-authored-by:[[:space:]]*(claude( code)?|codex|copilot|gemini)([[:space:]]*<|$)' "$1"; then
+  echo "Remove generated agent co-author trailers" >&2
+  exit 1
+fi

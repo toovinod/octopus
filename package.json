@@ -5,7 +5,7 @@
 	"scripts": {
 		"build": "turbo run build",
 		"dev": "turbo run dev",
-		"lint": "biome check . && bun scripts/sortImports.ts",
+		"lint": "biome check . && bun scripts/sortImports.ts && bun scripts/boundaries.ts",
 		"format": "bun scripts/sortImports.ts --write && biome check --write .",
 		"check-types": "turbo run check-types",
 		"prepare": "husky",

@@ -12,6 +12,9 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 				sessions.setApiKey(agent, apiKey).pipe(orInternalError("save the API key")),
 			removeAgentApiKey: ({ agent }) => sessions.removeApiKey(agent).pipe(orInternalError("remove the API key")),
 			createSession: (input) => sessions.create(input).pipe(orInternalError("create the chat")),
+			forkSession: ({ sessionId, beforeMessageId }) =>
+				sessions.fork(sessionId, beforeMessageId).pipe(orInternalError("copy the thread")),
+			listActiveSessions: () => sessions.activeSessions.pipe(orInternalError("load active chats")),
 			listSessions: ({ workspaceId }) => sessions.list(workspaceId).pipe(orInternalError("list chats")),
 			renameSession: ({ sessionId, title }) =>
 				sessions.rename(sessionId, title).pipe(orInternalError("rename the chat")),
@@ -31,6 +34,8 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 				sessions.answerQuestion(sessionId, requestId, answers).pipe(orInternalError("answer the questions")),
 			interruptSession: ({ sessionId }) => sessions.interrupt(sessionId).pipe(orInternalError("stop the turn")),
 			stopSession: ({ sessionId }) => sessions.stop(sessionId).pipe(orInternalError("stop the agent")),
+			searchConversations: ({ query }) =>
+				sessions.searchConversations(query).pipe(orInternalError("search conversations")),
 			loadSessionHistory: ({ sessionId, beforeSequence, limit }) =>
 				sessions.history(sessionId, beforeSequence, limit).pipe(orInternalError("load the chat")),
 			subscribeSession: ({ sessionId, afterSequence }) =>
@@ -53,8 +58,10 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 			submitAgentLoginCode: ({ agent, code }) =>
 				sessions.submitLoginCode(agent, Redacted.value(code)).pipe(orInternalError("finish the sign-in")),
 			watchAgentLogins: () => sessions.watchLogins,
-			updateSessionSettings: ({ sessionId, model, effort, mode }) =>
-				sessions.updateSettings(sessionId, { model, effort, mode }).pipe(orInternalError("change the model")),
+			updateSessionSettings: ({ sessionId, model, effort, mode, agent, expectedAgent }) =>
+				sessions
+					.updateSettings(sessionId, { model, effort, mode }, agent, expectedAgent)
+					.pipe(orInternalError("change the model")),
 			getAttachment: ({ sessionId, attachmentId }) =>
 				sessions.getAttachment(sessionId, attachmentId).pipe(orInternalError("load the image")),
 		});

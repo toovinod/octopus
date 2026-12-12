@@ -31,3 +31,47 @@ export function taskGraph<T extends Pick<Task, "parentId" | "id">>(tasks: readon
 	visit(null, 0);
 	return rows;
 }
+
+// Parent links describe delegation, while dependency links describe scheduling.
+// Use both for placement, but count each predecessor only once.
+export function dependencyLayout<T extends Pick<Task, "id" | "parentId" | "dependsOn">>(tasks: readonly T[]) {
+	const ids = new Set(tasks.map((t) => t.id));
+	const pending = new Map<string, number>();
+	const successors = new Map<string, string[]>();
+	const edges: { from: string; to: string; dependency: boolean }[] = [];
+	const columns = new Map<string, number>();
+	const ready: string[] = [];
+	for (const task of tasks) {
+		const predecessors = new Set(task.dependsOn.filter((id) => ids.has(id)));
+		if (task.parentId && ids.has(task.parentId)) predecessors.add(task.parentId);
+		pending.set(task.id, predecessors.size);
+		if (!predecessors.size) ready.push(task.id);
+		for (const id of predecessors) {
+			edges.push({ from: id, to: task.id, dependency: task.dependsOn.includes(id) });
+			const list = successors.get(id) ?? [];
+			list.push(task.id);
+			successors.set(id, list);
+		}
+	}
+	for (const id of ready) {
+		for (const child of successors.get(id) ?? []) {
+			columns.set(child, Math.max(columns.get(child) ?? 0, (columns.get(id) ?? 0) + 1));
+			const left = (pending.get(child) ?? 1) - 1;
+			pending.set(child, left);
+			if (!left) ready.push(child);
+		}
+	}
+	const counts = new Map<number, number>();
+	const positions = new Map<string, { column: number; row: number }>();
+	let width = 0,
+		height = 0;
+	for (const task of tasks) {
+		const column = columns.get(task.id) ?? 0;
+		const row = counts.get(column) ?? 0;
+		counts.set(column, row + 1);
+		positions.set(task.id, { column, row });
+		width = Math.max(width, column + 1);
+		height = Math.max(height, row + 1);
+	}
+	return { positions, edges, width, height, cyclic: ready.length !== tasks.length };
+}

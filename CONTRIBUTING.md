@@ -2,7 +2,6 @@
 
 Thanks for helping.
 This guide covers how to set up, what a good change looks like and how it gets merged.
-The coding rules are in [AGENTS.md](AGENTS.md), and the design is in [docs/architecture.md](docs/architecture.md).
 
 ## Before you start
 

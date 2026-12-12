@@ -408,10 +408,46 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			return new GitStatus(parseStatus(output));
 		}, Effect.provide(services));
 
+		// Disable rename folding so both sides have an exact path and separate index state.
+		const indexChanges = Effect.fnUntraced(function* (cwd: string) {
+			const output = yield* runGit(cwd, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+			return output
+				.split("\0")
+				.filter(Boolean)
+				.map((record) => {
+					const code = record.slice(0, 2);
+					const conflict = code.includes("U") || code === "AA" || code === "DD";
+					return {
+						path: record.slice(3),
+						conflict,
+						staged: !conflict && code[0] !== " " && code !== "??",
+						unstaged: !conflict && code[1] !== " ",
+					};
+				});
+		});
+		const listIndexChanges = Effect.fn("GitService.listIndexChanges")(function* (workspaceId: string) {
+			return yield* indexChanges((yield* activeWorkspace(workspaceId)).path);
+		}, Effect.provide(services));
+		const setFileStaged = Effect.fn("GitService.setFileStaged")(function* (
+			workspaceId: string,
+			path: string,
+			staged: boolean,
+		) {
+			const current = yield* activeWorkspace(workspaceId);
+			const file = (yield* indexChanges(current.path)).find((f) => f.path === path);
+			if (!file || file.conflict || !(staged ? file.unstaged : file.staged))
+				return yield* Effect.fail(new CommitFailedError());
+			yield* runGit(current.path, [
+				...(yield* hookArgs(current)),
+				...(staged ? ["add", "-A"] : ["reset", "-q"]),
+				...pathspecs([path]),
+			]);
+		}, Effect.provide(services));
 		const commit = Effect.fn("GitService.commit")(function* (
 			workspaceId: string,
 			message: string,
 			paths: ReadonlyArray<string> | null,
+			stagedOnly = false,
 		) {
 			const current = yield* activeWorkspace(workspaceId);
 			const { path: cwd } = current;
@@ -420,7 +456,8 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 				return yield* new NothingToCommitError();
 			}
 			const selected = paths === null ? [] : pathspecs(paths);
-			yield* runGit(cwd, ["add", "--all", ...selected]);
+			if (stagedOnly && paths !== null) return yield* new CommitFailedError();
+			if (!stagedOnly) yield* runGit(cwd, [...(yield* hookArgs(current)), "add", "--all", ...selected]);
 			// diff --quiet exits 1 when something is staged.
 			const nothingStaged = yield* runGit(cwd, ["diff", "--cached", "--quiet", ...selected]).pipe(
 				Effect.as(true),
@@ -772,6 +809,8 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			getWorkspaceDiff,
 			getFileDiff,
 			getStatus,
+			listIndexChanges,
+			setFileStaged,
 			commit,
 			push,
 			getPullRequest,

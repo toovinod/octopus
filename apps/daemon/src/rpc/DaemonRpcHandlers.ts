@@ -22,6 +22,7 @@ export const DaemonRpcHandlers = Layer.mergeAll(
 			return TaskRpcs.of({
 				createTask: (input) => tasks.create(input),
 				taskDiagnostics: ({ id, before }) => tasks.diagnostics(id, before),
+				taskOrigin: ({ sessionId }) => tasks.origin(sessionId),
 				watchTasks: ({ workspaceId }) => tasks.watch(workspaceId),
 				listTasks: ({ workspaceId }) => tasks.list(workspaceId),
 				controlTask: ({ id, action, text, requestId }) => tasks.control(id, action, text, requestId),

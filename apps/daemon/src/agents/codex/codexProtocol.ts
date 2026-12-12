@@ -95,6 +95,13 @@ export const ThreadItem = Schema.Union([
 		id: Schema.String,
 		server: Schema.String,
 		tool: Schema.String,
+		result: Schema.optionalKey(
+			Schema.NullOr(
+				Schema.Struct({
+					content: Schema.Array(Schema.Unknown),
+				}),
+			),
+		),
 		status: Status,
 		error: Schema.NullOr(Schema.Struct({ message: Schema.String })),
 	}),

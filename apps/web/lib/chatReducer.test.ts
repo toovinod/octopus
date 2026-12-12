@@ -1,4 +1,4 @@
-import { applyEvents, emptyChat, prependEvents } from "./chatReducer.ts";
+import { timelineRows, applyEvents, emptyChat, prependEvents } from "./chatReducer.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { describe, expect, test } from "bun:test";
 
@@ -269,4 +269,52 @@ describe("questions", () => {
 		]);
 		expect(joined.earlierQuestionOutcomes).toEqual({});
 	});
+});
+
+test("tool snapshots replace partial output and cannot overwrite a finished command", () => {
+	const delta = { type: "tool.delta", itemId: "c", text: "test" } as const;
+	const running = applyEvents(emptyChat("s"), [
+		stored({ type: "tool.started", itemId: "c", tool: command }),
+		live(delta),
+		live({ ...delta, snapshot: true }),
+		live({ ...delta, text: "ing" }),
+	]);
+	expect(running.items[0]).toMatchObject({ output: "testing", status: "running" });
+	const done = applyEvents(running, [
+		stored({ type: "tool.completed", itemId: "c", tool: command, status: "completed", output: "passed" }),
+		live({ ...delta, snapshot: true }),
+	]);
+	expect(done.items[0]).toMatchObject({ output: "passed", status: "completed" });
+});
+
+test("10,000 messages survive paging, replay and interruption while streaming", () => {
+	const history = Array.from({ length: 5000 }, (_, i) => [
+		stored({ type: "user.message", itemId: String(i), text: "Question", attachments: [] }),
+		stored({ type: "message.completed", itemId: String(i), text: "Answer" }),
+		stored({ type: "turn.completed", turnId: String(i), result: { status: "completed" } }),
+	]).flat();
+	const replay = applyEvents(emptyChat("s"), history);
+	let chat = applyEvents(emptyChat("s"), history.slice(-200));
+	const streaming = applyEvents(chat, [
+		live({ type: "reasoning.delta", itemId: "thought", text: "progress" }),
+		live({ type: "message.delta", itemId: "answer", text: "partial" }),
+	]);
+	chat = streaming;
+	for (let offset = history.length - 200; offset > 0; offset -= 200)
+		chat = prependEvents(chat, history.slice(offset - 200, offset));
+	expect(replay.items).toEqual(chat.items.slice(0, 10000));
+	const finished = applyEvents(chat, [
+		...history.slice(-200),
+		stored({ type: "turn.completed", turnId: "end", result: { status: "interrupted" } }),
+	]);
+	expect(finished.items).toHaveLength(10003);
+	expect(finished.items[10000]).toMatchObject({ streaming: false, text: "progress" });
+	expect(finished.items[10001]).toMatchObject({ streaming: false, text: "partial" });
+	expect(streaming.items.at(-1)).toMatchObject({ streaming: true });
+	expect(finished.items[0]).toBe(chat.items[0]);
+	const rows = timelineRows(finished.positions, true);
+	expect(rows.keys).toEqual(finished.items.filter((item) => item.kind !== "reasoning").map((item) => item.key));
+	expect(rows.getItemKey(10000)).toBe("message:answer");
+	expect(timelineRows(finished.positions, false).getItemKey(10000)).toBe("reasoning:thought");
+	expect(finished.positions["message:4999"]).toBe(9999);
 });

@@ -274,6 +274,17 @@ export const makeTaskStore = Effect.gen(function* () {
 		pendingFor,
 		diagnostics,
 		mark,
+		origin: (sessionId: string) =>
+			database
+				.query((db) =>
+					db
+						.select({ workspaceId: task.workspaceId, taskId: taskRun.taskId, attempt: taskRun.attempt })
+						.from(taskRun)
+						.innerJoin(task, eq(task.id, taskRun.taskId))
+						.where(eq(taskRun.sessionId, sessionId))
+						.limit(1),
+				)
+				.pipe(Effect.map((rows) => rows[0] ?? null)),
 		activeBySession: (sessionId: string) =>
 			read(
 				sql`${task.status} in ('starting','running','awaitingApproval') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,

@@ -72,6 +72,7 @@ const daemon = {
 		return failure === undefined ? [project] : Promise.reject(failure);
 	},
 	listWorkspaces: () => [workspace],
+	listActiveSessions: () => sessionLists.shift() ?? [session],
 	listSessions: () => sessionLists.shift() ?? [session],
 	listAgents: () => {
 		agentLists++;
@@ -116,6 +117,9 @@ const desktop = await import("./desktop.ts");
 const {
 	boot,
 	closeTab,
+	archiveThreads,
+	pinThread,
+	reopenThread,
 	discardFailedSend,
 	failedSendsOf,
 	getState,
@@ -308,6 +312,21 @@ describe("workingChats", () => {
 });
 
 describe("new chats", () => {
+	test("switching providers keeps the original draft separate", async () => {
+		await boot();
+		await sleep(0);
+		lastWatch()?.onItem({ ...session, id: "source", agent: "codex", createdAt: "2" });
+		selectSession("source");
+		keepDraft("source", { text: "unfinished", images: [] });
+		const created = newChat("w", "claude", { id: "replay", effort: null });
+		settleUpdate({ ...session, id: "target", createdAt: "3" });
+		expect(await created).toBe("target");
+		expect(getState().selectedSessionId).toBe("target");
+		expect(draftOf("target").text).toBe("");
+		selectSession("source");
+		expect(draftOf("source").text).toBe("unfinished");
+		keepDraft("source", { text: "", images: [] });
+	});
 	test("a chat that arrives after the user moved on does not take the selection", async () => {
 		await boot();
 		await sleep(0);
@@ -535,5 +554,92 @@ test("task navigation discovers new isolated sessions and opens the approval cha
 		expect(getState().sessions.s).toBeDefined();
 	} finally {
 		listing.mockRestore();
+	}
+});
+
+test("thread pins, unread results and archive survive reload without hiding active work", async () => {
+	const storage = new Map<string, string>();
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+	Object.defineProperty(globalThis, "localStorage", {
+		configurable: true,
+		value: {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+		},
+	});
+	try {
+		const rows = [
+			session,
+			{ ...session, id: "two", createdAt: "2" },
+			{ ...session, id: "three", createdAt: "3", status: "running" },
+			{ ...session, id: "four", createdAt: "4", status: "awaitingApproval" },
+		];
+		sessionLists.push(rows);
+		await boot();
+		pinThread("s");
+		pinThread("two", "s");
+		expect(getState().shelf.pins).toEqual(["two", "s"]);
+		archiveThreads(["two", "three", "four"]);
+		expect(getState().shelf.archive).toEqual(["two"]);
+		expect(getState().shelf.pins).toEqual(["s"]);
+		lastWatch()?.onItem({ ...session, id: "three", status: "idle", updatedAt: "3", createdAt: "3" });
+		expect(getState().shelf.unread).toContain("three");
+		sessionLists.push(rows);
+		await boot();
+		expect(getState().closedTabs.has("two")).toBe(true);
+		expect(getState().shelf.unread).toContain("three");
+		selectSession("three");
+		expect(getState().shelf.unread).not.toContain("three");
+		closeTab("three");
+		reopenThread();
+		expect(getState().selectedSessionId).toBe("three");
+		selectSession("two");
+		expect(getState().shelf.archive).toEqual([]);
+	} finally {
+		if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+		else Reflect.deleteProperty(globalThis, "localStorage");
+	}
+});
+
+test("boot batches session lookup and ignores unchanged replay without dropping same-time edits", async () => {
+	const bulk = spyOn(daemon, "listActiveSessions");
+	const single = spyOn(daemon, "listSessions");
+	try {
+		await boot();
+		expect(bulk).toHaveBeenCalledTimes(1);
+		expect(single).not.toHaveBeenCalled();
+		const before = getState().sessions;
+		lastWatch()?.onItem({ ...session });
+		expect(getState().sessions).toBe(before);
+		lastWatch()?.onItem({ ...session, title: "Changed" });
+		expect(getState().sessions.s?.title).toBe("Changed");
+	} finally {
+		bulk.mockRestore();
+		single.mockRestore();
+	}
+});
+
+test("new thread from an isolated agent opens the project folder once", async () => {
+	const isolated = { ...workspace, id: "agent-only", branch: `task-${"a".repeat(48)}` };
+	const folder = { ...workspace, kind: "inPlace" };
+	const listing = spyOn(daemon, "listWorkspaces").mockReturnValue([folder, isolated]);
+	const create = spyOn(daemon, "createSession");
+	try {
+		await boot();
+		await sleep(0);
+		sessionLists.push([{ ...session, id: "worker", workspaceId: isolated.id }]);
+		const { openTaskSession, startCurrentThread } = await import("./store.ts");
+		await openTaskSession(folder.id, isolated.id, "worker");
+		startCurrentThread();
+		startCurrentThread();
+		await sleep(0);
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(create).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: folder.id }));
+		settleUpdate({ ...session, id: "new-local" });
+		await sleep(0);
+		expect(getState().selectedSessionId).toBe("new-local");
+	} finally {
+		listing.mockRestore();
+		create.mockRestore();
 	}
 });

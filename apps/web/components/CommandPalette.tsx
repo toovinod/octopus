@@ -1,14 +1,6 @@
 "use client";
 
-import {
-	newChat,
-	openDialog,
-	selectSession,
-	selectWorkspace,
-	sessionTitle,
-	setPanel,
-	useAppState,
-} from "../lib/store.ts";
+import { startCurrentThread, openDialog, selectSession, selectWorkspace, setPanel, useAppState } from "../lib/store.ts";
 import {
 	CommandDialog,
 	CommandEmpty,
@@ -17,8 +9,10 @@ import {
 	CommandItem,
 	CommandList,
 } from "@repo/ui/components/command";
+import { ordinaryWorkspace, threadTitle } from "../lib/threadNavigation.ts";
 import { useTheme } from "next-themes";
-import { useMemo } from "react";
+import { callDaemon } from "../lib/daemonRuntime.ts";
+import { useMemo, useEffect, useState } from "react";
 
 interface PaletteCommand {
 	readonly id: string;
@@ -32,12 +26,14 @@ const useCommands = (): ReadonlyArray<PaletteCommand> => {
 	const projects = useAppState((current) => current.projects);
 	const workspaces = useAppState((current) => current.workspaces);
 	const sessions = useAppState((current) => current.sessions);
-	const agents = useAppState((current) => current.agents);
+
 	const panelOpen = useAppState((current) => current.panel.open);
 	const { resolvedTheme, setTheme } = useTheme();
 	const dark = resolvedTheme !== "light";
 	return useMemo(() => {
-		const active = Object.values(workspaces).filter((workspace) => workspace.status === "active");
+		const active = Object.values(workspaces).filter(
+			(workspace) => workspace.status === "active" && ordinaryWorkspace(workspace),
+		);
 		const workspaceName = (workspaceId: string) => {
 			const workspace = workspaces[workspaceId];
 			const project = workspace === undefined ? undefined : projects[workspace.projectId];
@@ -46,12 +42,7 @@ const useCommands = (): ReadonlyArray<PaletteCommand> => {
 				: `${project?.name ?? ""} / ${workspace.kind === "inPlace" ? "project folder" : workspace.name}`;
 		};
 		return [
-			...agents.map((agent) => ({
-				id: `chat:${agent.kind}`,
-				group: "Actions",
-				label: `New ${agent.kind === "claude" ? "Claude Code" : "Codex"} chat`,
-				run: () => void newChat(undefined, agent.kind),
-			})),
+			{ id: "thread", group: "Actions", label: "New thread", run: startCurrentThread },
 			...Object.values(projects).map((project) => ({
 				id: `workspace:${project.id}`,
 				group: "Actions",
@@ -85,19 +76,22 @@ const useCommands = (): ReadonlyArray<PaletteCommand> => {
 				run: () => selectWorkspace(workspace.id),
 			})),
 			...Object.values(sessions)
-				.filter((session) => workspaces[session.workspaceId]?.status === "active")
+				.filter(
+					(session) =>
+						workspaces[session.workspaceId]?.status === "active" && ordinaryWorkspace(workspaces[session.workspaceId]),
+				)
 				.map((session) => ({
 					id: `session:${session.id}`,
-					group: "Chats",
-					label: sessionTitle(session),
+					group: "Threads",
+					label: threadTitle(session),
 					detail: workspaceName(session.workspaceId),
 					run: () => selectSession(session.id),
 				})),
 		];
-	}, [projects, workspaces, sessions, agents, panelOpen, dark, setTheme]);
+	}, [projects, workspaces, sessions, panelOpen, dark, setTheme]);
 };
 
-const GROUPS = ["Actions", "Workspaces", "Chats"] as const;
+const GROUPS = ["Actions", "Workspaces", "Threads"] as const;
 
 export const CommandPalette = () => {
 	const open = useAppState((current) => current.dialog?.kind === "palette");
@@ -106,7 +100,7 @@ export const CommandPalette = () => {
 			open={open}
 			onOpenChange={(next) => !next && openDialog(null)}
 			title="Search Octopus"
-			description="Search chats, workspaces and actions"
+			description="Search threads, workspaces and actions"
 			showCloseButton={false}
 			className="top-[14%] translate-y-0"
 		>
@@ -117,15 +111,51 @@ export const CommandPalette = () => {
 
 const PaletteBody = () => {
 	const commands = useCommands();
+	const [query, setQuery] = useState("");
+	const [results, setResults] = useState<readonly { sessionId: string; sequence: number; excerpt: string }[]>([]);
+	const [status, setStatus] = useState("");
+	const sessions = useAppState((s) => s.sessions);
+	const workspaces = useAppState((s) => s.workspaces);
+	const term = query.trim();
+	useEffect(() => {
+		setResults([]);
+		if (term.length < 2) {
+			setStatus("");
+			return;
+		}
+		setStatus("Searching messages…");
+		let cancelled = false;
+		const timer = setTimeout(() => {
+			void callDaemon((d) => d.searchConversations({ query: term })).then(
+				(rows) => {
+					if (cancelled) return;
+					setResults(rows);
+					setStatus("");
+				},
+				() => {
+					if (!cancelled) setStatus("Could not search messages. Try again.");
+				},
+			);
+		}, 220);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [term]);
 	const run = (command: PaletteCommand) => {
 		openDialog(null);
 		command.run();
 	};
 	return (
 		<>
-			<CommandInput placeholder="Search chats, workspaces and actions" />
+			<CommandInput
+				maxLength={160}
+				value={query}
+				onValueChange={setQuery}
+				placeholder="Search messages, threads, workspaces and actions"
+			/>
 			<CommandList>
-				<CommandEmpty>Nothing matches.</CommandEmpty>
+				<CommandEmpty>{status || "Nothing matches."}</CommandEmpty>
 				{GROUPS.map((group) => (
 					<CommandGroup key={group} heading={group}>
 						{commands
@@ -146,6 +176,30 @@ const PaletteBody = () => {
 							))}
 					</CommandGroup>
 				))}
+				{results.length > 0 && (
+					<CommandGroup heading="Messages" forceMount>
+						{results.map((hit) => {
+							const session = sessions[hit.sessionId];
+							if (!session || !ordinaryWorkspace(workspaces[session.workspaceId])) return null;
+							return (
+								<CommandItem
+									forceMount
+									key={`${hit.sessionId}:${hit.sequence}`}
+									value={`message:${hit.sessionId}:${hit.sequence}`}
+									keywords={[term]}
+									onSelect={() => {
+										openDialog(null);
+										selectSession(hit.sessionId);
+									}}
+									className="flex-col items-start gap-1"
+								>
+									<span className="max-w-full truncate text-xs text-muted-foreground">{threadTitle(session)}</span>
+									<span className="line-clamp-3 break-words">{hit.excerpt}</span>
+								</CommandItem>
+							);
+						})}
+					</CommandGroup>
+				)}
 			</CommandList>
 		</>
 	);

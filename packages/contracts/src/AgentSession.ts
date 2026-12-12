@@ -95,6 +95,10 @@ export class SessionNotFoundError extends Schema.TaggedError<SessionNotFoundErro
 	}
 }
 
+export class ProviderChangeError extends Schema.TaggedError<ProviderChangeError>()("ProviderChangeError", {
+	message: Schema.String,
+}) {}
+
 // Retryable: a turn is running and the message queue is full.
 export class SessionBusyError extends Schema.TaggedError<SessionBusyError>()("SessionBusyError", {
 	queued: Schema.Int,

@@ -230,6 +230,45 @@ describe("LocalDatabase", () => {
 		expect(sessions).toEqual([{ id: "s1" }]);
 	});
 
+	test("titles older threads from their first prompt without changing recency or custom names", async () => {
+		const migrations = embeddedMigrations();
+		const rows = await run((dataDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				yield* fs.makeDirectory(dataDir, { recursive: true });
+				return yield* Effect.gen(function* () {
+					yield* runMigrations(
+						migrations.slice(
+							0,
+							migrations.findIndex((m) => m.name === "20261212121751_threadTitles"),
+						),
+					);
+					const client = yield* SqliteClient.SqliteClient;
+					yield* client`INSERT INTO project (id, name, path, defaultBranch, createdAt) VALUES ('p', 'repo', '/repo', 'main', '')`;
+					yield* client`INSERT INTO workspace (id, projectId, name, kind, path, branch, baseBranch, status, createdAt) VALUES ('w', 'p', 'repo', 'inPlace', '/repo', 'main', 'main', 'active', '')`;
+					for (const [id, body] of Object.entries({
+						a: "  Fix parser\r\nContext",
+						b: "Ignore",
+						c: "🐙".repeat(80),
+						d: "",
+						e: "You lead an Octopus team. Instructions",
+						f: "bad",
+					})) {
+						const payload = id === "f" ? "{" : JSON.stringify({ text: body });
+						yield* client`INSERT INTO agentSession (id, workspaceId, agent, model, authMode, status, createdAt, updatedAt, title) VALUES (${id}, 'w', 'codex', 'gpt', 'subscription', 'idle', '', 'old', ${id === "b" ? "Mine" : null})`;
+						yield* client`INSERT INTO sessionEvent (id, sessionId, sequence, type, payload, createdAt) VALUES (${id}, ${id}, 0, 'user.message', ${payload}, '')`;
+						yield* client`INSERT INTO sessionEvent (id, sessionId, sequence, type, payload, createdAt) VALUES (${id + "2"}, ${id}, 1, 'user.message', '{"text":"later"}', '')`;
+					}
+					yield* runMigrations(migrations);
+					return yield* client`SELECT title, updatedAt FROM agentSession ORDER BY id`;
+				}).pipe(Effect.provide(SqliteClient.layer({ filename: join(dataDir, DATABASE_FILE_NAME) })));
+			}),
+		);
+		expect(rows).toEqual(
+			["Fix parser", "Mine", "🐙".repeat(71) + "…", null, null, null].map((title) => ({ title, updatedAt: "old" })),
+		);
+	});
+
 	test("lists the images of messages sent before the attachment lookup existed, past a corrupt one", async () => {
 		const migrations = embeddedMigrations();
 		const before = migrations.slice(

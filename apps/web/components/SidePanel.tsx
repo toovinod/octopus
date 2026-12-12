@@ -1,61 +1,115 @@
 "use client";
 
-import { TaskPanel } from "./TaskPanel.tsx";
-import { NetworkIcon, FileDiffIcon, FolderIcon, GitPullRequestIcon, PlayIcon, TerminalIcon } from "lucide-react";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
+import {
+	NetworkIcon,
+	ArrowLeft,
+	ChevronRight,
+	GitBranch,
+	Laptop,
+	FileDiffIcon,
+	FolderIcon,
+	GitPullRequestIcon,
+	PlayIcon,
+	TerminalIcon,
+} from "lucide-react";
+import { Button } from "@repo/ui/components/button";
 import { type PanelTab, setPanel, useAppState } from "../lib/store.ts";
-import { PullRequestPanel } from "./PullRequestPanel.tsx";
-import { TerminalPanel } from "./TerminalPanel.tsx";
-import { FileBrowser } from "./FileBrowser.tsx";
-import { RunPanel } from "./RunPanel.tsx";
-import { DiffView } from "./DiffView.tsx";
 import { useState } from "react";
+
+import dynamic from "next/dynamic";
+const loading = () => (
+	<p role="status" className="p-4 text-xs text-muted-foreground">
+		Loading panel…
+	</p>
+);
+const TaskPanel = dynamic(() => import("./TaskPanel.tsx").then((module) => module.TaskPanel), { loading });
+const PullRequestPanel = dynamic(() => import("./PullRequestPanel.tsx").then((module) => module.PullRequestPanel), {
+	loading,
+});
+const TerminalPanel = dynamic(() => import("./TerminalPanel.tsx").then((module) => module.TerminalPanel), { loading });
+const FileBrowser = dynamic(() => import("./FileBrowser.tsx").then((module) => module.FileBrowser), { loading });
+const RunPanel = dynamic(() => import("./RunPanel.tsx").then((module) => module.RunPanel), { loading });
+const DiffView = dynamic(() => import("./DiffView.tsx").then((module) => module.DiffView), { loading });
 
 const TABS: ReadonlyArray<{ readonly value: PanelTab; readonly label: string; readonly icon: React.ReactNode }> = [
 	{ value: "diff", label: "Diff", icon: <FileDiffIcon /> },
-	{ value: "tasks", label: "Tasks", icon: <NetworkIcon /> },
+	{ value: "tasks", label: "Agents", icon: <NetworkIcon /> },
 	{ value: "files", label: "Files", icon: <FolderIcon /> },
 	{ value: "terminal", label: "Terminal", icon: <TerminalIcon /> },
-	{ value: "run", label: "Run", icon: <PlayIcon /> },
-	{ value: "pr", label: "PR", icon: <GitPullRequestIcon /> },
+	{ value: "run", label: "Project scripts", icon: <PlayIcon /> },
+	{ value: "pr", label: "Pull request", icon: <GitPullRequestIcon /> },
 ];
-
-const isPanelTab = (value: string): value is PanelTab => TABS.some((tab) => tab.value === value);
 
 // A tab mounts the first time it is opened, so panels nobody looks at load nothing. It then stays mounted, so
 // switching keeps terminals, scroll positions and loaded diffs.
 export const SidePanel = () => {
-	const tab = useAppState((current) => current.panel.tab);
-	const [opened, setOpened] = useState<ReadonlySet<PanelTab>>(() => new Set([tab]));
-	// Updated during render, so the newly opened tab mounts in this render instead of one render later.
-	if (!opened.has(tab)) setOpened(new Set([...opened, tab]));
 	const workspaceId = useAppState((current) => current.selectedWorkspaceId);
-	const workspace = useAppState((current) => (workspaceId === null ? undefined : current.workspaces[workspaceId]));
-	if (workspace === undefined) return <aside className="h-full bg-background" />;
-	return (
-		<Tabs
-			value={tab}
-			onValueChange={(value) => {
-				if (isPanelTab(value)) setPanel({ tab: value });
-			}}
-			className="h-full gap-0 bg-background"
-		>
-			<TabsList variant="line" className="h-10 w-full justify-start overflow-x-auto rounded-none border-b px-2">
-				{TABS.map((item) => (
-					<TabsTrigger key={item.value} value={item.value} className="flex-none gap-1 px-1.5 text-xs">
-						{item.icon}
-						{item.label}
-					</TabsTrigger>
-				))}
-			</TabsList>
-			{TABS.filter((item) => opened.has(item.value)).map((item) => (
-				<TabsContent key={item.value} value={item.value} forceMount className="min-h-0 data-[state=inactive]:hidden">
-					<PanelBody tab={item.value} workspaceKey={workspace.id} />
-				</TabsContent>
-			))}
-		</Tabs>
-	);
+	return workspaceId === null ? null : <WorkspaceTabs key={workspaceId} workspaceKey={workspaceId} />;
 };
+
+// A visit belongs to one workspace. Switching projects must not attach every previously visited panel.
+function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
+	const { tab, open } = useAppState((current) => current.panel);
+	const [opened, setOpened] = useState<ReadonlySet<PanelTab>>(() => new Set());
+	const workspace = useAppState((s) => s.workspaces[workspaceKey]);
+	if (open && tab !== "home" && !opened.has(tab)) setOpened(new Set([...opened, tab]));
+	if (!workspace) return null;
+	const current = TABS.find((item) => item.value === tab);
+	return (
+		<aside className="flex h-full min-w-0 flex-col bg-background" aria-label="Workspace tools">
+			{current ? (
+				<header className="flex h-10 shrink-0 items-center gap-2 border-b px-2 text-xs font-medium">
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						aria-label="Back to workspace tools"
+						onClick={() => setPanel({ tab: "home" })}
+					>
+						<ArrowLeft />
+					</Button>
+					{current.label}
+					<span className="ml-auto truncate text-muted-foreground">{workspace.branch}</span>
+				</header>
+			) : (
+				<div className="flex h-full flex-col overflow-auto px-5 py-4">
+					<div className="flex items-center gap-2 text-sm font-medium">
+						<Laptop size={16} />
+						This Mac
+					</div>
+					<div title={workspace.path} className="mt-1 truncate text-xs text-muted-foreground">
+						{workspace.path}
+					</div>
+					{workspace.branch && (
+						<div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+							<GitBranch size={14} />
+							<span className="truncate">{workspace.branch}</span>
+						</div>
+					)}
+					<nav className="my-auto py-8" aria-label="Open a tool">
+						<h2 className="mb-2 px-2 text-xs font-medium text-muted-foreground">Open a tool</h2>
+						{TABS.map((item) => (
+							<Button
+								key={item.value}
+								variant="ghost"
+								className="w-full justify-start gap-3 px-2 font-normal"
+								onClick={() => setPanel({ tab: item.value })}
+							>
+								{item.icon}
+								{item.label}
+								<ChevronRight className="ml-auto text-muted-foreground" />
+							</Button>
+						))}
+					</nav>
+				</div>
+			)}
+			{TABS.filter((item) => opened.has(item.value)).map((item) => (
+				<div key={item.value} hidden={tab !== item.value} className="min-h-0 flex-1">
+					<PanelBody tab={item.value} workspaceKey={workspaceKey} />
+				</div>
+			))}
+		</aside>
+	);
+}
 
 const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly workspaceKey: string }) => {
 	const workspace = useAppState((current) => current.workspaces[workspaceKey]);
@@ -63,6 +117,8 @@ const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly wor
 	const panelOpen = useAppState((current) => current.panel.open);
 	if (workspace === undefined) return null;
 	switch (tab) {
+		case "home":
+			return null;
 		case "tasks":
 			return <TaskPanel key={workspace.id} workspaceId={workspace.id} visible={active && panelOpen} />;
 		case "diff":
@@ -70,7 +126,7 @@ const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly wor
 		case "files":
 			return <FileBrowser key={workspace.id} workspace={workspace} />;
 		case "terminal":
-			return <TerminalPanel key={workspace.id} workspace={workspace} visible={active} />;
+			return <TerminalPanel key={workspace.id} workspace={workspace} visible={active && panelOpen} />;
 		case "run":
 			return <RunPanel key={workspace.id} workspace={workspace} />;
 		case "pr":

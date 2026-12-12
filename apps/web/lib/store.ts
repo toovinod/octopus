@@ -9,6 +9,7 @@ import {
 } from "./settings.ts";
 import type { AgentAuthMode, AgentInfo, AgentKind, AgentSession, ImageData } from "@repo/contracts/AgentSession";
 import type { ApprovalDecision, QuestionAnswers, PlanAnswer } from "@repo/contracts/AgentEvent";
+import { emptyShelf, loadShelf, saveShelf, movePin, type ThreadShelf } from "./threadShelf.ts";
 import { applyEvents, type ChatState, emptyChat, prependEvents } from "./chatReducer.ts";
 import { callDaemon, errorMessage, errorTag, followDaemon } from "./daemonRuntime.ts";
 import { allComments, keepComments, releaseComments } from "./pendingComments.ts";
@@ -20,13 +21,15 @@ import { allDrafts, keepDraft, releaseDrafts } from "./drafts.ts";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { draftImageOf, type DraftImage } from "./images.ts";
 import type { Workspace } from "@repo/contracts/Workspace";
+import { ordinaryWorkspace } from "./threadNavigation.ts";
 import type { Project } from "@repo/contracts/Project";
+import { beginTiming } from "./responsiveness.ts";
 import { logWarning } from "./logWarning.ts";
 import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
 import { Redacted } from "effect";
 
-export type PanelTab = "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
+export type PanelTab = "home" | "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
 
 export type DialogState =
 	| { readonly kind: "palette" }
@@ -34,7 +37,18 @@ export type DialogState =
 	| { readonly kind: "newWorkspace"; readonly projectId: string }
 	| { readonly kind: "removeProject"; readonly projectId: string }
 	| { readonly kind: "revert"; readonly sessionId: string; readonly messageId: string }
-	| { readonly kind: "settings"; readonly tab: "accounts" | "appearance" | "notifications" }
+	| {
+			readonly kind: "settings";
+			readonly tab:
+				| "accounts"
+				| "appearance"
+				| "notifications"
+				| "chat"
+				| "diff"
+				| "terminal"
+				| "updates"
+				| "performance";
+	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };
 
 export type Attention = "approval" | "done" | "failed";
@@ -67,6 +81,7 @@ export interface AppState {
 	readonly sessions: Readonly<Record<string, AgentSession>>;
 	readonly agents: ReadonlyArray<AgentInfo>;
 	// Chats closed as tabs. They stay in the sidebar and reopen as a tab when picked.
+	readonly shelf: ThreadShelf;
 	readonly closedTabs: ReadonlySet<string>;
 	readonly attention: Readonly<Record<string, Attention>>;
 	// Keyed by session id, oldest first.
@@ -92,6 +107,7 @@ let state: AppState = {
 	workspaces: {},
 	sessions: {},
 	agents: [],
+	shelf: emptyShelf,
 	closedTabs: new Set(),
 	attention: {},
 	failedSends: {},
@@ -100,7 +116,7 @@ let state: AppState = {
 	selectedWorkspaceId: null,
 	selectedSessionId: null,
 	chat: null,
-	panel: { open: true, tab: "diff" },
+	panel: { open: false, tab: "home" },
 	fileRequest: null,
 	dialog: null,
 	settings: defaultSettings,
@@ -161,18 +177,14 @@ export const refreshAgents = async () => {
 // The lists replace what was held, so a reload after a reconnect also drops what was deleted meanwhile.
 const loadProjects = async () => {
 	const projects = await callDaemon((daemon) => daemon.listProjects());
-	const workspaces = (
-		await Promise.all(
-			projects.map((project) => callDaemon((daemon) => daemon.listWorkspaces({ projectId: project.id }))),
-		)
-	).flat();
-	const sessions = (
-		await Promise.all(
-			workspaces
-				.filter((workspace) => workspace.status === "active")
-				.map((workspace) => callDaemon((daemon) => daemon.listSessions({ workspaceId: workspace.id }))),
-		)
-	).flat();
+	// Fetch session metadata in one indexed join while workspaces check their Git state.
+	const [groups, allSessions] = await Promise.all([
+		Promise.all(projects.map((project) => callDaemon((daemon) => daemon.listWorkspaces({ projectId: project.id })))),
+		callDaemon((daemon) => daemon.listActiveSessions()),
+	]);
+	const workspaces = groups.flat();
+	const active = new Set(workspaces.filter((row) => row.status === "active").map((row) => row.id));
+	const sessions = allSessions.filter((session) => active.has(session.workspaceId));
 	const sessionIds = new Set(sessions.map((session) => session.id));
 	const before = state.sessions;
 	const kept = <A>(record: Readonly<Record<string, A>>) =>
@@ -207,7 +219,8 @@ const loadProjects = async () => {
 export const boot = async () => {
 	const settings = loadSettings();
 	applyFontSize(settings);
-	setState(() => ({ settings }));
+	const shelf = loadShelf();
+	setState(() => ({ settings, shelf, closedTabs: new Set([...shelf.closed, ...shelf.archive]) }));
 	const loaded = await loadProjects().then(
 		() => {
 			setState(() => ({ connection: { status: "ready" } }));
@@ -295,13 +308,28 @@ export const reconnectDelay = (attempt: number, random: () => number = Math.rand
 const CONNECTION_TOAST = "daemon-connection";
 
 // Session changes from every workspace. They drive status dots, tab badges and notifications.
+// The subscription starts with a snapshot. Replaying identical rows would copy the
+// entire session map and rebuild the sidebar once per thread.
+const sameSession = (a: AgentSession, b: AgentSession) =>
+	a.updatedAt === b.updatedAt &&
+	a.status === b.status &&
+	a.title === b.title &&
+	a.model === b.model &&
+	a.effort === b.effort &&
+	a.mode === b.mode &&
+	a.authMode === b.authMode &&
+	a.nativeSessionId === b.nativeSessionId &&
+	a.workspaceId === b.workspaceId &&
+	a.agent === b.agent &&
+	a.createdAt === b.createdAt;
+
 const watchSessions = () => {
 	followDaemon((daemon) => daemon.watchSessions(), {
 		onItem: (session) => {
 			const before = state.sessions[session.id];
 			// The watch opens with a snapshot that can overlap changes it also sends, and the lists loaded at
 			// boot can be newer than either. Never step a session back to an older state.
-			if (before !== undefined && session.updatedAt < before.updatedAt) return;
+			if (before && (session.updatedAt < before.updatedAt || sameSession(before, session))) return;
 			setState((current) => ({ sessions: { ...current.sessions, [session.id]: session } }));
 			// A chat that stopped working has started or dropped every queued message.
 			if (!isWorking(session)) clearQueued(session.id);
@@ -382,6 +410,7 @@ const markAttention = (before: AgentSession, after: AgentSession): Attention | n
 					: null;
 	if (attention === null) return null;
 	const visible = state.selectedSessionId === after.id && document.visibilityState === "visible";
+	if (!visible && !state.shelf.unread.includes(after.id)) changeShelf({ unread: [after.id, ...state.shelf.unread] });
 	if (!visible) setState((current) => ({ attention: { ...current.attention, [after.id]: attention } }));
 	return attention;
 };
@@ -414,8 +443,8 @@ export const sessionTitle = (session: AgentSession) =>
 
 // Projects
 
-export const addProject = async (path: string) => {
-	const project = await callDaemon((daemon) => daemon.addProject({ path }));
+export const addProject = async (path: string, initialize = false) => {
+	const project = await callDaemon((daemon) => daemon.addProject({ path, ...(initialize ? { initialize } : {}) }));
 	setState((current) => ({ projects: { ...current.projects, [project.id]: project } }));
 	return project;
 };
@@ -482,6 +511,30 @@ export const updateProjectScripts = async (projectId: string, setupScript: strin
 // Creating a chat or workspace takes a moment. If the user picked something else meanwhile, the new one waits in the
 // sidebar instead of pulling them back.
 const currentSelection = () => `${state.selectedWorkspaceId} ${state.selectedSessionId}`;
+
+export const startCurrentThread = () => {
+	const current = state.selectedWorkspaceId ? state.workspaces[state.selectedWorkspaceId] : undefined;
+	if (current?.status === "active" && ordinaryWorkspace(current)) return void newChat(current.id);
+	const projectId =
+		current?.projectId ?? Object.values(state.projects).sort((a, b) => a.name.localeCompare(b.name))[0]?.id;
+	if (!projectId) return openDialog({ kind: "newProject" });
+	void attempt(() => startFolderThread(projectId));
+};
+const openingFolders = new Map<string, Promise<string | null>>();
+export const startFolderThread = (projectId: string) => {
+	const pending = openingFolders.get(projectId);
+	if (pending) return pending;
+	const start = openFolder(projectId).finally(() => openingFolders.delete(projectId));
+	openingFolders.set(projectId, start);
+	return start;
+};
+const openFolder = async (projectId: string) => {
+	const active = Object.values(state.workspaces).find(
+		(w) => w.projectId === projectId && w.kind === "inPlace" && w.status === "active",
+	);
+	const folder = active ?? (await createWorkspace({ kind: "inPlace", projectId }));
+	return newChat(folder.id);
+};
 
 export const createWorkspace = async (input: CreateWorkspaceInput) => {
 	const selection = currentSelection();
@@ -561,9 +614,44 @@ export const selectWorkspace = (workspaceId: string) => {
 
 // Sessions
 
+const changeShelf = (changes: Partial<ThreadShelf>) => {
+	const shelf = { ...state.shelf, ...changes };
+	saveShelf(shelf);
+	setState(() => ({ shelf }));
+};
+export const pinThread = (id: string, before?: string) => {
+	if (!state.sessions[id] || state.shelf.archive.includes(id)) return;
+	changeShelf({ pins: movePin(state.shelf.pins, id, before) });
+};
+export const unpinThread = (id: string) => changeShelf({ pins: state.shelf.pins.filter((pin) => pin !== id) });
+export const reopenThread = () => {
+	const id = state.shelf.closed.find(
+		(id) => state.sessions[id] && state.workspaces[state.sessions[id].workspaceId]?.status === "active",
+	);
+	if (id) selectSession(id);
+};
+export const archiveThreads = (ids: readonly string[]) => {
+	const selected = new Set(ids.filter((id) => state.sessions[id] && !isWorking(state.sessions[id])));
+	if (!selected.size) return;
+	const keep = (id: string) => !selected.has(id);
+	const { pins, closed, archive } = state.shelf;
+	changeShelf({
+		pins: pins.filter(keep),
+		closed: closed.filter(keep),
+		archive: [...selected, ...archive.filter(keep)],
+	});
+	setState((current) => ({ closedTabs: new Set([...current.closedTabs, ...selected]) }));
+	if (state.selectedSessionId && selected.has(state.selectedSessionId) && state.selectedWorkspaceId)
+		selectWorkspace(state.selectedWorkspaceId);
+};
 export const selectSession = (sessionId: string) => {
 	const session = state.sessions[sessionId];
 	if (session === undefined) return;
+	const { archive, closed, unread } = state.shelf;
+	if (archive.includes(sessionId) || closed.includes(sessionId) || unread.includes(sessionId)) {
+		const keep = (id: string) => id !== sessionId;
+		changeShelf({ archive: archive.filter(keep), closed: closed.filter(keep), unread: unread.filter(keep) });
+	}
 	setState((current) => {
 		const closedTabs = new Set(current.closedTabs);
 		closedTabs.delete(sessionId);
@@ -614,6 +702,7 @@ const defaultChoice = () => {
 export const newChat = async (
 	workspaceId = state.selectedWorkspaceId,
 	agentKind?: AgentKind,
+	selectionModel?: { id: string; effort: string | null },
 ): Promise<string | null> => {
 	if (workspaceId === null) {
 		toast("Pick a workspace first.", "info");
@@ -624,9 +713,11 @@ export const newChat = async (
 	const model =
 		agent === undefined
 			? undefined
-			: agent.kind === choice?.agent.kind
-				? choice.model
-				: agent.models.find((item) => item.id === agent.defaultModel);
+			: selectionModel
+				? agent.models.find((item) => item.id === selectionModel.id)
+				: agent.kind === choice?.agent.kind
+					? choice.model
+					: agent.models.find((item) => item.id === agent.defaultModel);
 	if (agent === undefined || model === undefined) {
 		toast("No agent is available. Check Settings.", "info");
 		return null;
@@ -634,7 +725,12 @@ export const newChat = async (
 	const selection = currentSelection();
 	const session = await attempt(() =>
 		callDaemon((daemon) =>
-			daemon.createSession({ workspaceId, agent: agent.kind, model: model.id, effort: model.defaultEffort }),
+			daemon.createSession({
+				workspaceId,
+				agent: agent.kind,
+				model: model.id,
+				effort: selectionModel ? selectionModel.effort : model.defaultEffort,
+			}),
 		),
 	);
 	if (session === null) return null;
@@ -652,6 +748,28 @@ const settleSession = (sessionId: string, saved: AgentSession | null, undo: Part
 		if (saved !== null && saved.updatedAt < now.updatedAt) return {};
 		return { sessions: { ...current.sessions, [sessionId]: saved ?? { ...now, ...undo } } };
 	});
+
+const copying = new Set<string>();
+export async function copyThread(sessionId: string, branch?: { messageId: string; text: string }) {
+	if (copying.has(sessionId)) return;
+	copying.add(sessionId);
+	const selection = currentSelection();
+	try {
+		const session = await attempt(() =>
+			callDaemon((d) => d.forkSession({ sessionId, beforeMessageId: branch?.messageId ?? null })),
+		);
+		if (!session) return;
+		if (branch) keepDraft(session.id, { text: branch.text, images: [] });
+		setState((current) => ({ sessions: { ...current.sessions, [session.id]: session } }));
+		if (selection === currentSelection()) selectSession(session.id);
+		toast(
+			"Copied text only. The new agent receives up to 40 recent messages (48k characters). Files are unchanged.",
+			"info",
+		);
+	} finally {
+		copying.delete(sessionId);
+	}
+}
 
 export const renameSession = async (sessionId: string, title: string) => {
 	const before = state.sessions[sessionId];
@@ -672,20 +790,29 @@ export const searchFiles = (workspaceId: string, query: string) =>
 
 export const updateSessionSettings = async (
 	sessionId: string,
-	changes: Partial<Pick<AgentSession, "model" | "effort" | "mode">>,
+	changes: Partial<Pick<AgentSession, "agent" | "model" | "effort" | "mode">>,
 ) => {
 	const before = state.sessions[sessionId];
-	if (before === undefined) return;
-	const { model, effort, mode } = { ...before, ...changes };
-	setState((current) => ({
-		sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
-		settings: { ...current.settings, lastAgent: before.agent, lastModel: model },
-	}));
-	saveSettings(state.settings);
+	if (before === undefined) return false;
+	const { agent, model, effort, mode } = { ...before, ...changes };
+	const switching = agent !== before.agent;
+	if (!switching) {
+		setState((current) => ({
+			sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
+		}));
+	}
+
 	const saved = await attempt(() =>
-		callDaemon((daemon) => daemon.updateSessionSettings({ sessionId, model, effort, mode })),
+		callDaemon((daemon) =>
+			daemon.updateSessionSettings({ sessionId, expectedAgent: before.agent, agent, model, effort, mode }),
+		),
 	);
-	settleSession(sessionId, saved, { model: before.model, effort: before.effort, mode: before.mode });
+	if (saved !== null || (!switching && state.sessions[sessionId]?.agent === before.agent)) {
+		settleSession(sessionId, saved, { model: before.model, effort: before.effort, mode: before.mode });
+	}
+	if (saved === null) return false;
+	if (changes.model !== undefined) updateSettings({ lastAgent: saved.agent, lastModel: saved.model });
+	return true;
 };
 
 // Closing a tab only hides the chat. A running agent keeps working in the background, its chat stays in the
@@ -696,6 +823,8 @@ export const closeTab = (sessionId: string) => {
 	const remaining = workspaceTabs(state.sessions, state.closedTabs, session.workspaceId).filter(
 		(tab) => tab.id !== sessionId,
 	);
+	if (!state.shelf.archive.includes(sessionId))
+		changeShelf({ closed: [sessionId, ...state.shelf.closed.filter((id) => id !== sessionId)] });
 	setState((current) => ({ closedTabs: new Set([...current.closedTabs, sessionId]) }));
 	if (state.selectedSessionId !== sessionId) return;
 	const next = remaining.at(-1);
@@ -901,6 +1030,7 @@ const loadHistory = (sessionId: string, beforeSequence: number | null) =>
 	callDaemon((daemon) => daemon.loadSessionHistory({ sessionId, beforeSequence, limit: HISTORY_PAGE }));
 
 const openChat = async (sessionId: string) => {
+	const ready = beginTiming("Thread history");
 	closeChat();
 	setState(() => ({ chat: emptyChat(sessionId) }));
 	const generation = chatGeneration;
@@ -915,6 +1045,7 @@ const openChat = async (sessionId: string) => {
 		return;
 	}
 	setState((current) => (current.chat === null ? {} : { chat: applyEvents(current.chat, page) }));
+	ready();
 	takeStarted(sessionId, page);
 	// The subscription reads stored events after the page's last one, so events stored meanwhile are neither
 	// lost nor shown twice.

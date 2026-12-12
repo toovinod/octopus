@@ -24,6 +24,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { keepFullFiles } from "../lib/keepFullFiles.ts";
 import { logWarning } from "../lib/logWarning.ts";
 import { commentsOf, keepComments } from "../lib/pendingComments.ts";
+import { useDaemonValue } from "../lib/useDaemonValue.ts";
 import { commitPaths } from "../lib/commitPaths.ts";
 import { Hint } from "./Hint.tsx";
 import { Button } from "@repo/ui/components/button";
@@ -75,6 +76,7 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 	const reverts = useAppState((current) => current.reverts[workspace.id] ?? 0);
 	const [comments, setComments] = useState(() => commentsOf(workspace.id));
 	const [picked, setPicked] = useState<LineRange | null>(null);
+	const [staging, setStaging] = useState(false);
 	const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
 	const selection = useMemo<FileSelection>(
 		() => ({
@@ -244,6 +246,8 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 				</p>
 			) : null}
 			<CommitBar
+				staging={staging}
+				setStaging={setStaging}
 				workspace={workspace}
 				files={diff?.files ?? []}
 				excluded={excluded}
@@ -263,7 +267,7 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 					rows={rows}
 					mode={mode}
 					picking={picking}
-					selection={selection}
+					{...(!staging ? { selection } : {})}
 					onToggle={(file) => setToggled((current) => new Map(current).set(file.path, !isOpen(file)))}
 					onLoadFull={(path) => void loadFullFile(path)}
 				/>
@@ -282,6 +286,8 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 };
 
 const CommitBar = ({
+	staging,
+	setStaging,
 	workspace,
 	files,
 	excluded,
@@ -290,20 +296,49 @@ const CommitBar = ({
 	readonly workspace: Workspace;
 	readonly files: ReadonlyArray<DiffFile>;
 	readonly excluded: ReadonlySet<string>;
+	readonly staging: boolean;
+	readonly setStaging: (value: boolean) => void;
 	readonly onCommitted: () => void;
 }) => {
 	const [message, setMessage] = useState("");
-	const hasChanges = files.length > 0;
+	const [revision, refresh] = useState(0);
+	const { loaded: index } = useDaemonValue(
+		() => (staging ? callDaemon((d) => d.listIndexChanges({ workspaceId: workspace.id })) : Promise.resolve([])),
+		JSON.stringify([workspace.id, staging, revision]),
+	);
+	const changes = index.state === "ready" ? index.value : [];
+	const [page, setPage] = useState(0);
+	const lastPage = Math.max(0, Math.ceil(changes.length / 50) - 1);
+	const currentPage = Math.min(lastPage, page);
+	const stagedCount = useMemo(() => changes.filter((f) => f.staged).length, [changes]);
+	const hasChanges = staging ? stagedCount > 0 && !changes.some((f) => f.conflict) : files.length > 0;
 	const ticked = files.filter((file) => !excluded.has(file.path)).length;
-	const [busy, setBusy] = useState<"commit" | "push" | null>(null);
+	const [busy, setBusy] = useState<"commit" | "push" | "index" | null>(null);
+	const updateIndex = async (path: string, staged: boolean) => {
+		setBusy("index");
+		try {
+			await callDaemon((d) => d.setFileStaged({ workspaceId: workspace.id, path, staged }));
+		} catch (error) {
+			toast(errorMessage(error));
+		} finally {
+			refresh((n) => n + 1);
+			setBusy(null);
+		}
+	};
 	const commit = async () => {
 		setBusy("commit");
 		await callDaemon((daemon) =>
-			daemon.commit({ workspaceId: workspace.id, message, paths: commitPaths(files, excluded) }),
+			daemon.commit({
+				workspaceId: workspace.id,
+				message,
+				paths: staging ? null : commitPaths(files, excluded),
+				stagedOnly: staging,
+			}),
 		).then(
 			(result) => {
 				setMessage("");
 				toast(`Committed ${result.sha.slice(0, 7)}`, "info");
+				refresh((n) => n + 1);
 				onCommitted();
 			},
 			(failure: unknown) => toast(errorMessage(failure)),
@@ -319,36 +354,144 @@ const CommitBar = ({
 		setBusy(null);
 	};
 	return (
-		<form
-			className="flex shrink-0 items-center gap-1.5 border-b border-border px-3 py-2"
-			onSubmit={(event) => {
-				event.preventDefault();
-				if (message.trim() !== "" && ticked > 0) void commit();
-			}}
-		>
-			<Input
-				value={message}
-				onChange={(event) => setMessage(event.target.value)}
-				placeholder={hasChanges ? "Commit message" : "Nothing to commit"}
-				disabled={!hasChanges || busy !== null}
-				aria-label="Commit message"
-				className="h-8"
-			/>
-			<Button
-				variant="secondary"
-				type="submit"
-				size="sm"
-				disabled={!hasChanges || ticked === 0 || message.trim() === "" || busy !== null}
+		<>
+			<div className="flex items-center gap-2 border-b px-3 py-1.5 text-xs">
+				{["Working files", "Git staging"].map((label, i) => (
+					<button
+						type="button"
+						disabled={busy !== null}
+						key={label}
+						aria-pressed={staging === (i === 1)}
+						className="rounded-md px-2 py-1 text-muted-foreground hover:bg-muted aria-pressed:bg-accent aria-pressed:text-foreground"
+						onClick={() => setStaging(i === 1)}
+					>
+						{label}
+					</button>
+				))}
+				{staging && (
+					<Button
+						className="ml-auto"
+						variant="ghost"
+						size="icon-xs"
+						disabled={busy !== null}
+						aria-label="Refresh staging area"
+						onClick={() => refresh((n) => n + 1)}
+					>
+						<RefreshCwIcon />
+					</Button>
+				)}
+			</div>
+			{staging && (
+				<div className="max-h-52 shrink-0 overflow-auto border-b px-3 py-2 text-xs">
+					{index.state === "loading" ? (
+						"Reading index…"
+					) : index.state === "failed" ? (
+						index.message
+					) : !changes.length ? (
+						"Working tree clean"
+					) : (
+						<>
+							<p className="mb-1 text-muted-foreground">{stagedCount} staged · Diff below shows the whole workspace</p>
+							{lastPage > 0 && (
+								<div className="flex items-center justify-between">
+									<Button
+										type="button"
+										variant="ghost"
+										size="xs"
+										disabled={!currentPage}
+										onClick={() => setPage(currentPage - 1)}
+									>
+										Previous
+									</Button>
+									{currentPage + 1} / {lastPage + 1}
+									<Button
+										type="button"
+										variant="ghost"
+										size="xs"
+										disabled={currentPage === lastPage}
+										onClick={() => setPage(currentPage + 1)}
+									>
+										Next
+									</Button>
+								</div>
+							)}
+							{changes.slice(currentPage * 50, currentPage * 50 + 50).map((file) => (
+								<div className="flex items-center gap-1 py-1" key={file.path}>
+									<span className="min-w-0 flex-1 truncate font-mono" title={file.path}>
+										{file.path}
+									</span>
+									{file.conflict ? (
+										<span className="text-destructive">Resolve conflict</span>
+									) : (
+										<>
+											{file.staged && (
+												<Button
+													type="button"
+													variant="ghost"
+													size="xs"
+													disabled={busy !== null}
+													onClick={() => void updateIndex(file.path, false)}
+												>
+													Unstage
+												</Button>
+											)}
+											{file.unstaged && (
+												<Button
+													type="button"
+													variant="secondary"
+													size="xs"
+													disabled={busy !== null}
+													onClick={() => void updateIndex(file.path, true)}
+												>
+													{file.staged ? "Stage rest" : "Stage"}
+												</Button>
+											)}
+										</>
+									)}
+								</div>
+							))}
+						</>
+					)}
+				</div>
+			)}
+			<form
+				className="flex shrink-0 items-center gap-1.5 border-b border-border px-3 py-2"
+				onSubmit={(event) => {
+					event.preventDefault();
+					if (busy === null && hasChanges && message.trim() !== "" && (staging || ticked > 0)) void commit();
+				}}
 			>
-				<GitCommitIcon />
-				{ticked === files.length ? "Commit" : `Commit ${ticked} of ${files.length}`}
-			</Button>
-			<Hint label={`Push ${workspace.branch} to origin`}>
-				<Button variant="ghost" size="icon-sm" aria-label="Push" disabled={busy !== null} onClick={() => void push()}>
-					<UploadIcon />
+				<Input
+					value={message}
+					onChange={(event) => setMessage(event.target.value)}
+					placeholder={hasChanges ? "Commit message" : "Nothing to commit"}
+					disabled={!hasChanges || busy !== null}
+					aria-label="Commit message"
+					className="h-8"
+				/>
+				<Button
+					variant="secondary"
+					type="submit"
+					size="sm"
+					disabled={!hasChanges || (!staging && ticked === 0) || message.trim() === "" || busy !== null}
+				>
+					<GitCommitIcon />
+					{staging ? "Commit staged" : ticked === files.length ? "Commit all" : `Commit ${ticked} of ${files.length}`}
 				</Button>
-			</Hint>
-		</form>
+				<Hint label={`Push ${workspace.branch} to origin`}>
+					<Button
+						type="button"
+						variant="ghost"
+						size="icon-sm"
+						aria-label="Push"
+						disabled={busy !== null}
+						onClick={() => void push()}
+					>
+						<UploadIcon />
+					</Button>
+				</Hint>
+			</form>
+		</>
 	);
 };
 

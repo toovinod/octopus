@@ -1,9 +1,9 @@
 "use client";
 
-import { addProject, createProject, openDialog, useAppState } from "../lib/store.ts";
+import { startFolderThread, toast, addProject, createProject, openDialog, useAppState } from "../lib/store.ts";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
 import { isDesktop, pickFolder } from "../lib/desktop.ts";
-import { errorMessage } from "../lib/daemonRuntime.ts";
+import { errorMessage, errorTag } from "../lib/daemonRuntime.ts";
 import { isProjectFolderName } from "../lib/names.ts";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@repo/ui/components/dialog";
 import { Button } from "@repo/ui/components/button";
@@ -19,7 +19,9 @@ export const NewProjectDialog = () => {
 				<DialogContent>
 					<DialogHeader>
 						<DialogTitle>Add a project</DialogTitle>
-						<DialogDescription>Octopus works in git repositories on this computer.</DialogDescription>
+						<DialogDescription>
+							Start a thread on the current branch. No GitHub account or remote required.
+						</DialogDescription>
 					</DialogHeader>
 					<Tabs defaultValue="existing" className="gap-3">
 						<TabsList className="w-full">
@@ -76,10 +78,18 @@ const FolderField = ({
 );
 
 // After adding, the new project asks for its first workspace.
-const added = (projectId: string) => openDialog({ kind: "newWorkspace", projectId });
+const added = async (projectId: string) => {
+	openDialog(null);
+	try {
+		await startFolderThread(projectId);
+	} catch (error) {
+		toast(errorMessage(error));
+	}
+};
 
 const ExistingFolder = () => {
 	const [path, setPath] = useState("");
+	const [offer, setOffer] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	return (
@@ -88,17 +98,34 @@ const ExistingFolder = () => {
 			onSubmit={async (event) => {
 				event.preventDefault();
 				setBusy(true);
-				await addProject(path.trim()).then(
+				await addProject(path.trim(), offer).then(
 					(project) => added(project.id),
-					(failure: unknown) => setError(errorMessage(failure)),
+					(failure: unknown) => {
+						const canInit = !offer && errorTag(failure) === "NotAGitRepositoryError";
+						setOffer(canInit);
+						setError(
+							canInit
+								? "This folder needs local Git history. Initialize it without adding files or connecting to GitHub?"
+								: errorMessage(failure),
+						);
+					},
 				);
 				setBusy(false);
 			}}
 		>
-			<FolderField id="project-path" label="Repository folder" value={path} onChange={setPath} />
+			<FolderField
+				id="project-path"
+				label="Folder"
+				value={path}
+				onChange={(next) => {
+					setOffer(false);
+					setError(null);
+					setPath(next);
+				}}
+			/>
 			{error === null ? null : <p className="text-xs text-destructive">{error}</p>}
 			<Button type="submit" variant="default" className="self-end" disabled={busy || path.trim() === ""}>
-				Add project
+				{offer ? "Initialize locally and open" : "Open folder"}
 			</Button>
 		</form>
 	);

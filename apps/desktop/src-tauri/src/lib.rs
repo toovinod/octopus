@@ -1,3 +1,4 @@
+mod updates;
 use std::{
   io::Read,
   process::{Command, Stdio},
@@ -185,7 +186,8 @@ async fn daemon_connection(daemon: State<'_, Daemon>) -> Result<DaemonConnection
 async fn restart_daemon(app: tauri::AppHandle, daemon: State<'_, Daemon>) -> Result<DaemonConnection, String> {
   if daemon.status.send_if_modified(DaemonStatus::begin_restart) {
     drop(take_daemon_child(&app));
-    start_daemon(app.clone());
+    let handle = app.clone();
+    start_daemon(app.clone(), move || resolve_environment(&handle));
   }
   wait_for_connection(&daemon).await
 }
@@ -246,10 +248,55 @@ fn parse_login_env(output: &[u8]) -> Vec<(String, String)> {
     .collect()
 }
 
-fn spawn_daemon(app: &tauri::AppHandle) -> Result<CommandChild, Box<dyn std::error::Error>> {
+const INHERIT_MARKER: &str = "inherit-launch-environment";
+
+fn inherited(config: &std::path::Path) -> bool {
+  config.join(INHERIT_MARKER).is_file()
+}
+
+fn set_inherited(config: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+  let marker = config.join(INHERIT_MARKER);
+  if enabled {
+    std::fs::create_dir_all(config)?;
+    match std::fs::File::create_new(marker) {
+      Ok(_) => Ok(()),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && inherited(config) => Ok(()),
+      Err(e) => Err(e),
+    }
+  } else {
+    match std::fs::remove_file(marker) {
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+      result => result,
+    }
+  }
+}
+
+#[tauri::command]
+fn inherit_launch_environment(app: tauri::AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+  let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+  if let Some(value) = enabled {
+    set_inherited(&config, value).map_err(|e| e.to_string())?;
+  }
+  Ok(inherited(&config))
+}
+
+fn resolve_environment(app: &tauri::AppHandle) -> LoginEnvironment {
+  if app.path().app_config_dir().is_ok_and(|dir| inherited(&dir)) {
+    // The sidecar inherits the launch environment without overrides. This is intentional.
+    Some(Vec::new())
+  } else {
+    login_shell_env()
+  }
+}
+
+type LoginEnvironment = Option<Vec<(String, String)>>;
+
+fn spawn_daemon(
+  app: &tauri::AppHandle,
+  login_env: LoginEnvironment,
+) -> Result<CommandChild, Box<dyn std::error::Error>> {
   let token = generate_token()?;
   let mut sidecar = app.shell().sidecar("octopusd")?;
-  let login_env = login_shell_env();
   app.state::<Daemon>().login_env_missing.store(login_env.is_none(), Ordering::SeqCst);
   match login_env {
     Some(variables) => sidecar = sidecar.envs(variables),
@@ -293,10 +340,10 @@ fn spawn_daemon(app: &tauri::AppHandle) -> Result<CommandChild, Box<dyn std::err
 }
 
 // Reading the login shell's PATH can take seconds, so the window does not wait for it.
-fn start_daemon(app: tauri::AppHandle) {
+fn start_daemon(app: tauri::AppHandle, environment: impl FnOnce() -> LoginEnvironment + Send + 'static) {
   tauri::async_runtime::spawn_blocking(move || {
     let daemon = app.state::<Daemon>();
-    match spawn_daemon(&app) {
+    match spawn_daemon(&app, environment()) {
       Ok(child) => {
         let pid = child.pid();
         if let Ok(mut slot) = daemon.child.lock() {
@@ -311,12 +358,30 @@ fn start_daemon(app: tauri::AppHandle) {
   });
 }
 
+struct LaunchClock(Mutex<Option<std::time::Instant>>);
+
+impl LaunchClock {
+  fn finish(&self) -> Option<u64> {
+    self.0.lock().ok()?.take().map(|start| start.elapsed().as_millis() as u64)
+  }
+}
+
+#[tauri::command]
+fn workspace_rendered(clock: State<'_, LaunchClock>) -> Option<u64> {
+  let duration = clock.finish()?;
+  log::info!("Workspace frame after {duration} ms");
+  Some(duration)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  let clock = LaunchClock(Mutex::new(Some(std::time::Instant::now())));
   tauri::Builder::default()
     // First, so a second launch hands over to the running app before it starts a second daemon on the same
     // data dir, which would fail and leave that window stuck on "The daemon stopped".
     .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_windows(app)))
+    .manage(clock)
+    .plugin(tauri_plugin_updater::Builder::new().build())
     .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_dialog::init())
     .plugin(tauri_plugin_notification::init())
@@ -341,7 +406,27 @@ pub fn run() {
       app.manage(QuitCheck(Mutex::new(None)));
       #[cfg(target_os = "macos")]
       app.set_menu(app_menu(app.handle())?)?;
-      start_daemon(app.handle().clone());
+      // Overlap interactive shell startup with WebKit. Only launch the sidecar once
+      // window creation succeeds, and read a fresh environment on explicit restarts.
+      let handle = app.handle().clone();
+      let environment = thread::Builder::new().name("login-env".into()).spawn(move || resolve_environment(&handle));
+      let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+      #[cfg(target_os = "macos")]
+      let window = if objc2::available!(macos = 15.0) {
+        let mtm = objc2::MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
+        // SAFETY: WKWebViewConfiguration is initialized on the main thread. On macOS 15+
+        // setWritingToolsBehavior: accepts NSInteger, with -1 meaning NSWritingToolsBehaviorNone.
+        let config = unsafe {
+          let config = objc2_web_kit::WKWebViewConfiguration::new(mtm);
+          let _: () = objc2::msg_send![&*config, setWritingToolsBehavior: -1_isize];
+          config
+        };
+        window.with_webview_configuration(config)
+      } else {
+        window
+      };
+      window.build()?;
+      start_daemon(app.handle().clone(), move || environment.ok()?.join().ok().flatten());
       Ok(())
     })
     .on_window_event(|window, event| {
@@ -362,6 +447,10 @@ pub fn run() {
       daemon_connection,
       daemon_stopped,
       login_env_missing,
+      inherit_launch_environment,
+      workspace_rendered,
+      updates::check_release,
+      updates::install_release,
       quit_checked,
       restart_daemon,
       set_quit_warning
@@ -507,6 +596,26 @@ fn quit(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn reconnects_cannot_replace_launch_time() {
+    let clock = LaunchClock(Mutex::new(Some(std::time::Instant::now())));
+    assert!(clock.finish().is_some());
+    assert_eq!(clock.finish(), None);
+  }
+
+  #[test]
+  fn launch_environment_is_opt_in_reversible_and_idempotent() {
+    let dir = std::env::temp_dir().join(format!("octopus-env-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(!inherited(&dir));
+    for enabled in [true, true, false, false] {
+      set_inherited(&dir, enabled).unwrap();
+      assert_eq!(inherited(&dir), enabled);
+    }
+    std::fs::remove_dir(dir).unwrap();
+  }
+
   use tauri_plugin_shell::process::TerminatedPayload;
 
   fn connection() -> DaemonConnection {

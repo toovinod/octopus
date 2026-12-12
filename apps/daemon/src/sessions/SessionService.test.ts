@@ -22,12 +22,19 @@ import {
 	Stream,
 } from "effect";
 import {
+	agentSession,
+	sessionAttachment,
+	sessionEvent,
+	task,
+	taskRun,
+	workspace as workspaceTable,
+} from "../database/schema.ts";
+import {
 	commandWithApproval,
 	TEST_CLAUDE_LOGIN_URL,
 	TEST_LOGIN_URL,
 	testAgentServices,
 } from "../testing/testAgentServices.ts";
-import { agentSession, sessionAttachment, sessionEvent, workspace as workspaceTable } from "../database/schema.ts";
 import { runInTempDir, runServiceTest, type Services, withServices } from "../testing/runServiceTest.ts";
 import { type AgentSession, makeAgentSession, unsentNotice } from "../agents/makeAgentSession.ts";
 import type { AgentSessionStatus, AgentKind, AgentMode } from "@repo/contracts/AgentSession";
@@ -535,6 +542,41 @@ describe("SessionService", () => {
 		]);
 	});
 
+	test("fork copies only preceding text, starts independently and rejects unknown cuts", async () => {
+		const recording: Recording = {
+			kind: "codex",
+			nativeSessionId: "original",
+			turns: [messages("one", 1), messages("two", 1)],
+		};
+		await runWithRecording(recording, (dir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const source = yield* addSession(dir);
+				yield* sessions.sendMessage(source.id, "first", [], false);
+				yield* waitForStored(source.id, 4);
+				yield* sessions.sendMessage(source.id, "second", [], false);
+				yield* waitForStored(source.id, 7);
+				const history = yield* sessions.history(source.id, null, 20);
+				const cut = history[4]?.event;
+				if (cut?.type !== "user.message") throw new Error("missing prompt");
+				const branch = yield* sessions.fork(source.id, cut.itemId);
+				expect(branch.nativeSessionId).toBeNull();
+				const copied = yield* sessions.history(branch.id, null, 20);
+				expect(sequences(copied)).toEqual([0, 1]);
+				expect(copied.map((row) => row.event.type)).toEqual(["user.message", "message.completed"]);
+				const first = copied[0]?.event;
+				if (first?.type !== "user.message") throw new Error("missing prior context");
+				expect(first.itemId.startsWith("copy:")).toBe(true);
+				const duplicate = yield* sessions.fork(source.id, null);
+				expect(yield* sessions.history(duplicate.id, null, 20)).toHaveLength(4);
+				expect(yield* Effect.isFailure(sessions.fork(source.id, "bad"))).toBe(true);
+				expect(yield* sessions.list(source.workspaceId)).toHaveLength(3);
+				yield* sessions.sendMessage(branch.id, "alternative", [], false);
+				yield* waitForStored(branch.id, 6);
+				expect(yield* sessions.history(source.id, null, 20)).toEqual(history);
+			}),
+		);
+	});
 	test("pages stored history backwards, and a subscription after the latest page joins it", async () => {
 		// session.started, the user message and 8 agent events: sequences 0 to 9.
 		const recording: Recording = { kind: "codex", nativeSessionId: "thread-pages", turns: [messages("first", 7)] };
@@ -545,6 +587,13 @@ describe("SessionService", () => {
 				const empty = yield* sessions.history(session.id, null, 4);
 				yield* sessions.sendMessage(session.id, "first", [], false);
 				yield* waitForStored(session.id, 10);
+				expect((yield* sessions.list(session.workspaceId)).find((row) => row.id === session.id)?.title).toBe("first");
+				expect(yield* sessions.searchConversations("FIRST")).toEqual([
+					{ sessionId: session.id, sequence: 1, excerpt: "first" },
+				]);
+				expect((yield* sessions.searchConversations("ok")).length).toBe(7);
+				expect(yield* sessions.searchConversations("%%")).toEqual([]);
+				expect(yield* sessions.searchConversations("thread-pages")).toEqual([]);
 				const latest = yield* sessions.history(session.id, null, 4);
 				const before = yield* sessions.history(session.id, 6, 4);
 				const oldest = yield* sessions.history(session.id, 2, 4);
@@ -1196,6 +1245,95 @@ describe("SessionService", () => {
 				unsentNotice([{ id: "", text: "then commit", images: [] }]),
 			);
 		});
+	});
+
+	test("switches providers in place only between turns and never resumes another provider", async () => {
+		const codex = spyOn(makeReplayAdapter(commandWithApproval));
+		const replay = makeReplayAdapter({ ...commandWithApproval, kind: "claude" });
+		const contexts: Array<string | undefined> = [];
+		const claude = spyOn({
+			...replay,
+			startSession: (input) =>
+				Effect.map(replay.startSession(input), (handle) => ({
+					...handle,
+					sendMessage: (message, options) => {
+						contexts.push(message.priorConversation);
+						return handle.sendMessage(message, options);
+					},
+				})),
+		});
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex: codex.spy, claude: claude.spy }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const { id, workspaceId } = yield* addSession(tempDir);
+					yield* sessions.setApiKey("claude", Redacted.make("sk-ant-test"));
+					yield* sessions.setAuthMode("claude", "apiKey");
+					const change = (agent: AgentKind) =>
+						sessions.updateSettings(id, { model: "replay", effort: null, mode: "fullAccess" }, agent);
+					yield* sessions.sendMessage(id, "first prompt", [], false);
+					yield* waitForStatus(id, "awaitingApproval");
+					expect((yield* Effect.flip(change("claude")))._tag).toBe("ProviderChangeError");
+					yield* sessions.respondToApproval(id, "0", "allowOnce");
+					yield* waitForStatus(id, "idle");
+					const history = yield* storedEvents(id);
+					expect(yield* change("claude")).toMatchObject({
+						id,
+						agent: "claude",
+						authMode: "apiKey",
+						mode: "ask",
+						nativeSessionId: null,
+					});
+					expect(yield* storedEvents(id)).toEqual(history);
+					yield* sessions.listCommands(id);
+					yield* sessions.stop(id);
+					yield* sessions.sendMessage(id, "second prompt", [], false);
+					yield* waitForStatus(id, "awaitingApproval");
+					expect(contexts[0]).toContain("first prompt");
+					expect(contexts[0]).not.toContain("second prompt");
+					yield* sessions.stop(id);
+					expect((yield* change("codex")).authMode).toBe("subscription");
+					yield* sessions.sendMessage(id, "third prompt", [], false);
+					yield* waitForStatus(id, "awaitingApproval");
+					expect(yield* sessions.list(workspaceId)).toHaveLength(1);
+					expect(claude.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
+					expect(codex.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
+				}),
+			),
+		);
+	});
+
+	test("a task run keeps its provider even while idle", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const { id, workspaceId } = yield* addSession(tempDir);
+				const database = yield* LocalDatabase;
+				yield* database.query((db) =>
+					db.insert(task).values({ id: "task", workspaceId, status: "running", state: { sessionId: id } }),
+				);
+				yield* database.query((db) =>
+					db.insert(taskRun).values({
+						taskId: "task",
+						attempt: 1,
+						sessionId: id,
+						workspaceId,
+						status: "running",
+						startedAt: "now",
+						updatedAt: "now",
+						result: "",
+					}),
+				);
+				expect(
+					(yield* Effect.flip(sessions.updateSettings(id, { model: "replay", effort: null, mode: "ask" }, "claude")))
+						._tag,
+				).toBe("ProviderChangeError");
+				expect((yield* sessions.list(workspaceId))[0]?.agent).toBe("codex");
+			}),
+		);
 	});
 
 	test("stopSession ends the process and the next message resumes with the native id", async () => {

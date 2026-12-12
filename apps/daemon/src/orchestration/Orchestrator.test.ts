@@ -3,6 +3,7 @@ import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
+import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
 import { Effect, Schedule } from "effect";
@@ -67,3 +68,61 @@ test("startup delivers a pending follow-up even if the first turn finished while
 			);
 		}),
 	));
+
+test(
+	"selective handoff keeps permissions and isolates the continuation exactly once",
+	() =>
+		runInTempDir((dir) =>
+			withServices(join(dir, "data"))(
+				Effect.gen(function* () {
+					const projects = yield* ProjectService;
+					const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+					yield* projects.setTrust(project.id, true);
+					const workspace = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+					const store = yield* makeTaskStore;
+					const tasks = yield* Orchestrator;
+					const original = yield* store.create(
+						{
+							workspaceId: workspace.id,
+							agent: "claude",
+							model: "replay",
+							role: "review",
+							isolated: false,
+							parentId: null,
+							dependsOn: [],
+							checkpoint: null,
+							prompt: "excluded objective",
+						},
+						workspace.id,
+						["excluded mailbox"],
+					);
+					yield* store.save(original, { status: "completed", result: "excluded result", attempt: 1 }, "completed", "");
+					const target = {
+						agent: "codex",
+						model: "replay",
+						workspace: "isolated",
+						include: { objective: false, progress: true, files: false, findings: false, outstanding: false },
+					};
+					expect(yield* Effect.isFailure(tasks.control(original.id, "handoff", JSON.stringify(target)))).toBe(true);
+					const body = JSON.stringify({ ...target, instructions: "Check the README" });
+					const id = yield* tasks.control(original.id, "handoff", body, "copy");
+					expect(yield* tasks.control(original.id, "handoff", body, "copy")).toBe(id);
+					const row = yield* store
+						.get(id)
+						.pipe(
+							Effect.repeat({ schedule: Schedule.spaced("30 millis"), until: (r) => !!r.executionWorkspaceId }),
+							Effect.timeout("5 seconds"),
+						);
+					expect(row.executionWorkspaceId).not.toBe(workspace.id);
+					expect(row.role).toBe("review");
+					expect(row.agent).toBe("codex");
+					expect(row.prompt).toContain("Check the README");
+					expect(row.prompt + row.messages.join("")).not.toContain("excluded");
+					expect(row.messages.join("")).not.toContain("workspace");
+					expect(row.messages.join("")).toContain("completed");
+					yield* tasks.control(id, "cancel", "");
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	10000,
+);

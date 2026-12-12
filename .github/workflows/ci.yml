@@ -23,6 +23,13 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      - name: Protect existing migrations
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git diff --exit-code --no-renames --diff-filter=MDT "$BASE" HEAD -- apps/daemon/src/database/migrations packages/db-cloud/drizzle
       - run: bun run lint
       - run: bun run check-types
       # Creating a project makes its first commit, which needs an identity. Runners have none.

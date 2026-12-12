@@ -203,7 +203,23 @@ const toolOutput = (item: ThreadItem) => {
 	if ("aggregatedOutput" in item && item.aggregatedOutput !== null) {
 		return keepOutputTail(item.aggregatedOutput);
 	}
-	return "error" in item && item.error !== null ? item.error.message : null;
+	if ("error" in item && item.error !== null) return item.error.message;
+	if ("result" in item && item.result) {
+		const text = item.result.content
+			.flatMap((part) =>
+				typeof part === "object" &&
+				part !== null &&
+				"type" in part &&
+				part.type === "text" &&
+				"text" in part &&
+				typeof part.text === "string"
+					? [part.text]
+					: [],
+			)
+			.join("\n");
+		return text ? keepOutputTail(text) : null;
+	}
+	return null;
 };
 
 const checkVersion = Effect.fn("CodexAdapter.checkVersion")(function* (executable: string) {
@@ -321,6 +337,17 @@ const handleNotification = Effect.fnUntraced(function* (
 			yield* Effect.logInfo("Codex withdrew a request").pipe(Effect.annotateLogs({ requestId }));
 			yield* session.cancelApproval(requestId);
 			return yield* session.cancelQuestions(requestId);
+		}
+		case "item/commandExecution/outputDelta":
+		case "item/fileChange/outputDelta": {
+			const { itemId, delta } = yield* decodeCodex(AgentMessageDelta)(params);
+			return yield* session.emit({ type: "tool.delta", itemId, text: delta });
+		}
+		case "item/mcpToolCall/progress": {
+			const { itemId, message } = yield* decodeCodex(Schema.Struct({ itemId: Schema.String, message: Schema.String }))(
+				params,
+			);
+			return yield* session.emit({ type: "tool.delta", itemId, text: `${message}\n` });
 		}
 		case "item/agentMessage/delta": {
 			const { itemId, delta } = yield* decodeCodex(AgentMessageDelta)(params);
@@ -880,6 +907,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 									threadId,
 									model,
 									effort,
+									summary: "auto",
 									...turnPolicies[mode],
 									// Sent every turn, so leaving plan mode is as explicit as entering it. Null instructions
 									// use Codex's built-in ones for the mode.
