@@ -354,11 +354,18 @@ fn spawn_daemon(
 fn start_daemon(app: tauri::AppHandle, environment: impl FnOnce() -> LoginEnvironment + Send + 'static) {
   tauri::async_runtime::spawn_blocking(move || {
     let daemon = app.state::<Daemon>();
-    match spawn_daemon(&app, environment()) {
+    let env = environment();
+    if daemon.quitting.load(Ordering::SeqCst) {
+      return;
+    }
+    match spawn_daemon(&app, env) {
       Ok(child) => {
         let pid = child.pid();
         if let Ok(mut slot) = daemon.child.lock() {
-          *slot = Some((child, pid));
+          // A late spawn must close stdin if shutdown already drained the slot.
+          if !daemon.quitting.load(Ordering::SeqCst) {
+            *slot = Some((child, pid));
+          }
         }
       }
       Err(error) => {
