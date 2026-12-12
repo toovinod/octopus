@@ -48,14 +48,22 @@ test("journal restores missing task and run projections, isolates receipts and c
 			expect((yield* store.diagnostics(row.id, null)).dispatches).toEqual([
 				{ kind: "launch", attempt: 1, status: "pending", count: 1 },
 			]);
-			const failed = yield* store.save(started, { status: "failed", result: "failed" });
+			const failed = yield* store.save(started, { status: "failed", result: "failed", sessionId: "first-session" });
 			expect(yield* store.pendingFor(row.id, 1)).toHaveLength(0);
 			const queued = yield* store.save(failed, { status: "queued", result: "" });
-			const finished = yield* store.save(queued, { status: "completed", attempt: 2, result: "ok" });
+			const finished = yield* store.save(queued, {
+				status: "completed",
+				attempt: 2,
+				result: "ok",
+				sessionId: "retry-session",
+			});
 			yield* db.query((client) => client.delete(task).where(eq(task.id, row.id)));
 			yield* store.recover;
 			yield* store.recover;
 			expect(yield* store.get(row.id)).toEqual(finished);
+			expect(yield* store.origin("first-session")).toEqual({ workspaceId: workspace.id, taskId: row.id, attempt: 1 });
+			expect(yield* store.origin("retry-session")).toEqual({ workspaceId: workspace.id, taskId: row.id, attempt: 2 });
+			expect(yield* store.origin("ordinary-chat")).toBeNull();
 			const runs = yield* db.query((client) =>
 				client.select().from(taskRun).where(eq(taskRun.taskId, row.id)).orderBy(taskRun.attempt),
 			);

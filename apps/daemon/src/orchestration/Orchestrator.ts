@@ -902,6 +902,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			create: (input: TaskInput) => guard(lock.withPermit(create(input))),
 			list: (id: string) => guard(store.list(id)),
 			diagnostics: (id: string, before: number | null) => guard(store.diagnostics(id, before)),
+			origin: (sessionId: string) => guard(store.origin(sessionId)),
 			watch: (id: string) => store.watch(id).pipe(Stream.mapError((error) => rejectTask(publicError(error).message))),
 			control: (id: string, action: string, text: string, requestId?: string) =>
 				guard(

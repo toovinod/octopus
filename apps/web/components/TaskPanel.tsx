@@ -4,11 +4,11 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@repo/ui/
 import { AgentMap } from "./AgentMap.tsx";
 import { Maximize2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { Task, TaskInput, TaskUpdate, TaskEvent, TaskDiagnostics } from "@repo/contracts/TaskRpcs";
-import { callDaemon, errorMessage, followDaemon } from "../lib/daemonRuntime.ts";
+import type { Task, TaskInput, TaskEvent, TaskDiagnostics } from "@repo/contracts/TaskRpcs";
+import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
 import { openTaskSession, useAppState } from "../lib/store.ts";
-import { followReattaching } from "../lib/followReattaching.ts";
-import { mergeRows, taskGraph } from "../lib/taskGraph.ts";
+import { useTeam } from "./TeamActivity.tsx";
+import { taskGraph } from "../lib/taskGraph.ts";
 
 const field = "mt-1 block w-full min-w-0 rounded-md border bg-background px-2 py-1.5 text-foreground";
 const button = "rounded-md border px-2.5 py-1.5 font-medium hover:bg-muted disabled:opacity-50";
@@ -29,47 +29,20 @@ type Action =
 
 export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visible: boolean }) {
 	const [expanded, setExpanded] = useState(false);
-	const [feed, setFeed] = useState<TaskUpdate | null>(null);
+	const { feed, failure, connected, refresh, origin } = useTeam();
 	const tasks = feed?.tasks ?? [];
 	const loaded = feed !== null;
-	const [failure, setFailure] = useState("");
-	const [connected, setConnected] = useState(false);
-	const [revision, refresh] = useState(0);
 	const [selected, setSelected] = useState("");
 	const [creating, setCreating] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
 	const [feedback, setFeedback] = useState("");
-	// biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly opens a new stream.
 	useEffect(() => {
-		setConnected(false);
-		if (!visible) {
-			setExpanded(false);
-			return;
-		}
-		return followReattaching<TaskUpdate>((handlers) => followDaemon((d) => d.watchTasks({ workspaceId }), handlers), {
-			onItem(update) {
-				setFeed((old) => ({
-					snapshot: update.snapshot,
-					tasks: mergeRows(old?.tasks ?? [], update.tasks, update.snapshot),
-					events: mergeRows(old?.events ?? [], update.events, update.snapshot).slice(-500),
-				}));
-				setFailure("");
-				setConnected(true);
-			},
-			onDrop() {
-				setConnected(false);
-				setFailure("Connection lost. Reconnecting…");
-			},
-			onReattach() {
-				setConnected(false);
-			},
-			onEnd(error) {
-				setConnected(false);
-				setFailure(error === null ? "Task stream closed." : errorMessage(error));
-			},
-		});
-	}, [visible, workspaceId, revision]);
+		if (!visible) setExpanded(false);
+	}, [visible]);
+	useEffect(() => {
+		if (origin?.taskId) setSelected(origin.taskId);
+	}, [origin?.taskId]);
 	const graph = taskGraph(tasks);
 	const approvals = tasks.filter((t) => t.status === "awaitingApproval");
 	const current = tasks.find((t) => t.id === selected);
@@ -142,7 +115,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 				{failure && (
 					<p role="alert" className="text-destructive">
 						{failure}{" "}
-						<button type="button" className={button} onClick={() => refresh((n) => n + 1)}>
+						<button type="button" className={button} onClick={() => refresh()}>
 							Reconnect
 						</button>
 					</p>
@@ -168,9 +141,12 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 					</div>
 				)}
 				<fieldset disabled={!connected} className="min-w-0 space-y-3">
+					{creating && origin && origin.workspaceId !== workspaceId && (
+						<p className="text-attention">New tasks start in the team’s original workspace.</p>
+					)}
 					{creating && (
 						<CreateTask
-							workspaceId={workspaceId}
+							workspaceId={origin?.workspaceId ?? workspaceId}
 							tasks={tasks}
 							create={(input) =>
 								run(async () => {
@@ -260,8 +236,8 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 										onClick={() =>
 											void run(async () => {
 												await openTaskSession(
-													workspaceId,
-													current.executionWorkspaceId ?? workspaceId,
+													current.workspaceId,
+													current.executionWorkspaceId ?? current.workspaceId,
 													current.sessionId,
 												);
 												setExpanded(false);
@@ -425,7 +401,9 @@ function CreateTask({
 	tasks: readonly Task[];
 	create: (input: TaskInput) => Promise<boolean>;
 }) {
-	const chat = useAppState((s) => (s.chat?.sessionId === s.selectedSessionId ? s.chat : null));
+	const chat = useAppState((s) =>
+		s.selectedWorkspaceId === workspaceId && s.chat?.sessionId === s.selectedSessionId ? s.chat : null,
+	);
 	const [maxChildren, setMaxChildren] = useState("3");
 	const [team, setTeam] = useState(false);
 	const [parallel, setParallel] = useState("2");

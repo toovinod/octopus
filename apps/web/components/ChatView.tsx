@@ -24,6 +24,7 @@ import { Input } from "@repo/ui/components/input";
 import { Kbd } from "@repo/ui/components/kbd";
 import { PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
 import type { AgentSession } from "@repo/contracts/AgentSession";
+import { TeamActivity } from "./TeamActivity.tsx";
 import { ChatTimeline } from "./ChatTimeline.tsx";
 import { Hint } from "./Hint.tsx";
 import { StatusDot } from "./StatusDot.tsx";
@@ -103,6 +104,7 @@ export const ChatView = () => {
 					className="flex min-h-0 flex-1 flex-col"
 				>
 					{/* Keyed so each chat gets its own timeline (scroll position, measurements, stick-to-end) and composer. */}
+					<TeamActivity key={session.id + "-team"} />
 					<OpenChat key={session.id} session={session} workspacePath={workspace.path} />
 				</div>
 			)}

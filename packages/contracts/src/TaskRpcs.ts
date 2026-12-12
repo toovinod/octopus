@@ -106,6 +106,11 @@ export class TaskRpcs extends RpcGroup.make(
 		success: TaskDiagnostics,
 		error: TaskError,
 	}),
+	Rpc.make("taskOrigin", {
+		payload: { sessionId: Schema.String },
+		success: Schema.NullOr(Schema.Struct({ workspaceId: Schema.String, taskId: Schema.String, attempt: Schema.Int })),
+		error: TaskError,
+	}),
 	Rpc.make("watchTasks", {
 		payload: { workspaceId: Schema.String },
 		success: TaskUpdate,

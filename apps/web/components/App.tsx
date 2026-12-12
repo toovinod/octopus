@@ -31,6 +31,7 @@ import { NewProjectDialog } from "./NewProjectDialog.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import { SettingsDialog } from "./SettingsDialog.tsx";
 import { getState } from "../lib/store.ts";
+import { TeamProvider } from "./TeamActivity.tsx";
 import { SidePanel } from "./SidePanel.tsx";
 import { ChatView } from "./ChatView.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -245,35 +246,37 @@ export const App = () => {
 	return (
 		<SidebarProvider className="h-full min-h-0">
 			<TooltipProvider delayDuration={400}>
-				<ResizablePanelGroup>
-					<ResizablePanel id="sidebar" defaultSize="18" minSize={200} maxSize="30">
-						<Sidebar />
-					</ResizablePanel>
-					<ResizableHandle />
-					<ResizablePanel id="chat" minSize={360}>
-						<ChatView />
-					</ResizablePanel>
-					{hasWorkspace ? (
-						<>
-							<ResizableHandle />
-							<ResizablePanel
-								id="panel"
-								panelRef={panelRef}
-								defaultSize="36"
-								minSize={320}
-								collapsible
-								collapsedSize={0}
-								// Dragging the panel shut or open counts as closing or opening it.
-								onResize={() => {
-									const collapsed = panelRef.current?.isCollapsed();
-									if (collapsed !== undefined && collapsed === getState().panel.open) setPanel({ open: !collapsed });
-								}}
-							>
-								<SidePanel />
-							</ResizablePanel>
-						</>
-					) : null}
-				</ResizablePanelGroup>
+				<TeamProvider>
+					<ResizablePanelGroup>
+						<ResizablePanel id="sidebar" defaultSize="18" minSize={200} maxSize="30">
+							<Sidebar />
+						</ResizablePanel>
+						<ResizableHandle />
+						<ResizablePanel id="chat" minSize={360}>
+							<ChatView />
+						</ResizablePanel>
+						{hasWorkspace ? (
+							<>
+								<ResizableHandle />
+								<ResizablePanel
+									id="panel"
+									panelRef={panelRef}
+									defaultSize="36"
+									minSize={320}
+									collapsible
+									collapsedSize={0}
+									// Dragging the panel shut or open counts as closing or opening it.
+									onResize={() => {
+										const collapsed = panelRef.current?.isCollapsed();
+										if (collapsed !== undefined && collapsed === getState().panel.open) setPanel({ open: !collapsed });
+									}}
+								>
+									<SidePanel />
+								</ResizablePanel>
+							</>
+						) : null}
+					</ResizablePanelGroup>
+				</TeamProvider>
 				<CommandPalette />
 				<NewProjectDialog />
 				<NewWorkspaceDialog />
