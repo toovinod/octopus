@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.1](https://github.com/toovinod/octopus/compare/v0.2.0...v0.2.1) (2026-12-12)
+
+
+### Features
+
+* connect implementation tasks to reviews and retain worktree outcomes ([c8f7224](https://github.com/toovinod/octopus/commit/c8f7224360b007af7227e4593b6183e2c3b2a5bb))
+* improve desktop startup, thread loading and team review ([#11](https://github.com/toovinod/octopus/issues/11)) ([27bc24e](https://github.com/toovinod/octopus/commit/27bc24e21155505bfed99a8c50b7af9e81aa6176))
+* show provider-reported context use for each task attempt ([f17f26e](https://github.com/toovinod/octopus/commit/f17f26edf44c3ecc4f2f3cf4bcc2727bbac04baa))
+
+
+### Bug Fixes
+
+* defer macOS message editor until explicit interaction to avoid Siri on hover ([3e73e85](https://github.com/toovinod/octopus/commit/3e73e854f793caf64bf07bb485fa85f31426beda))
+* package the original ARM64 Bun daemon after GTK deployment ([abf4bc3](https://github.com/toovinod/octopus/commit/abf4bc38f323d40669cbeb9cc2a1b340d76de49d))
+* reject invalid task provider selections ([#12](https://github.com/toovinod/octopus/issues/12)) ([550147c](https://github.com/toovinod/octopus/commit/550147c0a57d590fe4f8491ff98798e712b2e41a))
+* restore directory traversal permissions after AppImage extraction ([b6aa2c1](https://github.com/toovinod/octopus/commit/b6aa2c1ba242f7ac3b0e290cf87927c9a15873b6))
+* sign and verify macOS disk images before release uploads ([8205313](https://github.com/toovinod/octopus/commit/82053137a860e9ac390185445c63f66883f03e5b))
+* skip late daemon starts during desktop shutdown ([26c9914](https://github.com/toovinod/octopus/commit/26c9914c8866a90d911a03f56d10bb95a444c348))
+* suppress Write with Siri in Octopus on macOS 27 ([#13](https://github.com/toovinod/octopus/issues/13)) ([68fa769](https://github.com/toovinod/octopus/commit/68fa769e16ca4de3c5d3f3c4c7adbebcb89515ec))
+* validate task providers and derive discovery from the agent contract ([b4caa49](https://github.com/toovinod/octopus/commit/b4caa495cfc01466d972db30df5259d0cf740669))
+* verify macOS and Linux ARM64 packaging and defer the idle macOS editor ([#9](https://github.com/toovinod/octopus/issues/9)) ([e3223b1](https://github.com/toovinod/octopus/commit/e3223b122f72f76c8b3013b0d71854d0fc889a37))
+* verify signed macOS images before release ([e3223b1](https://github.com/toovinod/octopus/commit/e3223b122f72f76c8b3013b0d71854d0fc889a37))
+
+
+### Performance Improvements
+
+* allow a noninteractive login shell for faster desktop startup ([37adea6](https://github.com/toovinod/octopus/commit/37adea6ab80c43c906fde45c5dcd8eba374561f4))
+* limit initial history replay for idle threads ([9fb43c0](https://github.com/toovinod/octopus/commit/9fb43c02470d5e5c211cc7bfe12bcb1044bd780a))
+
 ## [0.2.0](https://github.com/toovinod/octopus/compare/v0.1.3...v0.2.0) (2026-12-12)
 
 
