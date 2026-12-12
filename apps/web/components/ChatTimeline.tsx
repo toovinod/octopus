@@ -72,7 +72,12 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 							className="absolute inset-x-6"
 							style={{ transform: `translateY(${row.start}px)` }}
 						>
-							<ChatItemView expandReasoning={reasoning === "expanded"} item={item} sessionId={chat.sessionId} />
+							<ChatItemView
+								teamLead={Boolean(task?.team)}
+								expandReasoning={reasoning === "expanded"}
+								item={item}
+								sessionId={chat.sessionId}
+							/>
 						</div>
 					);
 				})}

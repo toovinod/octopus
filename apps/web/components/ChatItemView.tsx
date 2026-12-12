@@ -69,13 +69,19 @@ export const ChatItemView = memo(
 		item,
 		sessionId,
 		expandReasoning,
+		teamLead,
 	}: {
 		readonly expandReasoning: boolean;
+		readonly teamLead: boolean;
 		readonly item: ChatItem;
 		readonly sessionId: string;
 	}) => {
 		switch (item.kind) {
-			case "user":
+			case "user": {
+				const intro = teamLead
+					? item.text.match(/^You lead an Octopus team\. Use delegate_task [^\n]+\n\n(?=\S)/)?.[0]
+					: undefined;
+				const prompt = intro ? item.text.slice(intro.length) : item.text;
 				return (
 					<div className="group flex flex-col items-end gap-1.5">
 						{item.attachments.length === 0 ? null : (
@@ -85,15 +91,21 @@ export const ChatItemView = memo(
 								))}
 							</div>
 						)}
-						{item.text === "" ? null : (
-							<div className="max-w-[85%] rounded-xl bg-muted px-3 py-2 whitespace-pre-wrap">{item.text}</div>
+						{intro && (
+							<details className="max-w-[85%] text-xs text-muted-foreground">
+								<summary className="cursor-pointer text-right">Team instructions</summary>
+								<p className="mt-2">{intro}</p>
+							</details>
+						)}
+						{prompt === "" ? null : (
+							<div className="max-w-[85%] rounded-xl bg-muted px-3 py-2 whitespace-pre-wrap">{prompt}</div>
 						)}
 						<div className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
 							<Button
 								variant="ghost"
 								size="xs"
 								title="Copy earlier text and edit this prompt in a new thread"
-								onClick={() => void copyThread(sessionId, { messageId: item.messageId, text: item.text })}
+								onClick={() => void copyThread(sessionId, { messageId: item.messageId, text: prompt })}
 							>
 								<GitForkIcon />
 								Fork here
@@ -112,6 +124,7 @@ export const ChatItemView = memo(
 						</div>
 					</div>
 				);
+			}
 			case "assistant":
 				return <AssistantMessage text={item.text} streaming={item.streaming} />;
 			case "reasoning":

@@ -93,7 +93,9 @@ export const Composer = memo(
 		}, [token?.start, token?.query]);
 
 		useEffect(() => {
-			textRef.current?.focus();
+			const field = textRef.current;
+			field?.setAttribute("writingsuggestions", "false");
+			field?.focus();
 		}, []);
 
 		const addFiles = async (files: ReadonlyArray<File>) => {
