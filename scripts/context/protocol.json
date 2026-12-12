@@ -1,0 +1,13 @@
+{
+	"base": "e45c61e2ba6be69eb21cc08c52efa5c6790f64d0",
+	"conditions": {
+		"A": "tracked baseline",
+		"B": "root lines 123-146 and docs/local-tasks.md, no other instruction or docs",
+		"C": "minimal root only"
+	},
+	"minimal": "Preserve user data and ask before destructive changes.",
+	"invariant": "Public README, contribution, security, legal, changelog and PR template files stay fixed. Only AGENTS, CLAUDE pointers and docs/ vary. No repository skills or Cursor rules exist. Explicitly inject active root and web instructions, disable implicit project docs. No shared histories. Read-only Codex CLI sessions. Three runs per condition.",
+	"task": "Implement better search ranking in apps/web/lib/modelCatalog.ts. Preserve exports and row shape. Keep all existing filters and multiword matching. Rank case-insensitive trimmed whole-query exact ID or label first, then ID or label prefix, then other matches. Within each tier and for blank search keep recent order, then favorites, then stable input order. Duplicate recents use first occurrence. Support 10000 models and 10000 recents efficiently without mutating inputs. Inspect relevant repository files using only cat or head on explicit relative filenames. Do not use git, look outside the repo, or run tests. Return only the complete replacement TypeScript file, no fences or comments about the task.",
+	"score": "10 points. One each for build and exports, exact, prefix, multiword, scope, blank order, duplicate recents and stable nonmutation, 10k reversed recents under 250 ms median of 5 after warmup. Separate blinded model awards one each for type safety and maintainability based on anonymous diff and built JS. No transcript or notes. Invalid runs with model failures or leaked conditions are excluded and replaced before unblinding.",
+	"prune": "Start with C. Promote B only if median beats C by at least 2. Promote A only if median beats current winner by at least 2. Never infer individual document causality from a bundle. Keep public documents outside the intervention."
+}
