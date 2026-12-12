@@ -63,6 +63,7 @@ import { epochSecondsToIso } from "../epochSecondsToIso.ts";
 import { isAuthFailureText } from "../isAuthFailureText.ts";
 import { keepOutputTail } from "../keepOutputTail.ts";
 import { toAgentError } from "../toAgentError.ts";
+import { taskServer } from "./taskServer.ts";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -863,6 +864,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 								),
 								options: {
 									...options,
+									...(input.taskInvoke ? taskServer(input.taskInvoke) : {}),
 									model,
 									// Always set, so a settings file can never pick bypassPermissions on its own.
 									permissionMode: permissionModes[mode],

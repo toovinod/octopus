@@ -113,7 +113,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 			<div className="flex items-center gap-2">
 				<span className="font-medium">{name}</span>
 				<span className={cn("text-xs", ready ? "text-success" : "text-attention")}>
-					{availabilityText(agent.availability)}
+					{ready && agent.authMode === "apiKey" ? "Key saved" : availabilityText(agent.availability)}
 				</span>
 				{agent.availability.status === "unknown" ? (
 					<Button variant="ghost" size="sm" className="ml-auto" onClick={() => void refreshAgents()}>
@@ -194,31 +194,37 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 					) : null}
 				</div>
 			) : (
-				<form
-					className="flex gap-1.5"
-					onSubmit={async (event) => {
-						event.preventDefault();
-						if (await setAgentApiKey(agent.kind, apiKey.trim())) setApiKey("");
-					}}
-				>
-					<Input
-						type="password"
-						autoComplete="off"
-						value={apiKey}
-						onChange={(event) => setApiKey(event.target.value)}
-						placeholder={agent.kind === "claude" ? "sk-ant-..." : "sk-..."}
-						aria-label={`${name} API key`}
-						className="h-8 font-mono"
-					/>
-					<Button variant="secondary" size="sm" type="submit" disabled={apiKey.trim() === ""}>
-						Save key
-					</Button>
-					{ready ? (
-						<Button variant="ghost" size="sm" onClick={() => void removeAgentApiKey(agent.kind)}>
-							Remove
+				<div className="flex flex-col gap-1.5">
+					<p className="text-xs text-muted-foreground">
+						Octopus reads saved keys when a session starts. If you saved a key in an earlier version, try starting a
+						session before replacing it.
+					</p>
+					<form
+						className="flex gap-1.5"
+						onSubmit={async (event) => {
+							event.preventDefault();
+							if (await setAgentApiKey(agent.kind, apiKey.trim())) setApiKey("");
+						}}
+					>
+						<Input
+							type="password"
+							autoComplete="off"
+							value={apiKey}
+							onChange={(event) => setApiKey(event.target.value)}
+							placeholder={agent.kind === "claude" ? "sk-ant-..." : "sk-..."}
+							aria-label={`${name} API key`}
+							className="h-8 font-mono"
+						/>
+						<Button variant="secondary" size="sm" type="submit" disabled={apiKey.trim() === ""}>
+							Save key
 						</Button>
-					) : null}
-				</form>
+						{ready || agent.availability.status === "unknown" ? (
+							<Button type="button" variant="ghost" size="sm" onClick={() => void removeAgentApiKey(agent.kind)}>
+								Remove
+							</Button>
+						) : null}
+					</form>
+				</div>
 			)}
 		</section>
 	);

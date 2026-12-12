@@ -26,6 +26,7 @@ let interrupts = 0;
 let steerRefusal: { readonly message: string; readonly endFirst: boolean } | null = null;
 let experimentalApi = false;
 // The config overrides the thread was started or resumed with.
+let dynamicTools: unknown;
 let threadConfig: unknown = null;
 const waiting = new Map<number, (answer: Answer) => void>();
 
@@ -202,6 +203,22 @@ const runTurn = async (
 			item: { type: "agentMessage", id: "msg-1", text: `${params.model}/${params.effort}` },
 			threadId,
 			turnId,
+		});
+		return completeTurn("completed");
+	}
+	if (text === "task tools") {
+		const answer = await ask(850, "item/tool/call", {
+			threadId,
+			turnId,
+			callId: "call",
+			namespace: null,
+			tool: "task_list",
+			arguments: {},
+		});
+		notify("item/completed", {
+			threadId,
+			turnId,
+			item: { type: "agentMessage", id: "msg-1", text: JSON.stringify({ dynamicTools, result: answer.result }) },
 		});
 		return completeTurn("completed");
 	}
@@ -502,6 +519,7 @@ const serve = async () => {
 					});
 					break;
 				}
+				dynamicTools = message.params.dynamicTools;
 				threadConfig = message.params.config ?? null;
 				if (message.method === "thread/start") {
 					send({ id: message.id, result: { thread: { id: threadId } } });

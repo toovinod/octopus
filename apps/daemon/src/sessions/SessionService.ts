@@ -87,6 +87,7 @@ import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import { SessionEvent } from "@repo/contracts/SessionEvent";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
+import { TaskTools } from "../agents/TaskTools.ts";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
@@ -206,6 +207,7 @@ const statusOf = (runtime: Runtime): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
 
 const authModeSetting = (agent: AgentKind) => `agentAuthMode.${agent}`;
+const keySetting = (agent: AgentKind) => `agentApiKeyPresent.${agent}`;
 const decodeAuthMode = Schema.decodeUnknownOption(AgentAuthMode);
 
 const toAvailability = (error: AgentError): AgentAvailability => {
@@ -526,32 +528,40 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return stopRuntimes((runtime) => !isBusy(runtime.status) && runtime.idleSince <= cutoff);
 		});
 
-		// The user's choice, else an API key when one is stored, else the agent's first mode.
-		const authModeOf = Effect.fnUntraced(function* (agent: AgentKind) {
-			const [stored] = yield* database.query((db) =>
-				db
-					.select()
-					.from(setting)
-					.where(eq(setting.key, authModeSetting(agent))),
+		const readSetting = Effect.fnUntraced(function* (key: string) {
+			const [stored] = yield* database.query((db) => db.select().from(setting).where(eq(setting.key, key)));
+			return stored?.value;
+		});
+
+		const saveSetting = (key: string, value: string) =>
+			database.query((db) =>
+				db.insert(setting).values({ key, value }).onConflictDoUpdate({ target: setting.key, set: { value } }),
 			);
-			const chosen = decodeAuthMode(stored?.value);
+
+		// Old installations inferred the mode from the keychain. Preserve their last mode without opening it.
+		const authModeOf = Effect.fnUntraced(function* (agent: AgentKind, sessionMode?: AgentAuthMode) {
+			const chosen = decodeAuthMode(yield* readSetting(authModeSetting(agent)));
 			if (Option.isSome(chosen)) return chosen.value;
-			const modes = adapters[agent].authModes;
-			const hasApiKey = Option.isSome(yield* credentials.get(agent));
-			return hasApiKey || !modes.includes("subscription") ? "apiKey" : "subscription";
+			if (!adapters[agent].authModes.includes("subscription")) return "apiKey";
+			// Resuming a legacy session must not inherit a different session's billing mode.
+			if (sessionMode !== undefined) return sessionMode;
+			if ((yield* readSetting(keySetting(agent))) === "yes") return "apiKey";
+			const [last] = yield* database.query((db) =>
+				db
+					.select({ mode: agentSession.authMode })
+					.from(agentSession)
+					.where(eq(agentSession.agent, agent))
+					.orderBy(desc(agentSession.createdAt))
+					.limit(1),
+			);
+			return last?.mode ?? "subscription";
 		});
 
 		const setAuthMode = Effect.fn("SessionService.setAuthMode")(function* (agent: AgentKind, mode: AgentAuthMode) {
 			if (!adapters[agent].authModes.includes(mode)) {
 				return yield* new AuthModeNotAllowedError({ agent, mode });
 			}
-			const key = authModeSetting(agent);
-			yield* database.query((db) =>
-				db
-					.insert(setting)
-					.values({ key, value: mode })
-					.onConflictDoUpdate({ target: setting.key, set: { value: mode } }),
-			);
+			yield* saveSetting(authModeSetting(agent), mode);
 			forgetModels(agent);
 		});
 
@@ -567,25 +577,35 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			yield* claude.submitLoginCode(code);
 		});
 
-		const authFor = Effect.fnUntraced(function* (agent: AgentKind) {
-			if ((yield* authModeOf(agent)) === "subscription") {
+		const deniedKeys = new Set<AgentKind>();
+		const deniedMessage = "Keychain access failed. Unlock it and restart Octopus, or save a replacement key.";
+		const rememberKey = Effect.fnUntraced(function* (agent: AgentKind, present: boolean) {
+			deniedKeys.delete(agent);
+			forgetModels(agent);
+			yield* saveSetting(keySetting(agent), present ? "yes" : "no");
+		});
+
+		const authFor = Effect.fnUntraced(function* ({ agent, authMode }: SessionRow) {
+			if ((yield* authModeOf(agent, authMode)) === "subscription") {
 				return { mode: "subscription" } satisfies StartSessionInput["auth"];
 			}
-			const apiKey = yield* credentials.get(agent);
+			const presence = yield* readSetting(keySetting(agent));
+			if (presence === "no")
+				return yield* new AgentUnavailableError({ agent, availability: { status: "needsApiKey" } });
+			const apiKey = yield* credentials.get(agent).pipe(
+				Effect.catchTag("CredentialStoreError", () => {
+					deniedKeys.add(agent);
+					return Effect.fail(
+						new AgentUnavailableError({ agent, availability: { status: "unknown", message: deniedMessage } }),
+					);
+				}),
+			);
+			if (presence === undefined || Option.isNone(apiKey)) yield* rememberKey(agent, Option.isSome(apiKey));
 			if (Option.isNone(apiKey)) {
 				return yield* new AgentUnavailableError({ agent, availability: { status: "needsApiKey" } });
 			}
 			return { mode: "apiKey", apiKey: apiKey.value } satisfies StartSessionInput["auth"];
 		});
-
-		// A probe runs with the auth a session would get. With API key mode and no key stored it runs with no key, and
-		// then only finds a missing or broken CLI, since the agent's own sign-in does not count in that mode.
-		const probeAuthFor = (agent: AgentKind) =>
-			authFor(agent).pipe(
-				Effect.catchTag("AgentUnavailableError", () =>
-					Effect.succeed({ mode: "subscription" } satisfies StartSessionInput["auth"]),
-				),
-			);
 
 		// A workspace's code is trusted when its project is, unless it is a fork's pull request.
 		const workspaceTrust = Effect.fnUntraced(function* (workspaceId: string) {
@@ -608,13 +628,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return { ...target, fromFork, trusted: target.projectTrusted && !fromFork };
 		});
 
+		const taskTools = yield* Effect.serviceOption(TaskTools);
 		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
 			if (target.status === "archived") {
 				return yield* new WorkspaceArchivedError({ workspaceId: row.workspaceId });
 			}
-			const auth = yield* authFor(row.agent);
+			const auth = yield* authFor(row);
 			let mode = row.mode ?? defaultMode(row.agent);
 			// The project may have lost its trust since full access was chosen.
 			if (mode === "fullAccess" && !target.trusted) {
@@ -626,9 +647,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const scope = yield* Scope.make();
 			// Nothing else owns the process until the runtime is registered, so a failure before that stops it.
 			const runtime = yield* Effect.gen(function* () {
+				const taskInvoke = Option.isSome(taskTools) ? yield* taskTools.value.lookup(row.id) : undefined;
 				const handle = yield* adapters[row.agent]
 					.startSession({
 						cwd: target.path,
+						...(taskInvoke ? { taskInvoke } : {}),
 						model: row.model,
 						effort: row.effort,
 						mode,
@@ -680,7 +703,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		const checkImagesSupported = Effect.fnUntraced(function* (sessionId: string) {
 			const row = yield* getRow(sessionId);
-			const auth = yield* probeAuthFor(row.agent);
+			const auth = yield* authFor(row);
 			const { models } = yield* modelsOf(row.agent, auth).pipe(Effect.mapError(toUnavailable(row.agent)));
 			const model = models.find((candidate) => candidate.id === row.model);
 			// An unlisted model is left to the agent, which knows its own models best.
@@ -953,12 +976,15 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return { mediaType: mediaType.value, base64: Base64.encode(bytes) } satisfies ImageData;
 		});
 
-		const create = Effect.fn("SessionService.create")(function* (input: {
-			readonly workspaceId: string;
-			readonly agent: AgentKind;
-			readonly model: string;
-			readonly effort: string | null;
-		}) {
+		const create = Effect.fn("SessionService.create")(function* (
+			input: {
+				readonly workspaceId: string;
+				readonly agent: AgentKind;
+				readonly model: string;
+				readonly effort: string | null;
+			},
+			beforePublish?: (id: string) => Effect.Effect<void>,
+		) {
 			const found = yield* database.query((db) =>
 				db.$count(workspace, and(eq(workspace.id, input.workspaceId), eq(workspace.status, "active"))),
 			);
@@ -978,7 +1004,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				createdAt: now,
 				updatedAt: now,
 			};
-			yield* database.query((db) => db.insert(agentSession).values(row));
+			if (beforePublish) yield* beforePublish(row.id);
+			yield* database
+				.query((db) => db.insert(agentSession).values(row))
+				.pipe(
+					Effect.onError(() =>
+						beforePublish && Option.isSome(taskTools) ? taskTools.value.remove(row.id) : Effect.void,
+					),
+				);
 			const session = toSession(row);
 			yield* PubSub.publish(sessionChanges, session);
 			return session;
@@ -1222,6 +1255,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Cached per agent. A change of auth mode or key forgets the agent's models, so they never mix.
 		const modelsOf = (kind: AgentKind, auth: AgentAuth) => {
+			if (auth.mode === "apiKey") return adapters[kind].listModels(auth);
 			const cached = modelCache.get(kind);
 			if (cached !== undefined) return Effect.succeed(cached);
 			return adapters[kind]
@@ -1231,8 +1265,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		const agentInfo = Effect.fnUntraced(function* (kind: AgentKind) {
 			const adapter = adapters[kind];
-			const hasApiKey = Option.isSome(yield* credentials.get(kind));
 			const authMode = yield* authModeOf(kind);
+			const hasApiKey = authMode === "apiKey" && (yield* readSetting(keySetting(kind))) === "yes";
 			const { timeout } = yield* AgentProbeSettings;
 			const withDeadline = <A, E, R>(probe: Effect.Effect<A, E, R>) =>
 				probe.pipe(
@@ -1245,7 +1279,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					}),
 				);
 			// Also run in API key mode: it is what finds a missing or mismatched CLI.
-			const probeAuth = yield* probeAuthFor(kind);
+			// Discovery uses the CLI without injecting a secret. Its login never establishes API key readiness.
+			const probeAuth = { mode: "subscription" } as const;
 			const auth = yield* Effect.result(withDeadline(adapter.checkAuth(probeAuth)));
 			const listed = yield* Effect.result(withDeadline(modelsOf(kind, probeAuth)));
 			if (Result.isFailure(listed)) {
@@ -1253,15 +1288,21 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.annotateLogs({ agent: kind }),
 				);
 			}
-			const availability: AgentAvailability = Result.isFailure(auth)
-				? toAvailability(auth.failure)
-				: Result.isFailure(listed)
-					? toAvailability(listed.failure)
-					: authMode === "apiKey"
-						? hasApiKey
-							? { status: "ready", account: null }
-							: { status: "needsApiKey" }
-						: fromAuthStatus(auth.success);
+			const probeError = [auth, listed]
+				.flatMap((result) => (result._tag === "Failure" ? [result.failure] : []))
+				.find((error) => authMode !== "apiKey" || error._tag !== "AgentAuthError");
+			const availability: AgentAvailability =
+				authMode === "apiKey" && deniedKeys.has(kind)
+					? { status: "unknown", message: deniedMessage }
+					: probeError
+						? toAvailability(probeError)
+						: authMode === "apiKey"
+							? hasApiKey
+								? { status: "ready", account: null }
+								: { status: "needsApiKey" }
+							: Result.isFailure(auth)
+								? toAvailability(auth.failure)
+								: fromAuthStatus(auth.success);
 			return new AgentInfo({
 				kind,
 				availability,
@@ -1272,37 +1313,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			});
 		});
 
-		// A keychain that cannot be read leaves that agent unknown, so the other agent and the rest of the app still work.
-		const agentInfoOrUnknown = (kind: AgentKind) =>
-			agentInfo(kind).pipe(
-				Effect.catchTag("CredentialStoreError", (error) =>
-					Effect.gen(function* () {
-						yield* Effect.logWarning("Could not read the keychain", error).pipe(Effect.annotateLogs({ agent: kind }));
-						const adapter = adapters[kind];
-						return new AgentInfo({
-							kind,
-							availability: {
-								status: "unknown",
-								message: "Octopus could not read your keychain. Unlock it, then retry.",
-							},
-							capabilities: adapter.capabilities,
-							authModes: adapter.authModes,
-							authMode: adapter.authModes[0] ?? "apiKey",
-							models: [],
-							defaultModel: "",
-						});
-					}),
-				),
-			);
-
-		const listAgents = Effect.forEach(["claude", "codex"] as const, agentInfoOrUnknown, {
+		const listAgents = Effect.forEach(["claude", "codex"] as const, agentInfo, {
 			concurrency: "unbounded",
 		}).pipe(Effect.withSpan("SessionService.listAgents"));
 
 		const setApiKey = (agent: AgentKind, apiKey: Redacted.Redacted<string>) =>
-			credentials.set(agent, apiKey).pipe(Effect.tap(() => Effect.sync(() => forgetModels(agent))));
+			credentials.set(agent, apiKey).pipe(Effect.andThen(rememberKey(agent, true)));
 		const removeApiKey = (agent: AgentKind) =>
-			credentials.remove(agent).pipe(Effect.tap(() => Effect.sync(() => forgetModels(agent))));
+			credentials.remove(agent).pipe(Effect.andThen(rememberKey(agent, false)));
 
 		// The requests a restart left open are cancelled and the turn it cut off ends, as when a process ends.
 		const closeCutOffHistory = Effect.fnUntraced(function* (sessionId: string) {
@@ -1376,7 +1394,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			submitLoginCode,
 			removeApiKey,
 			// Both can start work in the workspace, so neither may race an archive of it.
-			create: (input: Parameters<typeof create>[0]) => workspaceLock.starting(input.workspaceId, create(input)),
+			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			rename,
 			updateSettings,

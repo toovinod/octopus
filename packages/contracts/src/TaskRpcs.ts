@@ -2,21 +2,34 @@ import { AgentKind } from "./AgentSession.ts";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { Schema } from "effect";
 
+export const TaskRole = Schema.Literals(["implementation", "review", "research"]);
+const requestId = Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)));
 const optionalId = Schema.NullOr(Schema.String);
 export const TaskInput = Schema.Struct({
 	workspaceId: Schema.String,
+	requestId,
+	role: Schema.optionalKey(TaskRole),
 	parentId: optionalId,
 	dependsOn: Schema.Array(Schema.String),
 	agent: AgentKind,
 	model: Schema.String,
 	prompt: Schema.String,
-	team: Schema.optionalKey(Schema.Struct({ agent: AgentKind, model: Schema.String })),
+	team: Schema.optionalKey(
+		Schema.Struct({
+			agent: AgentKind,
+			model: Schema.String,
+			maxChildren: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 12 }))),
+			maxParallel: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 }))),
+		}),
+	),
 	isolated: Schema.Boolean,
 	checkpoint: Schema.NullOr(Schema.Struct({ sessionId: Schema.String, messageId: Schema.String })),
 });
 export type TaskInput = typeof TaskInput.Type;
 export const Task = Schema.Struct({
 	...TaskInput.fields,
+	delegatedBySessionId: Schema.optionalKey(Schema.String),
+	sourceTaskId: Schema.optionalKey(Schema.String),
 	id: Schema.String,
 	sessionId: optionalId,
 	executionWorkspaceId: optionalId,
@@ -38,13 +51,68 @@ export const Task = Schema.Struct({
 });
 export type Task = typeof Task.Type;
 export class TaskError extends Schema.TaggedError<TaskError>()("TaskError", { message: Schema.String }) {}
+export const TaskEvent = Schema.Struct({
+	id: Schema.String,
+	taskId: Schema.String,
+	attempt: Schema.Int,
+	kind: Schema.String,
+	at: Schema.String,
+	detail: Schema.String,
+});
+export type TaskEvent = typeof TaskEvent.Type;
+export const TaskUpdate = Schema.Struct({
+	tasks: Schema.Array(Task),
+	events: Schema.Array(TaskEvent),
+	snapshot: Schema.Boolean,
+});
+export type TaskUpdate = typeof TaskUpdate.Type;
+export const TaskDiagnostics = Schema.Struct({
+	runs: Schema.Array(
+		Schema.Struct({
+			taskId: Schema.String,
+			attempt: Schema.Int,
+			status: Schema.String,
+			sessionId: optionalId,
+			workspaceId: optionalId,
+			startedAt: Schema.String,
+			updatedAt: Schema.String,
+			result: Schema.String,
+		}),
+	),
+	dispatches: Schema.Array(
+		Schema.Struct({ attempt: Schema.Int, kind: Schema.String, status: Schema.String, count: Schema.Int }),
+	),
+});
+export type TaskDiagnostics = typeof TaskDiagnostics.Type;
 export class TaskRpcs extends RpcGroup.make(
 	Rpc.make("createTask", { payload: TaskInput, success: Task, error: TaskError }),
+	Rpc.make("taskDiagnostics", {
+		payload: { id: Schema.String, before: Schema.NullOr(Schema.Int) },
+		success: TaskDiagnostics,
+		error: TaskError,
+	}),
+	Rpc.make("watchTasks", {
+		payload: { workspaceId: Schema.String },
+		success: TaskUpdate,
+		error: TaskError,
+		stream: true,
+	}),
 	Rpc.make("listTasks", { payload: { workspaceId: Schema.String }, success: Schema.Array(Task), error: TaskError }),
 	Rpc.make("controlTask", {
 		payload: {
 			id: Schema.String,
-			action: Schema.Literals(["cancel", "retry", "message", "integrate", "conflicts", "handoff", "delegate"]),
+			requestId,
+			action: Schema.Literals([
+				"resolve",
+				"archive",
+				"cancel",
+				"retry",
+				"message",
+				"integrate",
+				"conflicts",
+				"handoff",
+				"delegate",
+			]),
 			text: Schema.String,
 		},
 		success: Schema.String,

@@ -56,6 +56,25 @@ const requestIdOf = (events: ReadonlyArray<AgentEvent>) => {
 };
 
 describe("CodexAdapter", () => {
+	test("only leads advertise and answer dynamic task tools", async () => {
+		const run = (input: StartSessionInput) =>
+			runSession(
+				(handle) =>
+					Effect.gen(function* () {
+						yield* handle.sendMessage(userMessage("task tools"));
+						const events = yield* takeUntil(handle, "turn.completed");
+						return JSON.parse(events.find((e) => e.type === "message.completed")?.text ?? "null");
+					}),
+				input,
+			);
+		expect(await run(newSession)).toEqual({
+			result: { success: false, contentItems: [{ type: "inputText", text: "Tool unavailable." }] },
+		});
+		const lead = await run({ ...newSession, taskInvoke: (name) => Effect.succeed(`${name} reply`) });
+		expect(lead.dynamicTools).toHaveLength(7);
+		expect(lead.dynamicTools).toContainEqual(expect.objectContaining({ type: "function", name: "task_list" }));
+		expect(lead.result).toEqual({ success: true, contentItems: [{ type: "inputText", text: "task_list reply" }] });
+	});
 	test("reports the login from account/read", async () => {
 		const status = await runWithCodex(checkAuth());
 		expect(status).toEqual({ status: "loggedIn", account: "dev@example.com" });

@@ -7,9 +7,9 @@ import { runServiceTest } from "../testing/runServiceTest.ts";
 import { Effect, FileSystem, Layer } from "effect";
 import { TaskWorktrees } from "./TaskWorktrees.ts";
 import { SecureRandom } from "effect/crypto";
+import { dirname, join } from "node:path";
 import { runGit } from "../git/runGit.ts";
 import { expect, test } from "bun:test";
-import { join } from "node:path";
 
 const layer = TaskWorktrees.layer.pipe(Layer.provide([WorkspaceLock.layer, SecureRandom.layerWebCrypto]));
 const fixture = Effect.fn("fixture")(function* (dir: string) {
@@ -59,6 +59,8 @@ test("reports overlapping dirty paths and preserves conflicting branches", () =>
 				yield* runGit(child.path, ["commit", "-am", "task"]);
 			}
 			yield* tasks.integrate(a.id, target.id);
+			expect(yield* tasks.plan(b.id, target.id)).toContain("conflicts");
+			expect(yield* tasks.resolutionBase(b.id, target.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
 			expect(yield* Effect.isFailure(tasks.integrate(b.id, target.id))).toBe(true);
 			expect(yield* fs.readFileString(join(target.path, "README.md"))).toBe(a.id);
 			expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
@@ -77,9 +79,73 @@ test("integrates independent commits once and keeps both histories", () =>
 			yield* runGit(child.path, ["commit", "-m", "task"]);
 			yield* write(target.path, "independent");
 			yield* runGit(target.path, ["commit", "-am", "target"]);
+			expect(yield* tasks.plan(child.id, target.id)).toContain("Ready");
 			yield* tasks.integrate(child.id, target.id);
 			expect(yield* runGit(target.path, ["show", "HEAD:new file"])).toBe("task");
 			expect(yield* runGit(target.path, ["show", "HEAD:README.md"])).toBe("independent");
 			expect(yield* tasks.integrate(child.id, target.id)).toBe("Already integrated.");
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("retries reuse the task and reviewers see only committed changes", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, write } = yield* fixture(dir);
+			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "author", null));
+			yield* write(child.path, "committed");
+			yield* runGit(child.path, ["commit", "-am", "author"]);
+			yield* write(child.path, "draft");
+			expect(yield* tasks.prepare(target.id, "author", null)).toBe(child.id);
+			const reviewer = yield* workspaces.get(yield* tasks.prepare(target.id, "review", null, child.id));
+			expect(yield* runGit(reviewer.path, ["show", "HEAD:README.md"])).toBe("committed");
+			expect(yield* tasks.summary(child.id, target.id)).toContain("README.md");
+			expect(yield* tasks.plan(child.id, target.id)).toContain("Commit or stash");
+			expect(yield* Effect.isFailure(tasks.archive(child.id, target.id))).toBe(true);
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("concurrent retries share one workspace and clean archive retains its branch", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, fs } = yield* fixture(dir);
+			const [a, b] = yield* Effect.all(
+				[tasks.prepare(target.id, "same", null), tasks.prepare(target.id, "same", null)],
+				{ concurrency: "unbounded" },
+			);
+			expect(a).toBe(b);
+			const child = yield* workspaces.get(a);
+			expect(yield* Effect.isFailure(tasks.archive(target.id, a))).toBe(true);
+			yield* tasks.archive(a, target.id);
+			expect((yield* workspaces.get(a)).status).toBe("archived");
+			expect(yield* fs.exists(child.path)).toBe(false);
+			expect(yield* runGit(target.path, ["rev-parse", child.branch])).toBe(
+				yield* runGit(target.path, ["rev-parse", "HEAD"]),
+			);
+			expect(yield* Effect.isFailure(tasks.prepare(target.id, "same", null))).toBe(true);
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("failed checkout cleans its branch and restart recovers the pinned commit", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, fs, write } = yield* fixture(dir);
+			const key = new Bun.CryptoHasher("sha256")
+				.update(JSON.stringify([target.id, "retry", null, null, null]))
+				.digest("hex")
+				.slice(0, 48);
+			const branch = `task-${key}`;
+			const blocked = join(dirname(target.path), branch);
+			yield* fs.writeFileString(blocked, "occupied");
+			const head = yield* runGit(target.path, ["rev-parse", "HEAD"]);
+			expect(yield* Effect.isFailure(tasks.prepare(target.id, "retry", null))).toBe(true);
+			expect(yield* fs.readFileString(blocked)).toBe("occupied");
+			expect(yield* runGit(target.path, ["branch", "--list", branch])).toBe("");
+			yield* fs.remove(blocked);
+			// Simulate a crash just after branch creation and a target moving before retry.
+			yield* runGit(target.path, ["branch", branch, head]);
+			yield* write(target.path, "advanced");
+			yield* runGit(target.path, ["commit", "-am", "advance"]);
+			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "retry", null));
+			expect(yield* runGit(child.path, ["rev-parse", "HEAD"])).toBe(head);
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));

@@ -13,6 +13,7 @@ import {
 } from "@repo/contracts/AgentSession";
 import type { AgentEvent, ApprovalDecision, QuestionAnswers, PlanAnswer } from "@repo/contracts/AgentEvent";
 import { type Effect, type Option, Schema, type Scope, type Stream } from "effect";
+import type { TaskInvoke } from "./TaskTools.ts";
 
 export const StartSessionInput = Schema.Struct({
 	cwd: Schema.String,
@@ -34,7 +35,7 @@ export const StartSessionInput = Schema.Struct({
 		}),
 	]),
 });
-export type StartSessionInput = typeof StartSessionInput.Type;
+export type StartSessionInput = typeof StartSessionInput.Type & { readonly taskInvoke?: TaskInvoke };
 export type AgentAuth = StartSessionInput["auth"];
 
 export const AgentAuthStatus = Schema.Union([

@@ -1,5 +1,5 @@
 import { changesSince, checkpointRef } from "../checkpoints/workspaceCheckpoints.ts";
-import { Context, Effect, FileSystem, Layer, Schema, Hash } from "effect";
+import { Context, Effect, FileSystem, Layer, Schema, Semaphore } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { isWorktreeOf } from "../workspaces/removeWorktree.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
@@ -8,8 +8,8 @@ import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SecureRandom } from "effect/crypto";
-import { newId } from "../database/newId.ts";
 import { runGit } from "../git/runGit.ts";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 
 export class TaskWorktreeError extends Schema.TaggedError<TaskWorktreeError>()("TaskWorktreeError", {
@@ -21,7 +21,7 @@ const refused = (message: string) => new TaskWorktreeError({ message });
 
 const clean = Effect.fn("clean")(function* (path: string) {
 	if (yield* runGit(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]))
-		return yield* refused("Commit or stash all workspace changes before integration.");
+		return yield* refused("Commit or stash all workspace changes before continuing.");
 	const fs = yield* FileSystem.FileSystem;
 	for (const marker of [
 		"MERGE_HEAD",
@@ -33,7 +33,7 @@ const clean = Effect.fn("clean")(function* (path: string) {
 		"BISECT_START",
 	]) {
 		if (yield* fs.exists(resolve(path, yield* runGit(path, ["rev-parse", "--git-path", marker]))))
-			return yield* refused("Finish the active Git operation before integration.");
+			return yield* refused("Finish the active Git operation before continuing.");
 	}
 });
 
@@ -61,11 +61,56 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			if (!branch || branch !== workspace.branch) return yield* refused("Workspace branch changed or detached.");
 			return { ...workspace, branch, head: yield* runGit(workspace.path, ["rev-parse", "--verify", "HEAD"]) };
 		});
+		const preparing = yield* Semaphore.make(1);
+		const ownerRef = (branch: string) => `refs/octopus/tasks/${branch}`;
+		const owned = Effect.fn("owned")(function* (workspace: Effect.Success<ReturnType<typeof inspect>>) {
+			if (
+				workspace.kind !== "worktree" ||
+				!/^(task|checkpoint)-[a-f0-9]{48}$/.test(workspace.branch) ||
+				!(yield* runGit(workspace.path, ["for-each-ref", "--format=%(refname)", ownerRef(workspace.branch)]).pipe(
+					Effect.map((name) => name === ownerRef(workspace.branch)),
+				))
+			)
+				return yield* refused("Choose an Octopus task worktree.");
+		});
 		const prepare = Effect.fn("TaskWorktrees.prepare")(
-			function* (workspaceId: string, taskId: string, checkpoint: Checkpoint | null) {
-				const source = yield* inspect(workspaceId);
-				let start = source.head;
-				if (checkpoint) {
+			function* (workspaceId: string, taskId: string, checkpoint: Checkpoint | null, sourceTaskWorkspaceId?: string) {
+				const target = yield* inspect(workspaceId);
+				const source = sourceTaskWorkspaceId === undefined ? target : yield* inspect(sourceTaskWorkspaceId);
+				if (sourceTaskWorkspaceId !== undefined) {
+					if (checkpoint || source.projectId !== target.projectId || source.id === target.id)
+						return yield* refused("Choose a separate task in this project without a checkpoint.");
+					yield* owned(source);
+					if (source.branch.startsWith("checkpoint-")) return yield* refused("A checkpoint cannot be a task base.");
+				}
+				const key = createHash("sha256")
+					.update(
+						JSON.stringify([workspaceId, taskId, checkpoint?.sessionId, checkpoint?.messageId, sourceTaskWorkspaceId]),
+					)
+					.digest("hex")
+					.slice(0, 48);
+				const branch = `${checkpoint ? "checkpoint" : "task"}-${key}`;
+				const marker = ownerRef(branch);
+				const ref = `refs/heads/${branch}`;
+				const existing = (yield* workspaces.list(target.projectId)).find((row) => row.branch === branch);
+				if (existing) {
+					const current = yield* inspect(existing.id);
+					yield* owned(current);
+					return current.id;
+				}
+				// Record the pinned start before creating the branch. Startup prunes orphan folders only.
+				const readRef = (name: string) =>
+					runGit(source.path, ["rev-parse", "--verify", "--quiet", name]).pipe(
+						Effect.catchTag("GitCommandError", (error) =>
+							error.exitCode === 1 ? Effect.succeed("") : Effect.fail(error),
+						),
+					);
+				const pinned = yield* readRef(marker);
+				const tip = yield* readRef(ref);
+				if (tip && tip !== pinned)
+					return yield* refused("The task branch is already in use or changed. Inspect it before retrying.");
+				let start = pinned || source.head;
+				if (!pinned && checkpoint) {
 					if (![checkpoint.sessionId, checkpoint.messageId].every((part) => /^[a-zA-Z0-9_-]+$/.test(part)))
 						return yield* refused("Invalid checkpoint identifier.");
 					const ref = checkpointRef(workspaceId, checkpoint.sessionId, checkpoint.messageId);
@@ -84,19 +129,28 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 						"Start task from Octopus checkpoint",
 					]);
 				}
-				// Pin the exact commit before WorkspaceService can launch setup in the new folder.
-				const branch = `${checkpoint ? "checkpoint" : "task"}-${(Hash.string(taskId) >>> 0).toString(16)}-${yield* newId}`;
-				yield* runGit(source.path, ["branch", "--no-track", branch, start]);
+				if (!pinned) yield* runGit(source.path, ["update-ref", marker, start, ""]);
+				if (!tip) yield* runGit(source.path, ["branch", "--no-track", branch, start]);
+				const cleanup = Effect.gen(function* () {
+					const listed = yield* runGit(source.path, ["worktree", "list", "--porcelain", "-z"]);
+					if (!listed.split("\0").includes(`branch ${ref}`))
+						yield* runGit(source.path, ["update-ref", "-d", ref, start]);
+				}).pipe(Effect.catch((error) => Effect.logWarning("Could not clean up task branch", error)));
 				const created = yield* workspaces
 					.create({ kind: "branch", projectId: source.projectId, branch })
-					.pipe(
-						Effect.onError(() =>
-							runGit(source.path, ["update-ref", "-d", `refs/heads/${branch}`, start]).pipe(Effect.ignore),
-						),
-					);
+					.pipe(Effect.onError(() => (tip ? Effect.void : cleanup)));
 				return created.id;
 			},
-			(effect, id) => lock.starting(id, effect).pipe(Effect.provide(services)),
+			(effect, id, _task, _checkpoint, review?: string) =>
+				preparing
+					.withPermit(
+						review === undefined
+							? lock.starting(id, effect)
+							: id < review
+								? lock.starting(id, lock.starting(review, effect))
+								: lock.starting(review, lock.starting(id, effect)),
+					)
+					.pipe(Effect.provide(services)),
 		);
 		const pair = Effect.fn("pair")(function* (sourceId: string, targetId: string) {
 			const source = yield* inspect(sourceId);
@@ -111,34 +165,110 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			const { files } = yield* changesSince(source.path, base);
 			return files.map((file) => file.path);
 		}, Effect.provide(services));
+		const summary = Effect.fn("TaskWorktrees.summary")(function* (sourceId: string, targetId: string) {
+			const { source, base } = yield* pair(sourceId, targetId);
+			const { files } = yield* changesSince(source.path, base);
+			return [
+				`Branch: ${source.branch.slice(0, 256)}`,
+				`HEAD: ${source.head}`,
+				`Path: ${JSON.stringify(source.path).slice(0, 1024)}`,
+				`Changed files (${files.length}):`,
+				...files.slice(0, 40).map((file) => JSON.stringify(file.path).slice(0, 160)),
+				...(files.length > 40 ? ["..."] : []),
+			].join("\n");
+		}, Effect.provide(services));
+		const idle = Effect.fn("idle")(function* (sourceId: string, targetId: string) {
+			for (const id of [sourceId, targetId]) {
+				if ((yield* sessions.list(id)).some((s) => s.status === "running" || s.status === "awaitingApproval"))
+					return yield* refused("Wait for active agents before continuing.");
+				if (
+					(yield* workspaces.listScriptRuns(id)).some((run) => run.status === "pending" || run.status === "processing")
+				)
+					return yield* refused("Wait for workspace scripts to finish before continuing.");
+			}
+		});
+		const archive = Effect.fn("TaskWorktrees.archive")(
+			function* (sourceId: string, targetId: string) {
+				const { source, base } = yield* pair(sourceId, targetId);
+				yield* owned(source);
+				yield* idle(sourceId, targetId);
+				yield* clean(source.path);
+				if (base !== source.head) return yield* refused("Integrate the task before archiving.");
+				if ((yield* inspect(sourceId)).head !== source.head) return yield* refused("Workspace changed during archive.");
+				yield* workspaces.archive(sourceId, { force: false });
+				return `Archived ${source.branch}. Branch retained for restore.`;
+			},
+			(effect, a, b) =>
+				(a < b ? lock.rewriting(a, lock.rewriting(b, effect)) : lock.rewriting(b, lock.rewriting(a, effect))).pipe(
+					Effect.provide(services),
+				),
+		);
+		const readiness = Effect.fn("readiness")(function* (sourceId: string, targetId: string) {
+			const { source, target, base } = yield* pair(sourceId, targetId);
+			yield* owned(source);
+			yield* idle(sourceId, targetId);
+			if (source.branch.startsWith("checkpoint-"))
+				return yield* refused("Checkpoint branches are for comparison. Cherry-pick only the changes you want.");
+			yield* clean(source.path);
+			yield* clean(target.path);
+
+			if (base === source.head || base === target.head) return { source, target, base, tree: null };
+			const tree = yield* runGit(target.path, [
+				"merge-tree",
+				"--write-tree",
+				"--no-messages",
+				target.head,
+				source.head,
+			]).pipe(
+				Effect.catchTag("GitCommandError", (error) =>
+					Effect.fail(error.exitCode === 1 ? refused("Integration conflicts with the target branch.") : error),
+				),
+			);
+
+			return { source, target, base, tree };
+		});
+		const resolutionBase = Effect.fn("TaskWorktrees.resolutionBase")(function* (sourceId: string, targetId: string) {
+			const { source, target } = yield* pair(sourceId, targetId);
+			yield* owned(source);
+			if (source.branch.startsWith("checkpoint-")) return yield* refused("A checkpoint cannot be a task base.");
+			yield* idle(sourceId, targetId);
+			yield* clean(source.path);
+			yield* clean(target.path);
+			const conflicts = yield* runGit(target.path, [
+				"merge-tree",
+				"--write-tree",
+				"--name-only",
+				"--no-messages",
+				target.head,
+				source.head,
+			]).pipe(
+				Effect.map(() => false),
+				Effect.catchTag("GitCommandError", (error) =>
+					error.exitCode === 1 ? Effect.succeed(true) : Effect.fail(error),
+				),
+			);
+			if (!conflicts) return yield* refused("No merge conflict. Check integration readiness again.");
+			return target.head;
+		}, Effect.provide(services));
+		const plan = Effect.fn("TaskWorktrees.plan")(
+			function* (sourceId: string, targetId: string) {
+				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
+				return base === source.head
+					? "Already integrated."
+					: `Ready to ${tree ? "merge into" : "fast-forward"} ${target.branch}.`;
+			},
+			(effect) =>
+				effect.pipe(
+					Effect.catchTag("TaskWorktreeError", (error) => Effect.succeed(`Blocked: ${error.message}`)),
+					Effect.provide(services),
+				),
+		);
 		const integrate = Effect.fn("TaskWorktrees.integrate")(
 			function* (sourceId: string, targetId: string) {
-				const { source, target, base } = yield* pair(sourceId, targetId);
-				for (const id of [sourceId, targetId]) {
-					if ((yield* sessions.list(id)).some((s) => s.status === "running" || s.status === "awaitingApproval"))
-						return yield* refused("Wait for active agents before integrating.");
-				}
-				if (source.branch.startsWith("checkpoint-"))
-					return yield* refused("Checkpoint branches are for comparison. Cherry-pick only the changes you want.");
-				if (source.kind !== "worktree" || !/^task-[0-9a-f]+-[0-9a-f-]{36}$/.test(source.branch))
-					return yield* refused("Integration requires a task worktree.");
-				yield* clean(source.path);
-				yield* clean(target.path);
+				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
 				if (base === source.head) return "Already integrated.";
 				let next = source.head;
-				if (base !== target.head) {
-					// Compute the merge off-index. A conflict cannot leave the user's checkout mid-merge.
-					const tree = yield* runGit(target.path, [
-						"merge-tree",
-						"--write-tree",
-						"--no-messages",
-						target.head,
-						source.head,
-					]).pipe(
-						Effect.catchTag("GitCommandError", (error) =>
-							Effect.fail(error.exitCode === 1 ? refused("Integration conflicts with the target branch.") : error),
-						),
-					);
+				if (tree) {
 					next = yield* runGit(target.path, [
 						"-c",
 						"user.name=Octopus",
@@ -167,7 +297,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					Effect.provide(services),
 				),
 		);
-		return { prepare, changes, integrate };
+		return { prepare, changes, integrate, summary, plan, archive, resolutionBase };
 	}),
 }) {
 	static readonly layer = Layer.effect(TaskWorktrees, TaskWorktrees.make);

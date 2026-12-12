@@ -53,6 +53,7 @@ import {
 	PubSub,
 	type Redacted,
 	Ref,
+	Schema,
 	Scope,
 	Stream,
 } from "effect";
@@ -71,6 +72,7 @@ import type { ModelListParams } from "./generated/v2/ModelListParams.ts";
 import type { TurnStartParams } from "./generated/v2/TurnStartParams.ts";
 import type { TurnSteerParams } from "./generated/v2/TurnSteerParams.ts";
 import type { InitializeParams } from "./generated/InitializeParams.ts";
+import { callTask, taskSpecs, type TaskInvoke } from "../TaskTools.ts";
 import packageJson from "../../../package.json" with { type: "json" };
 import type { SandboxPolicy } from "./generated/v2/SandboxPolicy.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -477,6 +479,8 @@ const handleServerRequest = Effect.fnUntraced(function* (
 	client: CodexRpcClient,
 	requests: OpenRequests,
 	request: Extract<CodexIncoming, { _tag: "request" }>,
+	invoke: TaskInvoke | undefined,
+	scope: Scope.Scope,
 ) {
 	const requestId = toRequestId(requests, request.id);
 	requests.ids.add(requestId);
@@ -485,6 +489,24 @@ const handleServerRequest = Effect.fnUntraced(function* (
 		Effect.suspend(() => (requests.ids.delete(requestId) ? client.respond(request.id, result) : Effect.void));
 	const respond = (outcome: ApprovalOutcome) => answer({ decision: codexDecisions[outcome] });
 	switch (request.method) {
+		case "item/tool/call":
+		case "tool/call": {
+			const params = yield* decodeCodex(
+				Schema.Struct({
+					tool: Schema.String,
+					namespace: Schema.optional(Schema.NullOr(Schema.String)),
+					arguments: Schema.Unknown,
+				}),
+			)(request.params);
+			if (!invoke || params.namespace != null)
+				return yield* answer({ success: false, contentItems: [{ type: "inputText", text: "Tool unavailable." }] });
+			// A long task_wait must leave the RPC reader free for cancellation and other calls.
+			yield* callTask(invoke, params.tool, params.arguments).pipe(
+				Effect.flatMap(({ success, text }) => answer({ success, contentItems: [{ type: "inputText", text }] })),
+				Effect.forkIn(scope),
+			);
+			return;
+		}
 		case "item/commandExecution/requestApproval": {
 			const params = yield* decodeCodex(CommandApprovalParams)(request.params);
 			const extra = extraAccess(params);
@@ -747,13 +769,14 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 				});
 				const client = yield* makeCodexRpcClient(appServer(executable, apiKeyOf(input.auth), input.cwd));
 
+				const sessionScope = yield* Effect.scope;
 				yield* client.incoming.pipe(
 					Stream.runForEach((message) =>
 						session.touch.pipe(
 							Effect.andThen(
 								message._tag === "notification"
 									? handleNotification(session, currentTurn, plans, requests, message.method, message.params)
-									: handleServerRequest(session, client, requests, message),
+									: handleServerRequest(session, client, requests, message, input.taskInvoke, sessionScope),
 							),
 							Effect.catchTag("AgentProtocolError", (error) =>
 								skipUnreadable(session, client, requests, message, error),
@@ -766,6 +789,9 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 				);
 
 				const startThread = client.request("thread/start", {
+					...(input.taskInvoke
+						? { dynamicTools: taskSpecs.map((spec) => ({ type: "function" as const, ...spec })) }
+						: {}),
 					model: input.model,
 					cwd: input.cwd,
 					...threadPolicy,

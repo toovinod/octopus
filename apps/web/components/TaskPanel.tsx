@@ -1,52 +1,75 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { Task, TaskInput } from "@repo/contracts/TaskRpcs";
-import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
+import type { Task, TaskInput, TaskUpdate, TaskEvent, TaskDiagnostics } from "@repo/contracts/TaskRpcs";
+import { callDaemon, errorMessage, followDaemon } from "../lib/daemonRuntime.ts";
 import { openTaskSession, useAppState } from "../lib/store.ts";
-import { parseDelegation } from "../lib/taskDraft.ts";
+import { followReattaching } from "../lib/followReattaching.ts";
+import { mergeRows, taskGraph } from "../lib/taskGraph.ts";
 
 const field = "mt-1 block w-full min-w-0 rounded-md border bg-background px-2 py-1.5 text-foreground";
 const button = "rounded-md border px-2.5 py-1.5 font-medium hover:bg-muted disabled:opacity-50";
 const primary = `${button} bg-primary text-primary-foreground hover:bg-primary/90`;
 const label = (task: Task) => `${task.prompt.trim().slice(0, 64)} · ${task.id.slice(-6)}`;
+const isActive = (task: Task) => ["queued", "starting", "running", "awaitingApproval", "blocked"].includes(task.status);
 const status = (task: Task) => (task.status === "awaitingApproval" ? "Needs approval" : task.status);
-type Action = "cancel" | "retry" | "message" | "integrate" | "conflicts" | "handoff" | "delegate";
+type Action =
+	| "resolve"
+	| "archive"
+	| "cancel"
+	| "retry"
+	| "message"
+	| "integrate"
+	| "conflicts"
+	| "handoff"
+	| "delegate";
 
 export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visible: boolean }) {
-	const [tasks, setTasks] = useState<readonly Task[]>([]);
-	const [loaded, setLoaded] = useState(false);
+	const [feed, setFeed] = useState<TaskUpdate | null>(null);
+	const tasks = feed?.tasks ?? [];
+	const loaded = feed !== null;
 	const [failure, setFailure] = useState("");
+	const [connected, setConnected] = useState(false);
 	const [revision, refresh] = useState(0);
 	const [selected, setSelected] = useState("");
 	const [creating, setCreating] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
 	const [feedback, setFeedback] = useState("");
-	// biome-ignore lint/correctness/useExhaustiveDependencies: revision restarts polling after a mutation.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly opens a new stream.
 	useEffect(() => {
+		setConnected(false);
 		if (!visible) return;
-		let stopped = false;
-		let timer: ReturnType<typeof setTimeout>;
-		async function poll() {
-			try {
-				const rows = await callDaemon((d) => d.listTasks({ workspaceId }));
-				if (stopped) return;
-				setTasks(rows);
-				setLoaded(true);
+		return followReattaching<TaskUpdate>((handlers) => followDaemon((d) => d.watchTasks({ workspaceId }), handlers), {
+			onItem(update) {
+				setFeed((old) => ({
+					snapshot: update.snapshot,
+					tasks: mergeRows(old?.tasks ?? [], update.tasks, update.snapshot),
+					events: mergeRows(old?.events ?? [], update.events, update.snapshot).slice(-500),
+				}));
 				setFailure("");
-			} catch (e) {
-				if (!stopped) setFailure(errorMessage(e));
-			}
-			if (!stopped) timer = setTimeout(poll, 2000);
-		}
-		void poll();
-		return () => {
-			stopped = true;
-			clearTimeout(timer);
-		};
+				setConnected(true);
+			},
+			onDrop() {
+				setConnected(false);
+				setFailure("Connection lost. Reconnecting…");
+			},
+			onReattach() {
+				setConnected(false);
+			},
+			onEnd(error) {
+				setConnected(false);
+				setFailure(error === null ? "Task stream closed." : errorMessage(error));
+			},
+		});
 	}, [visible, workspaceId, revision]);
+	const graph = taskGraph(tasks);
+	const approvals = tasks.filter((t) => t.status === "awaitingApproval");
 	const current = tasks.find((t) => t.id === selected);
+	const activeParents = new Set<string>();
+	for (const { task } of [...graph].reverse()) {
+		if (task.parentId && (isActive(task) || activeParents.has(task.id))) activeParents.add(task.parentId);
+	}
 	function choose(id: string) {
 		setCreating(false);
 		setSelected(id);
@@ -60,7 +83,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 		setFeedback("");
 		try {
 			setFeedback((await work()) || "");
-			refresh((n) => n + 1);
+
 			return true;
 		} catch (e) {
 			setError(errorMessage(e));
@@ -101,125 +124,173 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 				</div>
 				{failure && (
 					<p role="alert" className="text-destructive">
-						Refresh failed · {failure}
+						{failure}{" "}
+						<button type="button" className={button} onClick={() => refresh((n) => n + 1)}>
+							Reconnect
+						</button>
 					</p>
 				)}
 				{!loaded && !failure && <p role="status">Loading tasks…</p>}
-				{creating && (
-					<CreateTask
-						workspaceId={workspaceId}
-						tasks={tasks}
-						create={(input) =>
-							run(async () => {
-								const row = await callDaemon((d) => d.createTask(input));
-								choose(row.id);
-								return "Task created.";
-							})
-						}
-					/>
-				)}
-				{loaded && !tasks.length && !creating && (
-					<p className="rounded-lg border border-dashed p-4 text-muted-foreground">
-						Create a task to track an agent here. Add dependencies to run work in sequence.
-					</p>
-				)}
-				{tasks.length > 0 && (
-					<ol aria-label="Task graph" className="max-h-64 divide-y overflow-auto rounded-lg border">
-						{tasks.map((task) => (
-							<li key={task.id} className={selected === task.id ? "bg-muted p-2" : "p-2"}>
-								<button
-									type="button"
-									className="flex w-full items-center gap-2 text-left hover:underline"
-									aria-pressed={selected === task.id}
-									onClick={() => choose(task.id)}
-								>
-									<span className="min-w-0 flex-1 truncate font-medium">{label(task)}</span>
-									<span
-										className={
-											task.status === "awaitingApproval"
-												? "rounded bg-primary px-1.5 py-1 text-primary-foreground"
-												: task.status === "failed"
-													? "text-destructive"
-													: "text-muted-foreground"
-										}
-									>
-										{status(task)}
-									</span>
-								</button>
-								<div className="mt-1 text-muted-foreground">
-									{task.agent} · {task.model} · {task.isolated ? "Isolated" : "Shared"}
-								</div>
-								{task.parentId && <div className="mt-1 flex gap-1">Parent {link(task.parentId)}</div>}
-								{task.dependsOn.map((id) => (
-									<div key={id} className="mt-1 flex gap-1">
-										<span className="shrink-0">Depends on</span>
-										{link(id)}
-									</div>
-								))}
-							</li>
-						))}
-					</ol>
-				)}
-				{current && (
-					<article className="space-y-3 [overflow-wrap:anywhere]">
-						<h3 className="font-semibold">
-							Attempt {current.attempt} · {status(current)}
-						</h3>
-						<p className="whitespace-pre-wrap">{current.prompt}</p>
-						{(current.sessionId || current.executionWorkspaceId) && (
+				{loaded && (
+					<div className="space-y-1">
+						<p className="text-muted-foreground">
+							{tasks.filter((t) => t.status === "running").length} running ·{" "}
+							{tasks.filter((t) => t.status === "completed").length} completed ·{" "}
+							{tasks.filter((t) => t.status === "failed").length} failed · {approvals.length} awaiting approval
+						</p>
+						{approvals.map((t) => (
 							<button
+								key={t.id}
 								type="button"
-								className={current.status === "awaitingApproval" ? primary : button}
-								onClick={() =>
-									void run(() =>
-										openTaskSession(workspaceId, current.executionWorkspaceId ?? workspaceId, current.sessionId),
-									)
-								}
+								className={`${primary} block w-full truncate text-left`}
+								onClick={() => choose(t.id)}
 							>
-								{current.status === "awaitingApproval"
-									? "Review approval in chat"
-									: current.sessionId
-										? "Open task chat"
-										: "Open workspace"}
+								Review · {label(t)}
 							</button>
-						)}
-						{current.result && (
-							<details open>
-								<summary className="cursor-pointer font-medium">Result</summary>
-								<pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2">
-									{current.result}
-								</pre>
-							</details>
-						)}
-						<div className="grid gap-1">
-							<h4 className="font-medium">Children</h4>
-							{tasks.filter((t) => t.parentId === current.id).map((t) => link(t.id))}
-							<p className="text-muted-foreground">
-								Child results arrive in the parent’s mailbox. Send a message to the parent to resume it.
-							</p>
-						</div>
-						{current.messages.length > 0 && (
-							<details>
-								<summary className="cursor-pointer">Mailbox · {current.messages.length}</summary>
-								{current.messages.map((message, index) => (
-									<p className="mt-2 whitespace-pre-wrap border-l pl-2" key={String(index) + message}>
-										{message}
-									</p>
-								))}
-							</details>
-						)}
-						<Controls
-							key={current.id}
-							task={current}
-							control={(action, text = "") =>
-								run(
-									async () =>
-										(await callDaemon((d) => d.controlTask({ id: current.id, action, text }))) || "Action completed.",
-								)
+						))}
+					</div>
+				)}
+				<fieldset disabled={!connected} className="min-w-0 space-y-3">
+					{creating && (
+						<CreateTask
+							workspaceId={workspaceId}
+							tasks={tasks}
+							create={(input) =>
+								run(async () => {
+									const row = await callDaemon((d) => d.createTask({ ...input, requestId: crypto.randomUUID() }));
+									choose(row.id);
+									return "Task created.";
+								})
 							}
 						/>
-					</article>
-				)}
+					)}
+					{loaded && !tasks.length && !creating && (
+						<p className="rounded-lg border border-dashed p-4 text-muted-foreground">
+							Create a task to track an agent here. Add dependencies to run work in sequence.
+						</p>
+					)}
+					{tasks.length > 0 && (
+						<ol aria-label="Task graph" className="max-h-64 divide-y overflow-auto rounded-lg border">
+							{graph.map(({ task, depth }) => (
+								<li
+									style={{ paddingLeft: 8 + Math.min(depth, 5) * 12 }}
+									key={task.id}
+									className={selected === task.id ? "bg-muted p-2" : "p-2"}
+								>
+									<button
+										type="button"
+										className="flex w-full items-center gap-2 text-left hover:underline"
+										aria-pressed={selected === task.id}
+										onClick={() => choose(task.id)}
+									>
+										<span className="min-w-0 flex-1 truncate font-medium">
+											{depth > 0 && "↳ "}
+											{label(task)}
+										</span>
+										<span
+											className={
+												task.status === "awaitingApproval"
+													? "rounded bg-primary px-1.5 py-1 text-primary-foreground"
+													: task.status === "failed"
+														? "text-destructive"
+														: "text-muted-foreground"
+											}
+										>
+											{status(task)}
+										</span>
+									</button>
+									<div className="mt-1 text-muted-foreground">
+										{task.team ? "Lead" : (task.role ?? "Task")} · {task.agent} · {task.model} ·{" "}
+										{task.isolated ? "Isolated" : "Shared"}
+									</div>
+									{task.parentId && <div className="mt-1 flex gap-1">Parent {link(task.parentId)}</div>}
+									{task.dependsOn.map((id) => (
+										<div key={id} className="mt-1 flex gap-1">
+											<span className="shrink-0">Depends on</span>
+											{link(id)}
+										</div>
+									))}
+								</li>
+							))}
+						</ol>
+					)}
+					{current && (
+						<article key={current.id} className="space-y-3 [overflow-wrap:anywhere]">
+							<h3 className="font-semibold">
+								Attempt {current.attempt} · {status(current)}
+							</h3>
+							<p className="whitespace-pre-wrap">{current.prompt}</p>
+							{(current.sessionId || current.executionWorkspaceId) && (
+								<button
+									type="button"
+									className={current.status === "awaitingApproval" ? primary : button}
+									onClick={() =>
+										void run(() =>
+											openTaskSession(workspaceId, current.executionWorkspaceId ?? workspaceId, current.sessionId),
+										)
+									}
+								>
+									{current.status === "awaitingApproval"
+										? "Review approval in chat"
+										: current.sessionId
+											? "Open task chat"
+											: "Open workspace"}
+								</button>
+							)}
+							{current.result && (
+								<details open>
+									<summary className="cursor-pointer font-medium">Result</summary>
+									<pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2">
+										{current.result}
+									</pre>
+								</details>
+							)}
+							<div className="grid gap-1">
+								{current.team && (
+									<p>
+										Worker model · {current.team.agent} / {current.team.model} · {current.team.maxChildren ?? "default"}{" "}
+										total · {current.team.maxParallel ?? "default"} parallel
+									</p>
+								)}
+								{current.sourceTaskId && <div>Source {link(current.sourceTaskId)}</div>}
+								<h4 className="font-medium">Children · {tasks.filter((t) => t.parentId === current.id).length}</h4>
+								{tasks.filter((t) => t.parentId === current.id).map((t) => link(t.id))}
+								<p className="text-muted-foreground">
+									{current.team &&
+										"The lead receives child results automatically and keeps running until the work is complete."}
+								</p>
+							</div>
+							{current.messages.length > 0 && (
+								<details>
+									<summary className="cursor-pointer">Mailbox · {current.messages.length}</summary>
+									{current.messages.map((message, index) => (
+										<p className="mt-2 whitespace-pre-wrap border-l pl-2" key={String(index) + message}>
+											{message}
+										</p>
+									))}
+								</details>
+							)}
+							<RunHistory key={current.id} id={current.id} />
+							<Timeline
+								events={(feed?.events ?? []).filter((event) => event.taskId === current.id)}
+								attempt={current.attempt}
+							/>
+							<Controls
+								hasActiveChildren={activeParents.has(current.id)}
+								key={current.id}
+								task={current}
+								control={(action, text = "") =>
+									run(
+										async () =>
+											(await callDaemon((d) =>
+												d.controlTask({ requestId: crypto.randomUUID(), id: current.id, action, text }),
+											)) || "Action completed.",
+									)
+								}
+							/>
+						</article>
+					)}
+				</fieldset>
 				{busy && <p role="status">Working…</p>}
 				{error && (
 					<p role="alert" className="whitespace-pre-wrap text-destructive">
@@ -276,6 +347,24 @@ function Provider({ task, prefix = "" }: { task?: Task; prefix?: string }) {
 	);
 }
 
+function Role() {
+	return (
+		<label className="block">
+			Role
+			<select name="role" className={field}>
+				<option value="implementation">Implementation</option>
+				<option value="review">Review</option>
+				<option value="research">Research</option>
+			</select>
+		</label>
+	);
+}
+
+function selectedRole(data: FormData): NonNullable<TaskInput["role"]> {
+	const role = data.get("role");
+	return role === "review" || role === "research" ? role : "implementation";
+}
+
 function CreateTask({
 	workspaceId,
 	tasks,
@@ -286,7 +375,9 @@ function CreateTask({
 	create: (input: TaskInput) => Promise<boolean>;
 }) {
 	const chat = useAppState((s) => (s.chat?.sessionId === s.selectedSessionId ? s.chat : null));
+	const [maxChildren, setMaxChildren] = useState("3");
 	const [team, setTeam] = useState(false);
+	const [parallel, setParallel] = useState("2");
 	const [checkpoint, setCheckpoint] = useState("");
 	const messages = chat?.items.filter((item) => item.kind === "user") ?? [];
 	const branch = messages.find((item) => JSON.stringify([chat?.sessionId, item.messageId]) === checkpoint);
@@ -297,6 +388,7 @@ function CreateTask({
 				e.preventDefault();
 				const data = new FormData(e.currentTarget);
 				void create({
+					...(!team ? { role: selectedRole(data) } : {}),
 					workspaceId,
 					agent: data.get("agent") === "claude" ? "claude" : "codex",
 					model: String(data.get("model")).trim(),
@@ -306,6 +398,8 @@ function CreateTask({
 					...(team
 						? {
 								team: {
+									maxChildren: Number(maxChildren),
+									maxParallel: Number(data.get("parallel")),
 									agent: data.get("workeragent") === "claude" ? "claude" : "codex",
 									model: String(data.get("workermodel")).trim(),
 								},
@@ -321,17 +415,45 @@ function CreateTask({
 				<textarea required className={field} rows={3} name="prompt" />
 			</label>
 			<Provider />
+			{!team && <Role />}
 			<label className="flex gap-2">
-				<input type="checkbox" checked={team} onChange={(e) => setTeam(e.target.checked)} />
+				<input type="checkbox" checked={team} disabled={!!checkpoint} onChange={(e) => setTeam(e.target.checked)} />
 				Let the lead plan and delegate
 			</label>
 			{team && (
 				<div className="space-y-2 rounded border p-2">
 					<p>
-						Authorize up to three isolated workers from source HEAD, then one summary by the lead. Each run uses your
-						selected provider account. No automatic merge.
+						The lead can start isolated workers as needed. Each worker uses your selected account. Review changes before
+						integrating.
 					</p>
 					<Provider prefix="worker" />
+					<div className="grid grid-cols-2 gap-2">
+						<label>
+							Worker limit
+							<input
+								className={field}
+								type="number"
+								required
+								min={1}
+								max={12}
+								value={maxChildren}
+								onChange={(e) => setMaxChildren(e.target.value)}
+							/>
+						</label>
+						<label>
+							In parallel
+							<input
+								className={field}
+								type="number"
+								name="parallel"
+								required
+								min={1}
+								max={Math.min(4, Number(maxChildren) || 4)}
+								value={parallel ? Math.min(Number(parallel), Number(maxChildren) || 1) : ""}
+								onChange={(e) => setParallel(e.target.value)}
+							/>
+						</label>
+					</div>
 				</div>
 			)}
 			<label className="block">
@@ -359,8 +481,13 @@ function CreateTask({
 				</fieldset>
 			)}
 			<label className="block">
-				Branch from active chat
-				<select className={field} value={branch ? checkpoint : ""} onChange={(e) => setCheckpoint(e.target.value)}>
+				{team ? "Teams start from committed HEAD" : "Branch from active chat"}
+				<select
+					disabled={team}
+					className={field}
+					value={branch ? checkpoint : ""}
+					onChange={(e) => setCheckpoint(e.target.value)}
+				>
 					<option value="">No checkpoint</option>
 					{messages.map((m, i) => (
 						<option key={m.messageId} value={JSON.stringify([chat?.sessionId, m.messageId])}>
@@ -370,7 +497,7 @@ function CreateTask({
 				</select>
 			</label>
 			{branch ? (
-				<p>Checkpoint branches use an isolated workspace.</p>
+				<p>Checkpoint branches use an isolated workspace. Clear the checkpoint to start a team.</p>
 			) : (
 				<label className="flex gap-2">
 					<input type="checkbox" name="isolated" defaultChecked />
@@ -389,36 +516,34 @@ function CreateTask({
 	);
 }
 
-function Controls({ task, control }: { task: Task; control: (action: Action, text?: string) => Promise<boolean> }) {
+function Controls({
+	task,
+	control,
+	hasActiveChildren,
+}: {
+	hasActiveChildren: boolean;
+	task: Task;
+	control: (action: Action, text?: string) => Promise<boolean>;
+}) {
 	const [mode, setMode] = useState<Action | null>(null);
 	const [draft, setDraft] = useState("");
-	const active = ["queued", "starting", "running", "awaitingApproval", "blocked"].includes(task.status);
+	const active = isActive(task);
 	function toggle(action: Action) {
 		setMode(mode === action ? null : action);
-		setDraft(
-			action === "delegate"
-				? JSON.stringify(
-						parseDelegation(task.result) ?? { agent: task.agent, model: task.model, prompt: "", isolated: true },
-						null,
-						2,
-					)
-				: "",
-		);
+		setDraft("");
 	}
-	const child = parseDelegation(draft);
 	return (
 		<div className="space-y-2">
 			<div className="flex flex-wrap gap-1.5">
-				{active ? (
-					<button type="button" className={button} onClick={() => void control("cancel")}>
-						Cancel task
+				{(active || hasActiveChildren) && (
+					<button type="button" className={button} onClick={() => toggle("cancel")}>
+						{hasActiveChildren || task.team ? "Cancel team…" : "Cancel task…"}
 					</button>
-				) : (
-					task.status !== "completed" && (
-						<button type="button" className={button} onClick={() => void control("retry")}>
-							Retry
-						</button>
-					)
+				)}
+				{!active && task.status !== "completed" && (
+					<button type="button" className={button} onClick={() => void control("retry")}>
+						Retry
+					</button>
 				)}
 				{(["message", "handoff", "delegate"] as const).map((action) => (
 					<button
@@ -432,11 +557,21 @@ function Controls({ task, control }: { task: Task; control: (action: Action, tex
 						{{ message: "Message", handoff: "Hand off", delegate: "Delegate" }[action]}
 					</button>
 				))}
+				{!active && task.isolated && task.executionWorkspaceId && (
+					<button type="button" className={button} onClick={() => toggle("archive")}>
+						Archive worktree…
+					</button>
+				)}
 				{task.isolated && task.executionWorkspaceId && (
 					<>
 						<button type="button" className={button} onClick={() => void control("conflicts")}>
 							Check conflicts
 						</button>
+						{task.status === "completed" && !task.checkpoint && (
+							<button type="button" className={button} onClick={() => toggle("resolve")}>
+								Resolve conflicts…
+							</button>
+						)}
 						{task.status === "completed" && !task.checkpoint && (
 							<button type="button" className={button} onClick={() => toggle("integrate")}>
 								Integrate…
@@ -447,6 +582,7 @@ function Controls({ task, control }: { task: Task; control: (action: Action, tex
 			</div>
 			{mode && (
 				<form
+					key={mode}
 					className="space-y-2 rounded-lg border p-2"
 					onSubmit={async (e) => {
 						e.preventDefault();
@@ -455,33 +591,61 @@ function Controls({ task, control }: { task: Task; control: (action: Action, tex
 							mode === "handoff"
 								? JSON.stringify({ agent: data.get("agent"), model: String(data.get("model")).trim() })
 								: mode === "delegate"
-									? JSON.stringify(child)
+									? JSON.stringify({
+											agent: data.get("agent"),
+											model: String(data.get("model")).trim(),
+											prompt: draft.trim(),
+											role: selectedRole(data),
+											isolated: data.has("isolated"),
+										})
 									: draft.trim();
 						if (await control(mode, text)) setMode(null);
 					}}
 				>
-					{mode === "integrate" ? (
+					{mode === "resolve" ? (
+						<p>
+							Start an implementation agent in a copy of this branch to resolve conflicts with the target? Review its
+							commit before integrating.
+						</p>
+					) : mode === "archive" ? (
+						<p>Archive this isolated worktree? It must be clean and integrated. The branch is retained for restore.</p>
+					) : mode === "cancel" ? (
+						<p>Stop this task and all running or queued descendants?</p>
+					) : mode === "integrate" ? (
 						<p>Apply this task’s changes to the source workspace? Review conflicts first.</p>
 					) : mode === "handoff" ? (
-						<Provider task={task} />
+						<>
+							<p>Continue from the original instructions and last result with another agent.</p>
+							<Provider task={task} />
+						</>
 					) : (
-						<label className="block">
-							{mode === "delegate" ? "Review child instructions and settings (JSON)" : "Message to agent"}
-							<textarea
-								className={`${field} font-mono`}
-								rows={mode === "delegate" ? 8 : 3}
-								value={draft}
-								onChange={(e) => setDraft(e.target.value)}
-							/>
-						</label>
-					)}
-					{mode === "delegate" && !child && (
-						<p>Enter agent (claude or codex), model, a nonempty prompt and isolated (true or false).</p>
+						<>
+							{mode === "delegate" && (
+								<>
+									<Provider task={task} />
+									<Role />
+									<label className="flex gap-2">
+										<input type="checkbox" name="isolated" defaultChecked />
+										Use isolated workspace
+									</label>
+								</>
+							)}
+							<label className="block">
+								{mode === "delegate" ? "Child instructions" : "Message to agent"}
+								<textarea
+									className={field}
+									rows={4}
+									required
+									value={draft}
+									onChange={(e) => setDraft(e.target.value)}
+								/>
+							</label>
+						</>
 					)}
 					<button
 						type="submit"
 						className={primary}
-						disabled={(mode === "delegate" && !child) || (mode === "message" && !draft.trim())}
+						disabled={(mode === "delegate" || mode === "message") && !draft.trim()}
 					>
 						{
 							{
@@ -490,7 +654,9 @@ function Controls({ task, control }: { task: Task; control: (action: Action, tex
 								delegate: "Create child",
 								integrate: "Confirm integration",
 								conflicts: "Check",
-								cancel: "Cancel",
+								resolve: "Start resolution",
+								cancel: "Confirm cancellation",
+								archive: "Confirm archive",
 								retry: "Retry",
 							}[mode]
 						}
@@ -501,5 +667,111 @@ function Controls({ task, control }: { task: Task; control: (action: Action, tex
 				</form>
 			)}
 		</div>
+	);
+}
+
+function eventSpan(run: readonly TaskEvent[]) {
+	const first = run.at(0),
+		last = run.at(-1);
+	if (!first || !last || first === last) return "";
+	const seconds = Math.round((Date.parse(last.at) - Date.parse(first.at)) / 1000);
+	return Number.isFinite(seconds) ? ` over ${Math.floor(seconds / 60)}m ${seconds % 60}s` : "";
+}
+
+function Timeline({ events, attempt }: { events: readonly TaskEvent[]; attempt: number }) {
+	const runs = new Map<number, TaskEvent[]>();
+	for (const event of [...events].sort((a, b) => a.at.localeCompare(b.at))) {
+		const run = runs.get(event.attempt) ?? [];
+		run.push(event);
+		runs.set(event.attempt, run);
+	}
+	if (!runs.size) return null;
+	return (
+		<section className="space-y-2">
+			<h4 className="font-medium">Timeline</h4>
+			{[...runs]
+				.sort(([a], [b]) => b - a)
+				.map(([number, run]) => (
+					<details key={number} open={number === attempt}>
+						<summary className="cursor-pointer">
+							{number === 0 ? "Before first run" : `Attempt ${number}`} · {run.length} events{eventSpan(run)}
+						</summary>
+						<ol className="mt-1 max-h-56 space-y-2 overflow-auto border-l pl-2">
+							{run.map((event) => (
+								<li key={event.id}>
+									<time
+										dateTime={event.at}
+										title={new Date(event.at).toLocaleString()}
+										className="text-muted-foreground"
+									>
+										{new Date(event.at).toLocaleTimeString()}
+									</time>{" "}
+									· <strong>{event.kind}</strong>
+									<p className="whitespace-pre-wrap">{event.detail}</p>
+								</li>
+							))}
+						</ol>
+					</details>
+				))}
+		</section>
+	);
+}
+
+function RunHistory({ id }: { id: string }) {
+	const [page, setPage] = useState<TaskDiagnostics | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState("");
+	async function load(before: number | null) {
+		setBusy(true);
+		setError("");
+		try {
+			setPage(await callDaemon((d) => d.taskDiagnostics({ id, before })));
+		} catch (e) {
+			setError(errorMessage(e));
+		} finally {
+			setBusy(false);
+		}
+	}
+	return (
+		<section className="space-y-2">
+			<button type="button" className={button} disabled={busy} onClick={() => void load(null)}>
+				{busy ? "Loading…" : page ? "Refresh run history" : "Inspect run history"}
+			</button>
+			{error && <p role="alert">{error}</p>}
+			{page && (
+				<>
+					<button className={button} type="button" onClick={() => setPage(null)}>
+						Hide
+					</button>
+					{!page.runs.length && <p>No recorded attempts.</p>}
+					{page.runs.map((run) => (
+						<details key={run.attempt} className="rounded-md border p-2">
+							<summary className="cursor-pointer">
+								Attempt {run.attempt} · {run.status} · {new Date(run.startedAt).toLocaleString()}
+							</summary>
+							<p className="mt-1 break-all">Session {run.sessionId ?? "not started"}</p>
+							{page.dispatches
+								.filter((d) => d.attempt === run.attempt)
+								.map((d) => (
+									<p key={d.kind + d.status}>
+										{d.kind} · {d.status} × {d.count}
+									</p>
+								))}
+							<pre className="max-h-48 overflow-auto whitespace-pre-wrap">{run.result}</pre>
+						</details>
+					))}
+					{(page.runs.at(-1)?.attempt ?? 0) > 1 && (
+						<button
+							type="button"
+							disabled={busy}
+							className={button}
+							onClick={() => void load(page.runs.at(-1)?.attempt ?? null)}
+						>
+							Older attempts
+						</button>
+					)}
+				</>
+			)}
+		</section>
 	);
 }
