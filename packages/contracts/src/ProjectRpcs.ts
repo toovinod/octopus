@@ -17,10 +17,11 @@ import { Schema } from "effect";
 
 export class ProjectRpcs extends RpcGroup.make(
 	Rpc.make("addProject", {
-		payload: { path: Schema.String },
+		payload: { path: Schema.String, initialize: Schema.optional(Schema.Boolean) },
 		success: Project,
 		error: Schema.Union([
 			ProjectFolderNotFoundError,
+			ProjectCreateError,
 			NotAGitRepositoryError,
 			DefaultBranchNotFoundError,
 			ProjectAlreadyAddedError,

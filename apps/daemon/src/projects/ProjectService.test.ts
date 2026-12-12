@@ -2,9 +2,9 @@ import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { runServiceTest } from "../testing/runServiceTest.ts";
 import { ProjectFolderName } from "@repo/contracts/Project";
 import { ProjectService } from "./ProjectService.ts";
+import { Effect, FileSystem, Schema } from "effect";
 import { describe, expect, test } from "bun:test";
 import { runGit } from "../git/runGit.ts";
-import { Effect, Schema } from "effect";
 import { join } from "node:path";
 
 describe("ProjectService", () => {
@@ -15,6 +15,40 @@ describe("ProjectService", () => {
 		expect(error._tag).toBe("NotAGitRepositoryError");
 	});
 
+	test("opt-in local history leaves existing files untracked and has no remote", async () => {
+		const result = await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const path = join(tempDir, "existing");
+				yield* fs.makeDirectory(path);
+				yield* fs.writeFileString(join(path, "notes.txt"), "untouched");
+				const projects = yield* ProjectService;
+				const added = yield* projects.add(path, true);
+				return [
+					added.defaultBranch,
+					yield* runGit(path, ["remote"]),
+					yield* runGit(path, ["ls-files"]),
+					yield* fs.readFileString(join(path, "notes.txt")),
+					yield* runGit(path, ["status", "--short"]),
+				];
+			}),
+		);
+		expect(result).toEqual(["main", "", "", "untouched", "?? notes.txt"]);
+	});
+	test("refuses to initialize over an existing Git marker", async () => {
+		const result = await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const path = join(tempDir, "existing");
+				yield* fs.makeDirectory(path);
+				yield* fs.writeFileString(join(path, ".git"), "invalid");
+				const projects = yield* ProjectService;
+				yield* Effect.flip(projects.add(path, true));
+				return yield* fs.readFileString(join(path, ".git"));
+			}),
+		);
+		expect(result).toBe("invalid");
+	});
 	test("rejects a folder that does not exist", async () => {
 		const error = await runServiceTest((tempDir) =>
 			Effect.flatMap(ProjectService, (projects) => Effect.flip(projects.add(join(tempDir, "missing")))),

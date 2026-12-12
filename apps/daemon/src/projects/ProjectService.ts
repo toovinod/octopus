@@ -46,13 +46,30 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 			return new Project(row);
 		});
 
-		const add = Effect.fn("ProjectService.add")(function* (path: string) {
+		const add = Effect.fn("ProjectService.add")(function* (path: string, initialize = false) {
 			if (!(yield* fs.exists(path).pipe(Effect.orDie))) {
 				return yield* new ProjectFolderNotFoundError({ path });
 			}
 			// A folder inside a repository becomes a project for the whole repository.
 			const repositoryPath = yield* runGit(path, ["rev-parse", "--show-toplevel"]).pipe(
-				Effect.catchTag("GitCommandError", () => Effect.fail(new NotAGitRepositoryError({ path }))),
+				Effect.catchTag("GitCommandError", () =>
+					Effect.gen(function* () {
+						if (!initialize) return yield* new NotAGitRepositoryError({ path });
+						// Refuse bare repositories, damaged metadata and linked worktrees. Never remove user files on failure.
+						const names = yield* fs.readDirectory(path).pipe(Effect.mapError(() => new ProjectCreateError({ path })));
+						if (
+							names.some((name) => name.toLowerCase() === ".git") ||
+							(names.includes("HEAD") && names.includes("objects"))
+						)
+							return yield* new NotAGitRepositoryError({ path });
+						yield* runGit(path, ["init", "--template=", "--initial-branch=main"]).pipe(
+							Effect.catchTag("GitCommandError", () => Effect.fail(new ProjectCreateError({ path }))),
+						);
+						return yield* runGit(path, ["rev-parse", "--show-toplevel"]).pipe(
+							Effect.catchTag("GitCommandError", () => Effect.fail(new ProjectCreateError({ path }))),
+						);
+					}),
+				),
 			);
 			const existing = yield* database.query((db) => db.select().from(project).where(eq(project.path, repositoryPath)));
 			if (existing.length > 0) {
