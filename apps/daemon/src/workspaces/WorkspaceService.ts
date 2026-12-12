@@ -858,8 +858,10 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					const path = line.slice("worktree ".length);
 					if (!(yield* fs.exists(path)) || (yield* fs.realPath(dirname(path))) !== realFolder) continue;
 					// Rows hold the path Octopus made, which git may list with symlinks resolved.
-					if (ownedPaths.has(join(folder, basename(path)))) continue;
-					yield* runGit(owner.path, ["worktree", "remove", "--force", path]);
+					if (ownedPaths.has(join(owner.id, basename(path)))) continue;
+					// Unrecorded directories may still contain user work, including ignored files.
+					if (yield* runGit(path, ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"])) continue;
+					yield* runGit(owner.path, ["worktree", "remove", path]);
 					yield* Effect.logWarning("Removed a worktree that no workspace owns").pipe(Effect.annotateLogs({ path }));
 				}
 			});
@@ -869,11 +871,11 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 			const pruneOrphanWorktrees = Effect.gen(function* () {
 				const owned = yield* database.query((db) =>
 					db
-						.select({ path: workspace.path })
+						.select({ path: workspace.path, projectId: workspace.projectId })
 						.from(workspace)
 						.where(and(eq(workspace.kind, "worktree"), eq(workspace.status, "active"))),
 				);
-				const ownedPaths = new Set(owned.map((row) => row.path));
+				const ownedPaths = new Set(owned.map((row) => join(row.projectId, basename(row.path))));
 				for (const owner of yield* projects.list) {
 					// Per project, so one whose folder is gone does not keep the others' orphans.
 					const giveUp = (cause: unknown) =>

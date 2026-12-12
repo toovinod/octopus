@@ -824,8 +824,11 @@ describe("WorkspaceService", () => {
 						return { project, created, orphan };
 					}),
 				);
-				// Second lifetime: startup finds the orphan.
-				yield* withServices(dataDir)(Effect.void);
+				// A symlink changes the spelling of the data directory on the second launch.
+				const alias = join(tempDir, "alias");
+				yield* fs.symlink(dataDir, alias);
+				yield* fs.writeFileString(join(created.path, "unsaved"), "work");
+				yield* withServices(alias)(Effect.void);
 				return {
 					orphanExists: yield* fs.exists(orphan),
 					ownedExists: yield* fs.exists(created.path),
