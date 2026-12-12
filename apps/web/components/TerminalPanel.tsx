@@ -7,7 +7,7 @@ import type { Workspace } from "@repo/contracts/Workspace";
 import { useEffect, useRef, useState } from "react";
 import { PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@repo/ui/components/button";
-import { toast, useAppState } from "../lib/store.ts";
+import { getState, toast, useAppState } from "../lib/store.ts";
 import { cn } from "@repo/ui/lib/utils";
 import { useTheme } from "next-themes";
 
@@ -125,6 +125,8 @@ const terminalTheme = () => ({
 const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; readonly visible: boolean }) => {
 	const hostRef = useRef<HTMLDivElement>(null);
 	const fitRef = useRef<(() => void) | null>(null);
+	const optionsRef = useRef<(() => void) | null>(null);
+	const { terminalSize, cursorBlink } = useAppState((s) => s.settings);
 	const themeRef = useRef<(() => void) | null>(null);
 	const { resolvedTheme } = useTheme();
 	const palette = useAppState((s) => (resolvedTheme === "light" ? s.settings.lightPalette : s.settings.darkPalette));
@@ -139,8 +141,8 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 			const terminal = new Terminal({
 				scrollback: SCROLLBACK_LINES,
 				fontFamily: cssColor("--font-geist-mono") || "ui-monospace, monospace",
-				fontSize: 12,
-				cursorBlink: true,
+				fontSize: Number(getState().settings.terminalSize),
+				cursorBlink: getState().settings.cursorBlink,
 				theme: terminalTheme(),
 			});
 			themeRef.current = () => {
@@ -173,6 +175,12 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 				resizeFrame = requestAnimationFrame(resize);
 			};
 			fitRef.current = scheduleFit;
+			optionsRef.current = () => {
+				const settings = getState().settings;
+				terminal.options.fontSize = Number(settings.terminalSize);
+				terminal.options.cursorBlink = settings.cursorBlink;
+				scheduleFit();
+			};
 			const observer = new ResizeObserver(scheduleFit);
 			observer.observe(host);
 			const screen = { reset: () => terminal.reset(), write: (data: string) => terminal.write(data) };
@@ -185,6 +193,7 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 				screen,
 			);
 			cleanup = () => {
+				optionsRef.current = null;
 				fitRef.current = null;
 				themeRef.current = null;
 				cancelAnimationFrame(resizeFrame);
@@ -205,6 +214,10 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 		if (visible) fitRef.current?.();
 	}, [visible]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: update the existing terminal in place when preferences change.
+	useEffect(() => {
+		optionsRef.current?.();
+	}, [terminalSize, cursorBlink]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a theme change is the signal to read the colours again.
 	useEffect(() => {
 		// A frame later, once the new theme's class is on the page and its variables apply.

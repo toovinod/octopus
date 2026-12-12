@@ -34,7 +34,10 @@ export type DialogState =
 	| { readonly kind: "newWorkspace"; readonly projectId: string }
 	| { readonly kind: "removeProject"; readonly projectId: string }
 	| { readonly kind: "revert"; readonly sessionId: string; readonly messageId: string }
-	| { readonly kind: "settings"; readonly tab: "accounts" | "appearance" | "notifications" }
+	| {
+			readonly kind: "settings";
+			readonly tab: "accounts" | "appearance" | "notifications" | "chat" | "diff" | "terminal";
+	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };
 
 export type Attention = "approval" | "done" | "failed";

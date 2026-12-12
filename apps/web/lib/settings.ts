@@ -3,6 +3,10 @@ import { Effect, Schema } from "effect";
 
 // Preferences that belong to this window only, kept in localStorage.
 export const Settings = Schema.Struct({
+	sendShortcut: Schema.Literals(["enter", "modified"]),
+	spellCheck: Schema.Boolean,
+	terminalSize: Schema.Literals(["12", "14", "16"]),
+	cursorBlink: Schema.Boolean,
 	favoriteModels: Schema.Array(Schema.String),
 	recentModels: Schema.Array(Schema.String),
 	darkPalette: Palette,
@@ -18,6 +22,10 @@ export const Settings = Schema.Struct({
 export type Settings = typeof Settings.Type;
 
 export const defaultSettings: Settings = {
+	sendShortcut: "enter",
+	spellCheck: false,
+	terminalSize: "12",
+	cursorBlink: true,
 	favoriteModels: [],
 	recentModels: [],
 	darkPalette: palettes[0],

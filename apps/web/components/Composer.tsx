@@ -73,6 +73,7 @@ export const Composer = memo(
 		const model = agent?.models.find((item) => item.id === session.model);
 		const busy = session.status === "running" || session.status === "awaitingApproval";
 		const steer = busy && agent?.capabilities.steerWhileRunning === true;
+		const { sendShortcut, spellCheck } = useAppState((s) => s.settings);
 		const failedSends = useAppState((current) => failedSendsOf(current, session.id));
 		const queued = useAppState((current) => queuedOf(current, session.id));
 		const [caret, setCaret] = useState(0);
@@ -193,6 +194,9 @@ export const Composer = memo(
 					)}
 					<Textarea
 						ref={textRef}
+						spellCheck={spellCheck}
+						autoCorrect="off"
+						autoCapitalize="off"
 						rows={1}
 						role="combobox"
 						aria-label="Message"
@@ -226,8 +230,9 @@ export const Composer = memo(
 							}
 						}}
 						onKeyDown={(event) => {
+							if (event.nativeEvent.isComposing) return;
 							const picked = suggestions[shown];
-							if (picked !== undefined && token !== null && !event.nativeEvent.isComposing) {
+							if (picked !== undefined && token !== null) {
 								const move = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
 								if (move !== 0) {
 									event.preventDefault();
@@ -245,7 +250,11 @@ export const Composer = memo(
 									return;
 								}
 							}
-							if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+							if (
+								event.key === "Enter" &&
+								!event.shiftKey &&
+								(sendShortcut === "enter" || event.metaKey || event.ctrlKey)
+							) {
 								event.preventDefault();
 								send();
 							}
