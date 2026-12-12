@@ -3,7 +3,8 @@
 import { useLayoutEffect, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { ChatState } from "../lib/chatReducer.ts";
-import { loadOlderEvents } from "../lib/store.ts";
+import { useTeam } from "./TeamActivity.tsx";
+import { loadOlderEvents, useAppState } from "../lib/store.ts";
 import { ChatItemView } from "./ChatItemView.tsx";
 
 // Within this many pixels of the end counts as reading the latest message, so new output keeps it in view.
@@ -12,6 +13,13 @@ const STICK_DISTANCE = 48;
 const LOAD_DISTANCE = 400;
 
 export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; readonly footer: React.ReactNode }) => {
+	const { origin, feed, resolved } = useTeam();
+	const task = origin && feed?.tasks.find((entry) => entry.id === origin.taskId);
+	const reasoning = useAppState(({ settings }) => {
+		if ((!resolved || (origin && !task)) && settings.leadReasoning !== settings.subagentReasoning) return "hidden";
+		return task?.parentId ? settings.subagentReasoning : settings.leadReasoning;
+	});
+	const items = reasoning === "hidden" ? chat.items.filter((item) => item.kind !== "reasoning") : chat.items;
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const atEnd = useRef(true);
 	// Where the reader was, measured from the end, and the first item then. When older items arrive above,
@@ -19,10 +27,10 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	const fromEnd = useRef(0);
 	const firstKey = useRef<string | undefined>(undefined);
 	const virtualizer = useVirtualizer({
-		count: chat.items.length,
+		count: items.length,
 		getScrollElement: () => scrollRef.current,
 		estimateSize: () => 56,
-		getItemKey: (index) => chat.items[index]?.key ?? index,
+		getItemKey: (index) => items[index]?.key ?? index,
 		overscan: 6,
 		gap: 14,
 		paddingStart: 24,
@@ -33,7 +41,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	useLayoutEffect(() => {
 		const element = scrollRef.current;
 		if (element === null) return;
-		const first = chat.items[0]?.key;
+		const first = items[0]?.key;
 		if (atEnd.current) element.scrollTop = element.scrollHeight;
 		else if (first !== firstKey.current) element.scrollTop = element.scrollHeight - fromEnd.current;
 		firstKey.current = first;
@@ -55,7 +63,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 		>
 			<div className="relative mx-auto w-full max-w-3xl px-6" style={{ height: virtualizer.getTotalSize() }}>
 				{virtualizer.getVirtualItems().map((row) => {
-					const item = chat.items[row.index];
+					const item = items[row.index];
 					return item === undefined ? null : (
 						<div
 							key={row.key}
@@ -64,7 +72,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 							className="absolute inset-x-6"
 							style={{ transform: `translateY(${row.start}px)` }}
 						>
-							<ChatItemView item={item} sessionId={chat.sessionId} />
+							<ChatItemView expandReasoning={reasoning === "expanded"} item={item} sessionId={chat.sessionId} />
 						</div>
 					);
 				})}

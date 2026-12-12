@@ -618,3 +618,28 @@ test("boot batches session lookup and ignores unchanged replay without dropping 
 		single.mockRestore();
 	}
 });
+
+test("new thread from an isolated agent opens the project folder once", async () => {
+	const isolated = { ...workspace, id: "agent-only", branch: `task-${"a".repeat(48)}` };
+	const folder = { ...workspace, kind: "inPlace" };
+	const listing = spyOn(daemon, "listWorkspaces").mockReturnValue([folder, isolated]);
+	const create = spyOn(daemon, "createSession");
+	try {
+		await boot();
+		await sleep(0);
+		sessionLists.push([{ ...session, id: "worker", workspaceId: isolated.id }]);
+		const { openTaskSession, startCurrentThread } = await import("./store.ts");
+		await openTaskSession(folder.id, isolated.id, "worker");
+		startCurrentThread();
+		startCurrentThread();
+		await sleep(0);
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(create).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: folder.id }));
+		settleUpdate({ ...session, id: "new-local" });
+		await sleep(0);
+		expect(getState().selectedSessionId).toBe("new-local");
+	} finally {
+		listing.mockRestore();
+		create.mockRestore();
+	}
+});

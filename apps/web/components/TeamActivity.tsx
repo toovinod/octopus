@@ -1,5 +1,7 @@
 "use client";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { agentProgress, type Progress } from "../lib/agentProgress.ts";
+import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { Network, ArrowUpLeft, ChevronRight } from "lucide-react";
 import type { TaskUpdate } from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage, followDaemon } from "../lib/daemonRuntime.ts";
@@ -10,8 +12,9 @@ import { openTaskSession, setPanel, toast, useAppState } from "../lib/store.ts";
 type Origin = { workspaceId: string; taskId: string; attempt: number };
 type Feed = { workspaceId: string; feed: TaskUpdate | null; failure: string; connected: boolean };
 const empty: Feed = { workspaceId: "", feed: null, failure: "", connected: false };
-const Team = createContext<Feed & { origin: Origin | null; refresh: () => void }>({
+const Team = createContext<Feed & { resolved: boolean; origin: Origin | null; refresh: () => void }>({
 	...empty,
+	resolved: false,
 	origin: null,
 	refresh: () => {},
 });
@@ -35,7 +38,7 @@ export function TeamProvider({ children }: { children: ReactNode }) {
 				if (!disposed) setLookup({ id: sessionId, origin: result });
 			},
 			() => {
-				if (!disposed) setLookup(null);
+				if (!disposed) setLookup({ id: sessionId, origin: null });
 			},
 		);
 		return () => {
@@ -75,10 +78,57 @@ export function TeamProvider({ children }: { children: ReactNode }) {
 	}, [workspaceId, revision]);
 	return (
 		<Team.Provider
-			value={{ ...(workspaceId === state.workspaceId ? state : empty), origin, refresh: () => retry((n) => n + 1) }}
+			value={{
+				...(workspaceId === state.workspaceId ? state : empty),
+				resolved: lookup?.id === sessionId,
+				origin,
+				refresh: () => retry((n) => n + 1),
+			}}
 		>
 			{children}
 		</Team.Provider>
+	);
+}
+
+function LiveProgress({ sessionId, prompt }: { sessionId: string; prompt: string }) {
+	const [preview, setPreview] = useState("");
+	useEffect(() => {
+		let disposed = false;
+		let frame = 0;
+		let progress: Progress | null = null;
+		let afterSequence = -1;
+		let stop = () => {};
+		const onItem = ({ event, sequence }: SessionEvent) => {
+			if (disposed) return;
+			if (sequence !== null) afterSequence = sequence;
+			progress = agentProgress(progress, event);
+			if (!frame)
+				frame = requestAnimationFrame(() => {
+					frame = 0;
+					setPreview(progress?.text.trim().split("\n").at(-1) ?? "");
+				});
+		};
+		void callDaemon((daemon) => daemon.loadSessionHistory({ sessionId, beforeSequence: null, limit: 16 })).then(
+			(page) => {
+				if (disposed) return;
+				page.forEach(onItem);
+				stop = followReattaching<SessionEvent>(
+					(handlers) => followDaemon((daemon) => daemon.subscribeSession({ sessionId, afterSequence }), handlers),
+					{ onItem, onReattach() {}, onEnd: () => setPreview("") },
+				);
+			},
+			() => {},
+		);
+		return () => {
+			disposed = true;
+			cancelAnimationFrame(frame);
+			stop();
+		};
+	}, [sessionId]);
+	return (
+		<span title={prompt} className="min-w-0 flex-1 truncate text-muted-foreground">
+			{preview || prompt}
+		</span>
 	);
 }
 
@@ -151,7 +201,11 @@ export function TeamActivity() {
 							<span className="shrink-0 capitalize">
 								{task === parent ? "Parent" : (task.role ?? "Worker")} · {task.agent}
 							</span>
-							<span className="flex-1 truncate text-muted-foreground">{task.prompt}</span>
+							{task !== parent && task.status === "running" && task.sessionId ? (
+								<LiveProgress key={task.sessionId} sessionId={task.sessionId} prompt={task.prompt} />
+							) : (
+								<span className="flex-1 truncate text-muted-foreground">{task.prompt}</span>
+							)}
 							<span className={task.status === "failed" ? "text-destructive" : "text-muted-foreground"}>
 								{task.status === "awaitingApproval" ? "Needs approval" : task.status}
 							</span>

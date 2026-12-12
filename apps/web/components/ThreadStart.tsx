@@ -1,7 +1,7 @@
 "use client";
 import { setPanel, openDialog } from "../lib/store.ts";
 
-export function ThreadStart({ provider, path }: { provider: string; path: string }) {
+export function ThreadStart({ path }: { path: string }) {
 	return (
 		<section className="mx-auto flex max-w-md flex-col items-center gap-3 px-6 pt-[8vh] text-center">
 			<svg
@@ -27,7 +27,7 @@ export function ThreadStart({ provider, path }: { provider: string; path: string
 			</svg>
 			<h2 className="text-xl font-semibold tracking-tight">What would you like to build?</h2>
 			<p className="max-w-full truncate text-sm text-muted-foreground" title={path}>
-				{provider} · {path.split("/").filter(Boolean).at(-1) ?? path}
+				{path.split("/").filter(Boolean).at(-1) ?? path}
 			</p>
 			<div className="mt-2 flex flex-wrap justify-center gap-2 text-xs">
 				{(["tasks", "files", "search"] as const).map((tab) => (

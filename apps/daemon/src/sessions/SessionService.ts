@@ -19,6 +19,7 @@ import {
 	ImageMediaType,
 	ImagesNotSupportedError,
 	ResubscribeRequiredError,
+	ProviderChangeError,
 	SessionNotFoundError,
 } from "@repo/contracts/AgentSession";
 import {
@@ -71,7 +72,15 @@ import {
 	isLiveOnly,
 	type PlanAnswer,
 } from "@repo/contracts/AgentEvent";
-import { agentSession, project, sessionAttachment, sessionEvent, setting, workspace } from "../database/schema.ts";
+import {
+	agentSession,
+	project,
+	sessionAttachment,
+	sessionEvent,
+	setting,
+	taskRun,
+	workspace,
+} from "../database/schema.ts";
 import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../database/LocalDatabase.ts";
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
 import { sql, notExists, isNull, and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
@@ -104,7 +113,7 @@ const IDLE_SWEEP_INTERVAL = "30 seconds";
 
 type SessionRow = typeof agentSession.$inferSelect;
 type SessionPatch = Partial<
-	Pick<SessionRow, "status" | "nativeSessionId" | "authMode" | "title" | "model" | "effort" | "mode">
+	Pick<SessionRow, "agent" | "status" | "nativeSessionId" | "authMode" | "title" | "model" | "effort" | "mode">
 >;
 type RestingStatus = Extract<AgentSessionStatus, "idle" | "interrupted" | "failed">;
 
@@ -122,6 +131,8 @@ interface Runtime {
 	idleSince: bigint;
 	nextSequence: number;
 	priorConversation: string;
+	// Command discovery can start and stop a process before the first prompt delivers history.
+	pendingResume: { nativeSessionId: string | null } | undefined;
 	// Turns sent and not yet completed, including queued ones.
 	outstanding: number;
 	// Queued messages a stop dropped with nobody to hand them back to, for the chat to say they were not sent.
@@ -146,7 +157,7 @@ interface Published {
 export const STREAMED_TEXT_MAX_LENGTH = 64_000;
 
 interface Streamed {
-	readonly type: Extract<AgentEvent, { type: "message.delta" | "reasoning.delta" }>["type"];
+	readonly type: Extract<AgentEvent, { type: "message.delta" | "reasoning.delta" | "tool.delta" }>["type"];
 	readonly itemId: string;
 	readonly text: string;
 	// The start was dropped to stay within the cap.
@@ -157,6 +168,7 @@ interface Streamed {
 const keepStreamed = (streamed: Map<string, Streamed>, event: AgentEvent) => {
 	switch (event.type) {
 		case "message.delta":
+		case "tool.delta":
 		case "reasoning.delta": {
 			const key = `${event.type}:${event.itemId}`;
 			const kept = streamed.get(key);
@@ -167,6 +179,9 @@ const keepStreamed = (streamed: Map<string, Streamed>, event: AgentEvent) => {
 		}
 		case "message.completed":
 			streamed.delete(`message.delta:${event.itemId}`);
+			break;
+		case "tool.completed":
+			streamed.delete(`tool.delta:${event.itemId}`);
 			break;
 		case "reasoning.completed":
 			streamed.delete(`reasoning.delta:${event.itemId}`);
@@ -427,7 +442,18 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		}, Effect.provide(services));
 
 		// What a stored event changes on its session.
-		const patchOf = (event: AgentEvent): SessionPatch | undefined => {
+		const patchOf = (runtime: Runtime, event: AgentEvent): SessionPatch | undefined => {
+			if (runtime.pendingResume) {
+				if (event.type === "session.started") {
+					runtime.pendingResume.nativeSessionId = event.nativeSessionId;
+					return undefined;
+				}
+				if (event.type === "user.message") {
+					const { nativeSessionId } = runtime.pendingResume;
+					runtime.pendingResume = undefined;
+					return { nativeSessionId };
+				}
+			}
 			switch (event.type) {
 				case "session.started":
 					return { nativeSessionId: event.nativeSessionId };
@@ -452,7 +478,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
-			const patched = yield* insertEvents(sessionId, sequence, [event], createdAt, patchOf(event));
+			const patched = yield* insertEvents(sessionId, sequence, [event], createdAt, patchOf(runtime, event));
 			runtime.nextSequence++;
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -669,12 +695,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const taskTools = yield* Effect.serviceOption(TaskTools);
-		// Copied rows are a contiguous prefix. Rehydrate only before the first new prompt.
+		// Forks and provider changes start without a native conversation.
 		const priorConversation = Effect.fnUntraced(function* (sessionId: string) {
 			const rows = yield* database.query((db) =>
 				db
 					.select({
-						id: sessionEvent.id,
 						type: sessionEvent.type,
 						text: sql<string>`substr(json_extract(${sessionEvent.payload}, '$.text'),-8000)`,
 					})
@@ -682,14 +707,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					.where(
 						and(
 							eq(sessionEvent.sessionId, sessionId),
-							sql`exists(select 1 from sessionEvent as initial where initial.sessionId=${sessionId} and initial.sequence=0 and initial.id like 'copy:%')`,
 							inArray(sessionEvent.type, ["user.message", "message.completed"]),
 						),
 					)
 					.orderBy(desc(sessionEvent.sequence))
 					.limit(40),
 			);
-			if (!rows[0]?.id.startsWith("copy:")) return "";
+
 			return rows
 				.reverse()
 				.map((row) => JSON.stringify({ role: row.type === "user.message" ? "user" : "assistant", text: row.text }))
@@ -728,8 +752,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					})
 					.pipe(Scope.provide(scope), Effect.mapError(toUnavailable(row.agent)));
 				const nextSequence = yield* nextSequenceOf(row.id);
+				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 				const created: Runtime = {
-					priorConversation: nextSequence ? yield* priorConversation(row.id) : "",
+					priorConversation: history,
+					pendingResume: history ? { nativeSessionId: null } : undefined,
 					sessionId: row.id,
 					workspaceId: row.workspaceId,
 					agent: row.agent,
@@ -955,7 +981,12 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (answer.type === "approve") yield* checkModeAllowed(row, answer.mode);
 			const next = yield* runtime.handle.respondToPlan(requestId, answer);
 			if (answer.type === "approve") {
-				yield* updateSettings(sessionId, { model: row.model, effort: row.effort, mode: answer.mode });
+				yield* updateSettings(
+					sessionId,
+					{ model: row.model, effort: row.effort, mode: answer.mode },
+					undefined,
+					row.agent,
+				);
 			}
 			if (Option.isSome(next)) yield* sendMessage(sessionId, next.value, [], false);
 		});
@@ -1179,8 +1210,40 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 
 		// Under the process lock, so a process starting meanwhile cannot miss the change.
 		const updateSettings = Effect.fn("SessionService.updateSettings")(
-			function* (sessionId: string, settings: SessionSettings) {
+			function* (sessionId: string, settings: SessionSettings, agent?: AgentKind, expectedAgent?: AgentKind) {
 				const row = yield* getRow(sessionId);
+				if (expectedAgent !== undefined && row.agent !== expectedAgent) {
+					return yield* new ProviderChangeError({
+						message: "The provider changed. Reopen the model picker and try again.",
+					});
+				}
+				if (agent !== undefined && agent !== row.agent) {
+					const current = runtimes.get(sessionId);
+					if (isBusy(row.status) || (current && (isBusy(current.status) || current.outstanding > 0))) {
+						return yield* new ProviderChangeError({
+							message: "Finish or stop the current turn before switching providers.",
+						});
+					}
+					if (
+						(yield* database.query((db) => db.$count(taskRun, eq(taskRun.sessionId, sessionId)))) ||
+						(Option.isSome(taskTools) && (yield* taskTools.value.lookup(sessionId)))
+					) {
+						return yield* new ProviderChangeError({ message: "Task sessions must keep their assigned provider." });
+					}
+					const mode = row.mode === "plan" || row.mode === "readOnly" ? "plan" : "ask";
+					yield* checkModeAllowed({ ...row, agent }, mode);
+					const authMode = yield* authModeOf(agent);
+					if (current) yield* stopRuntime(current);
+					const changed = yield* updateSession(sessionId, {
+						...settings,
+						agent,
+						mode,
+						authMode,
+						nativeSessionId: null,
+					});
+					if (!changed) return yield* new SessionNotFoundError({ sessionId });
+					return changed;
+				}
 				yield* checkModeAllowed(row, settings.mode);
 				// Applied before it is stored, so a change the agent refuses never shows as the session's settings.
 				const runtime = runtimes.get(sessionId);

@@ -270,3 +270,19 @@ describe("questions", () => {
 		expect(joined.earlierQuestionOutcomes).toEqual({});
 	});
 });
+
+test("tool snapshots replace partial output and cannot overwrite a finished command", () => {
+	const delta = { type: "tool.delta", itemId: "c", text: "test" } as const;
+	const running = applyEvents(emptyChat("s"), [
+		stored({ type: "tool.started", itemId: "c", tool: command }),
+		live(delta),
+		live({ ...delta, snapshot: true }),
+		live({ ...delta, text: "ing" }),
+	]);
+	expect(running.items[0]).toMatchObject({ output: "testing", status: "running" });
+	const done = applyEvents(running, [
+		stored({ type: "tool.completed", itemId: "c", tool: command, status: "completed", output: "passed" }),
+		live({ ...delta, snapshot: true }),
+	]);
+	expect(done.items[0]).toMatchObject({ output: "passed", status: "completed" });
+});

@@ -34,7 +34,12 @@ import { Download, Bell, MessagesSquare, Palette, PanelsTopLeft, Search, Termina
 const sections = [
 	["accounts", "Providers", Workflow, "accounts claude codex subscription sign in login api key"],
 	["appearance", "Appearance", Palette, "theme dark light palette colors text size font"],
-	["chat", "Chat", MessagesSquare, "composer send shortcut enter spelling keyboard"],
+	[
+		"chat",
+		"Chat",
+		MessagesSquare,
+		"composer send shortcut enter spelling keyboard reasoning thinking summary lead subagent",
+	],
 	["notifications", "Notifications", Bell, "alerts desktop sound chime"],
 	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
 	["terminal", "Terminal", TerminalSquare, "shell font size cursor blink"],
@@ -144,6 +149,20 @@ function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
 						Check spelling in drafts
 						<Switch checked={s.spellCheck} onCheckedChange={(spellCheck) => updateSettings({ spellCheck })} />
 					</Label>
+					{(["leadReasoning", "subagentReasoning"] as const).map((key) => (
+						<Choice<Settings[typeof key]>
+							key={key}
+							label={key === "leadReasoning" ? "Chat and lead reasoning" : "Subagent reasoning"}
+							value={s[key]}
+							options={[
+								["hidden", "Hidden"],
+								["collapsed", "Collapsed"],
+								["expanded", "Expanded"],
+							]}
+							onChange={(value) => updateSettings({ [key]: value })}
+						/>
+					))}
+					<p className="text-xs text-muted-foreground">Applies to summaries shared by the provider when available.</p>
 				</>
 			) : tab === "terminal" ? (
 				<>

@@ -18,6 +18,7 @@ import {
 	PlanNotFoundError,
 	QuestionNotFoundError,
 	ResubscribeRequiredError,
+	ProviderChangeError,
 	SessionBusyError,
 	SessionNotFoundError,
 } from "./AgentSession.ts";
@@ -97,12 +98,14 @@ export class SessionRpcs extends RpcGroup.make(
 	Rpc.make("updateSessionSettings", {
 		payload: {
 			sessionId: Schema.String,
+			expectedAgent: Schema.optional(AgentKind),
+			agent: Schema.optional(AgentKind),
 			model: Schema.String,
 			effort: Schema.NullOr(Schema.String),
 			mode: AgentMode,
 		},
 		success: AgentSession,
-		error: Schema.Union([SessionNotFoundError, ModeNotAllowedError, DaemonInternalError]),
+		error: Schema.Union([SessionNotFoundError, ProviderChangeError, ModeNotAllowedError, DaemonInternalError]),
 	}),
 	// steer sends the text into the running turn when the agent supports it, otherwise it queues.
 	Rpc.make("sendMessage", {
@@ -168,6 +171,7 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			SessionNotFoundError,
 			PlanNotFoundError,
+			ProviderChangeError,
 			ModeNotAllowedError,
 			SessionBusyError,
 			AgentUnavailableError,

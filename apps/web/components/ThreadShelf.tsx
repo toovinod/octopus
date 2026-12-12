@@ -1,28 +1,32 @@
 "use client";
-import { workspaceLabel as shortName } from "../lib/workspaceLabel.ts";
+import { ordinaryWorkspace, threadTitle } from "../lib/threadNavigation.ts";
+import { StatusDot } from "./StatusDot.tsx";
 import { Archive, CheckSquare, Pin, PinOff, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
-import {
-	archiveThreads,
-	pinThread,
-	unpinThread,
-	reopenThread,
-	selectSession,
-	sessionTitle,
-	useAppState,
-} from "../lib/store.ts";
+import { archiveThreads, pinThread, unpinThread, reopenThread, selectSession, useAppState } from "../lib/store.ts";
 import { cn } from "@repo/ui/lib/utils";
 
-export function ThreadShelf() {
+export function ThreadShelf({
+	children,
+}: {
+	children: (threads: (projectId: string) => React.ReactNode) => React.ReactNode;
+}) {
 	const shelf = useAppState((s) => s.shelf);
 	const sessions = useAppState((s) => s.sessions);
 	const workspaces = useAppState((s) => s.workspaces);
 	const active = useAppState((s) => s.selectedSessionId);
-	const [archived, setArchived] = useState(false);
+	const [view, setView] = useState<"Folders" | "Recent" | "Archive">("Folders");
+	const archived = view === "Archive";
+	const projects = useAppState((s) => s.projects);
+	const attention = useAppState((s) => s.attention);
 	const [selection, setSelection] = useState<string[] | null>(null);
 	const [limit, setLimit] = useState(5);
 	const groups = useMemo(() => {
-		const visible = (id: string) => sessions[id] && workspaces[sessions[id].workspaceId]?.status === "active";
+		const visible = (id: string) => {
+			const session = sessions[id];
+			const w = session && workspaces[session.workspaceId];
+			return w?.status === "active" && ordinaryWorkspace(w);
+		};
 		const exclude = new Set([...shelf.archive, ...shelf.pins]);
 		const recent = Object.values(sessions)
 			.filter((s) => visible(s.id) && !exclude.has(s.id))
@@ -30,23 +34,99 @@ export function ThreadShelf() {
 			.map((s) => s.id);
 		return { Pinned: shelf.pins.filter(visible), Recent: recent, Archived: shelf.archive.filter(visible) };
 	}, [shelf, sessions, workspaces]);
-	if (!groups.Pinned.length && !groups.Recent.length && !groups.Archived.length) return null;
 	const toggle = (id: string) =>
 		setSelection((prev) => (prev?.includes(id) ? prev.filter((x) => x !== id) : [...(prev ?? []), id]));
-	return (
-		<section className="px-3 pt-2 text-xs" aria-label="Thread library">
-			<div className="mb-1 flex items-center gap-1 text-muted-foreground">
-				<button
-					type="button"
-					className="mr-auto rounded px-1 py-1 hover:text-foreground"
-					onClick={() => {
-						setArchived(!archived);
-						setSelection(null);
-						setLimit(5);
-					}}
+	const list = archived ? groups.Archived : groups.Recent;
+	const byFolder = new Map<string, string[]>();
+	for (const id of groups.Recent) {
+		const session = sessions[id];
+		const folder = session && workspaces[session.workspaceId]?.projectId;
+		if (folder) {
+			const ids = byFolder.get(folder) ?? [];
+			ids.push(id);
+			byFolder.set(folder, ids);
+		}
+	}
+	const rows = (ids: string[], pinned: boolean) =>
+		ids.map((id) => {
+			const session = sessions[id];
+			if (!session) return null;
+			const busy = session.status === "running" || session.status === "awaitingApproval";
+			const title = threadTitle(session);
+			return (
+				<li
+					key={id}
+					className={cn(
+						"group/thread flex items-center rounded-lg px-1 hover:bg-sidebar-accent",
+						active === id && "bg-sidebar-accent",
+					)}
 				>
-					{archived ? "← Threads" : `Archive · ${groups.Archived.length}`}
-				</button>
+					<button
+						type="button"
+						aria-current={active === id ? "page" : undefined}
+						draggable={!archived && !selection}
+						onDragStart={(e) => e.dataTransfer.setData("application/x-octopus-thread", id)}
+						onDragOver={(e) => {
+							if (pinned) e.preventDefault();
+						}}
+						onDrop={(e) => {
+							if (pinned) {
+								e.preventDefault();
+								pinThread(e.dataTransfer.getData("application/x-octopus-thread"), id);
+							}
+						}}
+						disabled={!!selection && busy}
+						onClick={() => (selection ? toggle(id) : selectSession(id))}
+						aria-pressed={selection ? selection.includes(id) : undefined}
+						title={archived ? "Restore and open" : busy ? session.status : title}
+						className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left disabled:opacity-40"
+					>
+						{selection && <span>{selection.includes(id) ? "☑" : "☐"}</span>}
+						{shelf.unread.includes(id) && (
+							<span role="img" aria-label="Unread" className="size-1.5 shrink-0 rounded-full bg-primary" />
+						)}
+						<span className="min-w-0 flex-1">
+							<span className="block truncate">{title}</span>
+							{(pinned || view !== "Folders") && (
+								<span className="block truncate text-[11px] text-muted-foreground">
+									{projects[workspaces[session.workspaceId]?.projectId ?? ""]?.name}
+								</span>
+							)}
+						</span>
+						<StatusDot status={session.status} attention={attention[id]} />
+					</button>
+					{!selection && !archived && (
+						<button
+							type="button"
+							aria-label={`${pinned ? "Unpin" : "Pin"} ${title}`}
+							onClick={() => (pinned ? unpinThread(id) : pinThread(id))}
+							className="rounded p-1 opacity-0 hover:bg-background focus-visible:opacity-100 group-hover/thread:opacity-100"
+						>
+							{pinned ? <PinOff size={13} /> : <Pin size={13} />}
+						</button>
+					)}
+				</li>
+			);
+		});
+	return (
+		<section className="px-2 pt-2 text-xs" aria-label="Thread library">
+			<div className="mb-2 flex items-center gap-1 text-muted-foreground">
+				{(["Folders", "Recent", "Archive"] as const).map((name) => (
+					<button
+						type="button"
+						key={name}
+						aria-pressed={view === name}
+						className="rounded-md px-1.5 py-1 hover:text-foreground aria-pressed:bg-sidebar-accent aria-pressed:text-foreground"
+						onClick={() => {
+							setView(name);
+							setSelection(null);
+							setLimit(5);
+						}}
+					>
+						{name}
+					</button>
+				))}
+				<span className="flex-1" />
 				{!archived && (
 					<>
 						<button
@@ -84,82 +164,25 @@ export function ThreadShelf() {
 					Archive selected ({selection.length})
 				</button>
 			)}
-			{Object.entries(groups).map(([name, ids]) => {
-				if (archived !== (name === "Archived") || (!ids.length && !archived)) return null;
-				const pinned = name === "Pinned";
-				return (
-					<div key={name}>
-						<h3 className="px-1 py-2 font-medium text-muted-foreground">{name}</h3>
-						{!ids.length && <p className="px-1 text-muted-foreground">No archived threads</p>}
-						{ids.slice(0, pinned ? ids.length : limit).map((id) => {
-							const session = sessions[id];
-							if (!session) return null;
-							const busy = session.status === "running" || session.status === "awaitingApproval";
-							const title = sessionTitle(session);
-							return (
-								<div
-									key={id}
-									className={cn(
-										"group/thread flex items-center rounded-lg px-1 hover:bg-sidebar-accent",
-										active === id && "bg-sidebar-accent",
-									)}
-								>
-									<button
-										type="button"
-										draggable={!archived && !selection}
-										onDragStart={(e) => e.dataTransfer.setData("application/x-octopus-thread", id)}
-										onDragOver={(e) => {
-											if (pinned) e.preventDefault();
-										}}
-										onDrop={(e) => {
-											if (pinned) {
-												e.preventDefault();
-												pinThread(e.dataTransfer.getData("application/x-octopus-thread"), id);
-											}
-										}}
-										disabled={!!selection && busy}
-										onClick={() => (selection ? toggle(id) : selectSession(id))}
-										aria-pressed={selection ? selection.includes(id) : undefined}
-										title={archived ? "Restore and open" : busy ? session.status : title}
-										className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left disabled:opacity-40"
-									>
-										{selection && <span>{selection.includes(id) ? "☑" : "☐"}</span>}
-										{shelf.unread.includes(id) && (
-											<span role="img" aria-label="Unread" className="size-1.5 shrink-0 rounded-full bg-primary" />
-										)}
-										<span className="min-w-0 flex-1">
-											<span className="block truncate">{title}</span>
-											<span className="block truncate text-[11px] text-muted-foreground">
-												{shortName(workspaces[session.workspaceId]?.name ?? "")} ·{" "}
-												{busy ? session.status : session.agent}
-											</span>
-										</span>
-									</button>
-									{!selection && !archived && (
-										<button
-											type="button"
-											aria-label={`${pinned ? "Unpin" : "Pin"} ${title}`}
-											onClick={() => (pinned ? unpinThread(id) : pinThread(id))}
-											className="rounded p-1 opacity-0 hover:bg-background focus-visible:opacity-100 group-hover/thread:opacity-100"
-										>
-											{pinned ? <PinOff size={13} /> : <Pin size={13} />}
-										</button>
-									)}
-								</div>
-							);
-						})}
-						{!pinned && ids.length > limit && (
-							<button
-								type="button"
-								className="px-1 py-1 text-muted-foreground hover:text-foreground"
-								onClick={() => setLimit(limit + 20)}
-							>
-								Show more
-							</button>
-						)}
-					</div>
-				);
-			})}
+			{!archived && groups.Pinned.length > 0 && (
+				<>
+					<h3 className="px-2 py-1 text-muted-foreground">Pinned</h3>
+					<ul>{rows(groups.Pinned, true)}</ul>
+				</>
+			)}
+			{view === "Folders" ? (
+				children((projectId) => <>{rows(byFolder.get(projectId) ?? [], false)}</>)
+			) : (
+				<>
+					<ul>{rows(list.slice(0, limit), false)}</ul>
+					{!list.length && <p className="p-2 text-muted-foreground">No {archived ? "archived" : "recent"} threads</p>}
+					{list.length > limit && (
+						<button type="button" className="p-2" onClick={() => setLimit(limit + 20)}>
+							Show more
+						</button>
+					)}
+				</>
+			)}
 		</section>
 	);
 }

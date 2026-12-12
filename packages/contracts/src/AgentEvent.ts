@@ -143,6 +143,12 @@ export const AgentEvent = Schema.Union([
 		tool: ToolCall,
 	}),
 	Schema.Struct({
+		type: Schema.Literal("tool.delta"),
+		itemId: Schema.String,
+		text: Schema.String,
+		snapshot: SnapshotFlag,
+	}),
+	Schema.Struct({
 		type: Schema.Literal("tool.completed"),
 		itemId: Schema.String,
 		tool: ToolCall,
@@ -209,4 +215,5 @@ export const AgentEvent = Schema.Union([
 export type AgentEvent = typeof AgentEvent.Type;
 
 // Streaming deltas reach live subscribers but are never stored. The completed event is.
-export const isLiveOnly = (event: AgentEvent) => event.type === "message.delta" || event.type === "reasoning.delta";
+export const isLiveOnly = (event: AgentEvent) =>
+	event.type === "message.delta" || event.type === "reasoning.delta" || event.type === "tool.delta";

@@ -158,6 +158,13 @@ export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent
 			case "tool.started":
 				put({ kind: "tool", key: `tool:${event.itemId}`, tool: event.tool, status: "running", output: null });
 				break;
+			case "tool.delta": {
+				const current = find(`tool:${event.itemId}`);
+				if (current?.kind !== "tool" || current.status !== "running") break;
+				const output = (event.snapshot ? "" : (current.output ?? "")) + event.text;
+				put({ ...current, output: output.length > 64000 ? `…${output.slice(-64000)}` : output });
+				break;
+			}
 			case "tool.completed":
 				put({
 					kind: "tool",

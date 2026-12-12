@@ -3,7 +3,7 @@ import { timeFrame } from "../lib/responsiveness.ts";
 
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogTrigger } from "@repo/ui/components/dialog";
 import type { AgentInfo, AgentSession, AgentKind } from "@repo/contracts/AgentSession";
-import { getState, newChat, updateSessionSettings, updateSettings, useAppState } from "../lib/store.ts";
+import { getState, updateSessionSettings, updateSettings, useAppState } from "../lib/store.ts";
 import { modelCatalog, modelKey } from "../lib/modelCatalog.ts";
 import { Button } from "@repo/ui/components/button";
 import { useState, useRef } from "react";
@@ -69,18 +69,21 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 	const rows = modelCatalog(agents, scope, query, favoriteModels, recentModels);
 	const selected = rows.find((row) => row.key === picked) ?? rows[0];
 	const switching = selected && selected.agent.kind !== session.agent;
+	const busy = switching && (session.status === "running" || session.status === "awaitingApproval");
 	const effort = selected
 		? (efforts[selected.key] ??
 			(selected.agent.kind === session.agent && selected.model.id === session.model ? session.effort : null) ??
 			selected.model.defaultEffort)
 		: null;
 	const apply = async () => {
-		if (!selected || saving || selected.agent.availability.status !== "ready") return;
+		if (!selected || busy || saving || selected.agent.availability.status !== "ready") return;
 		setSaving(true);
 		try {
-			const ok = switching
-				? await newChat(session.workspaceId, selected.agent.kind, { id: selected.model.id, effort })
-				: await updateSessionSettings(session.id, { model: selected.model.id, effort });
+			const ok = await updateSessionSettings(session.id, {
+				agent: selected.agent.kind,
+				model: selected.model.id,
+				effort,
+			});
 			if (!ok) return;
 			updateSettings({
 				lastAgent: selected.agent.kind,
@@ -99,7 +102,7 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 		<DialogContent className="gap-0 overflow-hidden rounded-2xl p-0 sm:max-w-[39rem]">
 			<DialogTitle className="sr-only">Choose a model</DialogTitle>
 			<DialogDescription className="sr-only">
-				Search models and select reasoning effort. Changing providers creates a new thread.
+				Search models and select reasoning effort. Changing providers keeps this thread.
 			</DialogDescription>
 			<input
 				type="search"
@@ -224,15 +227,17 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 							{selected.agent.availability.status !== "ready"
 								? "Connect this provider in Settings."
 								: switching
-									? "History and draft stay in this thread."
+									? busy
+										? "Finish or stop this turn first."
+										: `Recent messages go to ${selected.agent.kind} on your next turn (${selected.agent.authMode === "apiKey" ? "API key" : "subscription"}).`
 									: "Applies to the next turn."}
 						</p>
 						<Button
-							disabled={saving || selected.agent.availability.status !== "ready"}
+							disabled={saving || busy || selected.agent.availability.status !== "ready"}
 							size="sm"
 							onClick={() => void apply()}
 						>
-							{saving ? "Saving…" : switching ? "Start new thread" : "Use model"}
+							{saving ? "Saving…" : switching ? "Switch provider" : "Use model"}
 						</Button>
 					</div>
 				</div>

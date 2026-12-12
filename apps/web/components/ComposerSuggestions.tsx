@@ -20,7 +20,12 @@ export interface Suggestion {
 const FILE_SEARCH_DELAY_MS = 80;
 
 export const useSuggestions = (session: AgentSession, token: SuggestionToken | null): ReadonlyArray<Suggestion> => {
-	const [commands, setCommands] = useState<ReadonlyArray<AgentCommand>>([]);
+	const [catalog, setCatalog] = useState<{
+		agent: AgentSession["agent"];
+		id: string;
+		commands: ReadonlyArray<AgentCommand>;
+	} | null>(null);
+	const commands = catalog?.agent === session.agent && catalog.id === session.id ? catalog.commands : [];
 	const [files, setFiles] = useState<ReadonlyArray<string>>([]);
 	const wantsCommands = token !== null && token.trigger !== "@";
 	const fileQuery = token?.trigger === "@" ? token.query : null;
@@ -30,12 +35,12 @@ export const useSuggestions = (session: AgentSession, token: SuggestionToken | n
 		if (!wantsCommands) return;
 		let live = true;
 		void listSessionCommands(session.id).then((listed) => {
-			if (live && listed !== null) setCommands(listed);
+			if (live && listed !== null) setCatalog({ id: session.id, agent: session.agent, commands: listed });
 		});
 		return () => {
 			live = false;
 		};
-	}, [session.id, wantsCommands]);
+	}, [session.id, session.agent, wantsCommands]);
 
 	useEffect(() => {
 		if (fileQuery === null) return;

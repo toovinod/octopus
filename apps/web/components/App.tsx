@@ -8,7 +8,7 @@ import {
 	boot,
 	reopenThread,
 	closeTab,
-	newChat,
+	startCurrentThread,
 	onWindowFocus,
 	openDialog,
 	setPanel,
@@ -68,7 +68,7 @@ const useShortcuts = (toggleNavigation: () => void) =>
 					: key === "t"
 						? event.shiftKey
 							? reopenThread
-							: () => void newChat()
+							: startCurrentThread
 						: key === ","
 							? () => openDialog({ kind: "settings", tab: "accounts" })
 							: key === "w" && selectedSessionId !== null

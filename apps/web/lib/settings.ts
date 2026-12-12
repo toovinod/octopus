@@ -5,6 +5,8 @@ import { Effect, Schema } from "effect";
 export const Settings = Schema.Struct({
 	sendShortcut: Schema.Literals(["enter", "modified"]),
 	spellCheck: Schema.Boolean,
+	leadReasoning: Schema.Literals(["hidden", "collapsed", "expanded"]),
+	subagentReasoning: Schema.Literals(["hidden", "collapsed", "expanded"]),
 	terminalSize: Schema.Literals(["12", "14", "16"]),
 	cursorBlink: Schema.Boolean,
 	favoriteModels: Schema.Array(Schema.String),
@@ -24,6 +26,8 @@ export type Settings = typeof Settings.Type;
 export const defaultSettings: Settings = {
 	sendShortcut: "enter",
 	spellCheck: false,
+	leadReasoning: "collapsed",
+	subagentReasoning: "collapsed",
 	terminalSize: "12",
 	cursorBlink: true,
 	favoriteModels: [],

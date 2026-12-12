@@ -21,6 +21,7 @@ import { allDrafts, keepDraft, releaseDrafts } from "./drafts.ts";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { draftImageOf, type DraftImage } from "./images.ts";
 import type { Workspace } from "@repo/contracts/Workspace";
+import { ordinaryWorkspace } from "./threadNavigation.ts";
 import type { Project } from "@repo/contracts/Project";
 import { beginTiming } from "./responsiveness.ts";
 import { logWarning } from "./logWarning.ts";
@@ -28,7 +29,7 @@ import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
 import { Redacted } from "effect";
 
-export type PanelTab = "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
+export type PanelTab = "home" | "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
 
 export type DialogState =
 	| { readonly kind: "palette" }
@@ -115,7 +116,7 @@ let state: AppState = {
 	selectedWorkspaceId: null,
 	selectedSessionId: null,
 	chat: null,
-	panel: { open: true, tab: "diff" },
+	panel: { open: false, tab: "home" },
 	fileRequest: null,
 	dialog: null,
 	settings: defaultSettings,
@@ -442,8 +443,8 @@ export const sessionTitle = (session: AgentSession) =>
 
 // Projects
 
-export const addProject = async (path: string) => {
-	const project = await callDaemon((daemon) => daemon.addProject({ path }));
+export const addProject = async (path: string, initialize = false) => {
+	const project = await callDaemon((daemon) => daemon.addProject({ path, ...(initialize ? { initialize } : {}) }));
 	setState((current) => ({ projects: { ...current.projects, [project.id]: project } }));
 	return project;
 };
@@ -510,6 +511,30 @@ export const updateProjectScripts = async (projectId: string, setupScript: strin
 // Creating a chat or workspace takes a moment. If the user picked something else meanwhile, the new one waits in the
 // sidebar instead of pulling them back.
 const currentSelection = () => `${state.selectedWorkspaceId} ${state.selectedSessionId}`;
+
+export const startCurrentThread = () => {
+	const current = state.selectedWorkspaceId ? state.workspaces[state.selectedWorkspaceId] : undefined;
+	if (current?.status === "active" && ordinaryWorkspace(current)) return void newChat(current.id);
+	const projectId =
+		current?.projectId ?? Object.values(state.projects).sort((a, b) => a.name.localeCompare(b.name))[0]?.id;
+	if (!projectId) return openDialog({ kind: "newProject" });
+	void attempt(() => startFolderThread(projectId));
+};
+const openingFolders = new Map<string, Promise<string | null>>();
+export const startFolderThread = (projectId: string) => {
+	const pending = openingFolders.get(projectId);
+	if (pending) return pending;
+	const start = openFolder(projectId).finally(() => openingFolders.delete(projectId));
+	openingFolders.set(projectId, start);
+	return start;
+};
+const openFolder = async (projectId: string) => {
+	const active = Object.values(state.workspaces).find(
+		(w) => w.projectId === projectId && w.kind === "inPlace" && w.status === "active",
+	);
+	const folder = active ?? (await createWorkspace({ kind: "inPlace", projectId }));
+	return newChat(folder.id);
+};
 
 export const createWorkspace = async (input: CreateWorkspaceInput) => {
 	const selection = currentSelection();
@@ -765,21 +790,28 @@ export const searchFiles = (workspaceId: string, query: string) =>
 
 export const updateSessionSettings = async (
 	sessionId: string,
-	changes: Partial<Pick<AgentSession, "model" | "effort" | "mode">>,
+	changes: Partial<Pick<AgentSession, "agent" | "model" | "effort" | "mode">>,
 ) => {
 	const before = state.sessions[sessionId];
 	if (before === undefined) return false;
-	const { model, effort, mode } = { ...before, ...changes };
-	setState((current) => ({
-		sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
-	}));
+	const { agent, model, effort, mode } = { ...before, ...changes };
+	const switching = agent !== before.agent;
+	if (!switching) {
+		setState((current) => ({
+			sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
+		}));
+	}
 
 	const saved = await attempt(() =>
-		callDaemon((daemon) => daemon.updateSessionSettings({ sessionId, model, effort, mode })),
+		callDaemon((daemon) =>
+			daemon.updateSessionSettings({ sessionId, expectedAgent: before.agent, agent, model, effort, mode }),
+		),
 	);
-	settleSession(sessionId, saved, { model: before.model, effort: before.effort, mode: before.mode });
+	if (saved !== null || (!switching && state.sessions[sessionId]?.agent === before.agent)) {
+		settleSession(sessionId, saved, { model: before.model, effort: before.effort, mode: before.mode });
+	}
 	if (saved === null) return false;
-	if (changes.model !== undefined) updateSettings({ lastAgent: before.agent, lastModel: saved.model });
+	if (changes.model !== undefined) updateSettings({ lastAgent: saved.agent, lastModel: saved.model });
 	return true;
 };
 
