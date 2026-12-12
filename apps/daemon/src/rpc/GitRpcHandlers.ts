@@ -9,8 +9,8 @@ export const GitRpcHandlers = GitRpcs.toLayer(
 		const git = yield* GitService;
 		return GitRpcs.of({
 			getWorkspaceDiff: ({ workspaceId }) => git.getWorkspaceDiff(workspaceId).pipe(orInternalError("read the diff")),
-			getFileDiff: ({ workspaceId, path }) =>
-				git.getFileDiff(workspaceId, path).pipe(orInternalError("read the diff of the file")),
+			getFileDiff: ({ workspaceId, path, oldPath }) =>
+				git.getFileDiff(workspaceId, path, oldPath).pipe(orInternalError("read the diff of the file")),
 			getGitStatus: ({ workspaceId }) => git.getStatus(workspaceId).pipe(orInternalError("read the git status")),
 			commit: ({ workspaceId, message, paths }) =>
 				git.commit(workspaceId, message, paths).pipe(orInternalError("commit the changes")),

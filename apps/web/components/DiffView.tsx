@@ -118,14 +118,15 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 			loadedInFull.current.add(path);
 			const token = Symbol();
 			requests.current.set(path, token);
-			const file = await callDaemon((daemon) => daemon.getFileDiff({ workspaceId: workspace.id, path })).catch(
-				(failure: unknown) => {
-					if (requests.current.get(path) !== token) return null;
-					if (summary) logWarning("Could not load a file's full diff again", failure);
-					else toast(errorMessage(failure));
-					return summary;
-				},
-			);
+			const previous = summary ?? shown.current?.files.find((item) => item.path === path);
+			const file = await callDaemon((daemon) =>
+				daemon.getFileDiff({ workspaceId: workspace.id, path, ...(previous ? { oldPath: previous.oldPath } : {}) }),
+			).catch((failure: unknown) => {
+				if (requests.current.get(path) !== token) return null;
+				if (summary) logWarning("Could not load a file's full diff again", failure);
+				else toast(errorMessage(failure));
+				return summary;
+			});
 			if (requests.current.get(path) !== token) return;
 			requests.current.delete(path);
 			const current = shown.current;

@@ -240,14 +240,26 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 
 		const loadDiff = Effect.fn("GitService.loadDiff")(function* (
 			current: Workspace,
-			options: { readonly onlyPath: string | null; readonly fileLimit: number; readonly totalLimit: number },
+			options: {
+				readonly oldPath?: string | null | undefined;
+				readonly onlyPath: string | null;
+				readonly fileLimit: number;
+				readonly totalLimit: number;
+			},
 		) {
 			const { path: cwd } = current;
 			const mergeBase = yield* findMergeBase(current);
 			const only = options.onlyPath === null ? [] : pathspecs([options.onlyPath]);
+			// A summary supplies both sides. Older clients omit oldPath and need repository-wide rename detection.
+			const trackedPaths =
+				options.oldPath === undefined || options.onlyPath === null
+					? []
+					: options.oldPath === null
+						? only
+						: pathspecs([options.onlyPath, options.oldPath]);
 			const [nameStatus, numstat, untrackedOutput] = yield* Effect.all([
-				runGit(cwd, ["diff", "--name-status", "-z", "-M", mergeBase]),
-				runGit(cwd, ["diff", "--numstat", "-z", "-M", mergeBase]),
+				runGit(cwd, ["diff", "--name-status", "-z", "-M", mergeBase, ...trackedPaths]),
+				runGit(cwd, ["diff", "--numstat", "-z", "-M", mergeBase, ...trackedPaths]),
 				runGit(cwd, ["ls-files", "--others", "--exclude-standard", "-z", ...only]),
 			]);
 			const counts = parseNumstat(numstat);
@@ -371,14 +383,19 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			});
 		}, Effect.provide(services));
 
-		const getFileDiff = Effect.fn("GitService.getFileDiff")(function* (workspaceId: string, path: string) {
+		const getFileDiff = Effect.fn("GitService.getFileDiff")(function* (
+			workspaceId: string,
+			path: string,
+			oldPath?: string | null,
+		) {
 			const current = yield* activeWorkspace(workspaceId);
 			// Only paths inside the workspace can be part of its diff.
-			if (leavesRoot(normalize(path))) {
+			if (leavesRoot(normalize(path)) || (oldPath != null && leavesRoot(normalize(oldPath)))) {
 				return null;
 			}
 			const diff = yield* loadDiff(current, {
 				onlyPath: path,
+				oldPath,
 				fileLimit: SINGLE_FILE_LINE_LIMIT,
 				totalLimit: SINGLE_FILE_LINE_LIMIT,
 			});

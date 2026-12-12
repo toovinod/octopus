@@ -56,7 +56,11 @@ export class GitRpcs extends RpcGroup.make(
 	}),
 	// One file in full, for a file the workspace diff left out as too large.
 	Rpc.make("getFileDiff", {
-		payload: { workspaceId: Schema.String, path: Schema.String },
+		payload: {
+			workspaceId: Schema.String,
+			path: Schema.String,
+			oldPath: Schema.optionalKey(Schema.NullOr(Schema.String)),
+		},
 		success: Schema.NullOr(DiffFile),
 		error: Schema.Union([
 			WorkspaceNotFoundError,
