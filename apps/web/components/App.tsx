@@ -57,6 +57,12 @@ const useShortcuts = (toggleNavigation: () => void) =>
 			const key = shortcutKey(event, mac, dialogOpen);
 			if (key === null) return;
 			if (key === "l" && !event.shiftKey) {
+				const prompt = document.querySelector<HTMLButtonElement>("button[data-start-message]");
+				if (prompt) {
+					event.preventDefault();
+					prompt.click();
+					return;
+				}
 				const field = document.querySelector<HTMLTextAreaElement>("textarea[data-message-composer]");
 				if (field && !field.disabled) {
 					event.preventDefault();
