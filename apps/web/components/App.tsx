@@ -1,4 +1,5 @@
 "use client";
+import { beginTiming, timeFrame } from "../lib/responsiveness.ts";
 
 import { applyPalette } from "../lib/settings.ts";
 
@@ -217,8 +218,10 @@ export const App = () => {
 	const [navigationOpen, setNavigationOpen] = useState(true);
 	const toggleNavigation = useCallback(() => {
 		const navigation = navigationRef.current;
-		if (navigation?.isCollapsed()) navigation.expand();
-		else navigation?.collapse();
+		if (navigation?.isCollapsed()) {
+			timeFrame("Thread sidebar");
+			navigation.expand();
+		} else navigation?.collapse();
 	}, [navigationRef]);
 	useShortcuts(toggleNavigation);
 	useQuitWarning();
@@ -231,11 +234,14 @@ export const App = () => {
 	// before then throws.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the panel mounts again when a workspace is picked.
 	useEffect(() => {
+		const ready = panelOpen ? beginTiming("Workspace sidebar") : null;
 		const frame = requestAnimationFrame(() => {
 			const panel = panelRef.current;
 			if (panel === null) return;
-			if (panelOpen) panel.expand();
-			else panel.collapse();
+			if (panelOpen) {
+				if (panel.isCollapsed()) ready?.();
+				panel.expand();
+			} else panel.collapse();
 		});
 		return () => cancelAnimationFrame(frame);
 	}, [panelOpen, panelRef, hasWorkspace]);

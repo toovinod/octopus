@@ -1,4 +1,5 @@
 "use client";
+import { timeFrame } from "../lib/responsiveness.ts";
 
 import { ArrowUpIcon, ChevronDownIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
 import {
@@ -213,6 +214,7 @@ export const Composer = memo(
 								: "Ask Octopus, @mention a file, or type / for commands"
 						}
 						onChange={(event) => {
+							timeFrame("Composer input");
 							// Never in a transition: a controlled field that updates late drops keys and moves the caret.
 							const text = event.target.value;
 							setDraft((current) => ({ ...current, text }));

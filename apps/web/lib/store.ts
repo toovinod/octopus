@@ -22,6 +22,7 @@ import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { draftImageOf, type DraftImage } from "./images.ts";
 import type { Workspace } from "@repo/contracts/Workspace";
 import type { Project } from "@repo/contracts/Project";
+import { beginTiming } from "./responsiveness.ts";
 import { logWarning } from "./logWarning.ts";
 import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
@@ -37,7 +38,15 @@ export type DialogState =
 	| { readonly kind: "revert"; readonly sessionId: string; readonly messageId: string }
 	| {
 			readonly kind: "settings";
-			readonly tab: "accounts" | "appearance" | "notifications" | "chat" | "diff" | "terminal" | "updates";
+			readonly tab:
+				| "accounts"
+				| "appearance"
+				| "notifications"
+				| "chat"
+				| "diff"
+				| "terminal"
+				| "updates"
+				| "performance";
 	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };
 
@@ -989,6 +998,7 @@ const loadHistory = (sessionId: string, beforeSequence: number | null) =>
 	callDaemon((daemon) => daemon.loadSessionHistory({ sessionId, beforeSequence, limit: HISTORY_PAGE }));
 
 const openChat = async (sessionId: string) => {
+	const ready = beginTiming("Thread history");
 	closeChat();
 	setState(() => ({ chat: emptyChat(sessionId) }));
 	const generation = chatGeneration;
@@ -1003,6 +1013,7 @@ const openChat = async (sessionId: string) => {
 		return;
 	}
 	setState((current) => (current.chat === null ? {} : { chat: applyEvents(current.chat, page) }));
+	ready();
 	takeStarted(sessionId, page);
 	// The subscription reads stored events after the page's last one, so events stored meanwhile are neither
 	// lost nor shown twice.

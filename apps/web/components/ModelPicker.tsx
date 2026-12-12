@@ -1,4 +1,5 @@
 "use client";
+import { timeFrame } from "../lib/responsiveness.ts";
 
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogTrigger } from "@repo/ui/components/dialog";
 import type { AgentInfo, AgentSession, AgentKind } from "@repo/contracts/AgentSession";
@@ -13,7 +14,13 @@ export function ModelPicker({ session, agent }: { session: AgentSession; agent: 
 	const [open, setOpen] = useState(false);
 	const current = agent?.models.find((row) => row.id === session.model);
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => {
+				if (next) timeFrame("Model picker");
+				setOpen(next);
+			}}
+		>
 			<DialogTrigger asChild>
 				<Button
 					variant="ghost"
