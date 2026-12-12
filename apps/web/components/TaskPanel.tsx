@@ -6,7 +6,9 @@ import { Maximize2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { Task, TaskInput, TaskEvent, TaskDiagnostics } from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
-import { openTaskSession, useAppState } from "../lib/store.ts";
+import { providers, taskProvider } from "../lib/providers.ts";
+import { AgentKind } from "@repo/contracts/AgentSession";
+import { openTaskSession, toast, useAppState } from "../lib/store.ts";
 import { useTeam } from "./TeamActivity.tsx";
 import { taskGraph } from "../lib/taskGraph.ts";
 
@@ -346,10 +348,13 @@ function Provider({ task, prefix = "" }: { task?: Task; prefix?: string }) {
 					className={field}
 					name={`${prefix}agent`}
 					value={agent}
-					onChange={(e) => setAgent(e.target.value === "claude" ? "claude" : "codex")}
+					onChange={(e) => setAgent(taskProvider(e.target.value) ?? agent)}
 				>
-					<option value="codex">Codex</option>
-					<option value="claude">Claude</option>
+					{AgentKind.literals.map((kind) => (
+						<option key={kind} value={kind}>
+							{providers[kind].name}
+						</option>
+					))}
 				</select>
 			</label>
 			<label className="min-w-0">
@@ -417,10 +422,13 @@ function CreateTask({
 			onSubmit={(e) => {
 				e.preventDefault();
 				const data = new FormData(e.currentTarget);
+				const agent = taskProvider(data.get("agent"));
+				const worker = team ? taskProvider(data.get("workeragent")) : agent;
+				if (!agent || !worker) return toast("Choose a supported provider.");
 				void create({
 					...(!team ? { role: selectedRole(data) } : {}),
 					workspaceId,
-					agent: data.get("agent") === "claude" ? "claude" : "codex",
+					agent,
 					model: String(data.get("model")).trim(),
 					prompt: String(data.get("prompt")).trim(),
 					parentId: String(data.get("parent") || "") || null,
@@ -430,7 +438,7 @@ function CreateTask({
 								team: {
 									maxChildren: Number(maxChildren),
 									maxParallel: Number(data.get("parallel")),
-									agent: data.get("workeragent") === "claude" ? "claude" : "codex",
+									agent: worker,
 									model: String(data.get("workermodel")).trim(),
 								},
 							}
@@ -624,6 +632,8 @@ function Controls({
 					onSubmit={async (e) => {
 						e.preventDefault();
 						const data = new FormData(e.currentTarget);
+						if ((mode === "handoff" || mode === "delegate") && !taskProvider(data.get("agent")))
+							return toast("Choose a supported provider.");
 						const text =
 							mode === "handoff"
 								? JSON.stringify({

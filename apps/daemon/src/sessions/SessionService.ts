@@ -2,7 +2,7 @@ import {
 	AgentAuthMode,
 	type AgentAvailability,
 	AgentInfo,
-	type AgentKind,
+	AgentKind,
 	type AgentLoginResult,
 	type AgentMode,
 	AgentSession,
@@ -1528,7 +1528,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			});
 		});
 
-		const listAgents = Effect.forEach(["claude", "codex"] as const, agentInfo, {
+		const listAgents = Effect.forEach(AgentKind.literals, agentInfo, {
 			concurrency: "unbounded",
 		}).pipe(Effect.withSpan("SessionService.listAgents"));
 
