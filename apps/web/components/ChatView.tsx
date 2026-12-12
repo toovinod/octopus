@@ -25,7 +25,7 @@ import {
 } from "@repo/ui/components/dropdown-menu";
 import { Input } from "@repo/ui/components/input";
 import { Kbd } from "@repo/ui/components/kbd";
-import { CopyIcon, PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
+import { CopyIcon, PanelLeftIcon, PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import { TeamActivity } from "./TeamActivity.tsx";
 import { ChatTimeline } from "./ChatTimeline.tsx";
@@ -36,7 +36,27 @@ import { Composer } from "./Composer.tsx";
 import { memo, useCallback, useMemo, useState } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
-export const ChatView = () => {
+export const ChatView = ({
+	navigationOpen,
+	toggleNavigation,
+}: {
+	navigationOpen: boolean;
+	toggleNavigation: () => void;
+}) => {
+	const navigationButton = (
+		<Hint label={navigationOpen ? "Hide threads" : "Show threads"}>
+			<Button
+				variant="ghost"
+				size="icon-sm"
+				aria-label="Toggle threads"
+				aria-pressed={navigationOpen}
+				aria-keyshortcuts="Meta+B Control+B"
+				onClick={toggleNavigation}
+			>
+				<PanelLeftIcon />
+			</Button>
+		</Hint>
+	);
 	const workspaceId = useAppState((current) => current.selectedWorkspaceId);
 	const workspace = useAppState((current) => (workspaceId === null ? undefined : current.workspaces[workspaceId]));
 	const project = useAppState((current) =>
@@ -70,12 +90,18 @@ export const ChatView = () => {
 	);
 
 	if (workspace === undefined || project === undefined) {
-		return <Welcome />;
+		return (
+			<div className="relative h-full">
+				<div className="absolute top-1 left-2 z-10">{navigationButton}</div>
+				<Welcome />
+			</div>
+		);
 	}
 
 	return (
 		<section className="flex h-full min-w-0 flex-col bg-background">
 			<header className="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2">
+				{navigationButton}
 				<div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto" role="tablist" aria-label="Chats">
 					{tabs.map((tabId) => (
 						<ChatTab key={tabId} sessionId={tabId} selected={tabId === selectedSessionId} onMove={moveTab} />

@@ -35,7 +35,7 @@ import { TeamProvider } from "./TeamActivity.tsx";
 import { SidePanel } from "./SidePanel.tsx";
 import { ChatView } from "./ChatView.tsx";
 import { Sidebar } from "./Sidebar.tsx";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 function PaletteSync() {
 	const settings = useAppState((s) => s.settings);
@@ -48,13 +48,18 @@ function PaletteSync() {
 	}, [settings]);
 	return null;
 }
-const useShortcuts = () =>
+const useShortcuts = (toggleNavigation: () => void) =>
 	useEffect(() => {
 		const mac = isMac();
 		const onKey = (event: KeyboardEvent) => {
 			const dialogOpen = document.querySelector('[role="dialog"], [role="alertdialog"]') !== null;
 			const key = shortcutKey(event, mac, dialogOpen);
 			if (key === null) return;
+			if (key === "b" && !event.shiftKey) {
+				event.preventDefault();
+				toggleNavigation();
+				return;
+			}
 			const { selectedSessionId, panel } = getState();
 			const action =
 				key === "k"
@@ -80,7 +85,7 @@ const useShortcuts = () =>
 			window.removeEventListener("keydown", onKey);
 			window.removeEventListener("focus", onWindowFocus);
 		};
-	}, []);
+	}, [toggleNavigation]);
 
 // Each check lists the processes of every terminal, so it runs rarely rather than on every change.
 const ACTIVITY_POLL_MS = 15_000;
@@ -208,7 +213,14 @@ export const App = () => {
 	const hasWorkspace = useAppState((current) => current.selectedWorkspaceId !== null);
 	const daemonStopped = useDaemonStopped();
 	const panelRef = usePanelRef();
-	useShortcuts();
+	const navigationRef = usePanelRef();
+	const [navigationOpen, setNavigationOpen] = useState(true);
+	const toggleNavigation = useCallback(() => {
+		const navigation = navigationRef.current;
+		if (navigation?.isCollapsed()) navigation.expand();
+		else navigation?.collapse();
+	}, [navigationRef]);
+	useShortcuts(toggleNavigation);
 	useQuitWarning();
 	useEffect(() => {
 		void boot();
@@ -248,12 +260,21 @@ export const App = () => {
 			<TooltipProvider delayDuration={400}>
 				<TeamProvider>
 					<ResizablePanelGroup>
-						<ResizablePanel id="sidebar" defaultSize="18" minSize={200} maxSize="30">
+						<ResizablePanel
+							id="sidebar"
+							panelRef={navigationRef}
+							collapsible
+							collapsedSize={0}
+							onResize={(size) => setNavigationOpen(size.inPixels > 0)}
+							defaultSize="18"
+							minSize={200}
+							maxSize="30"
+						>
 							<Sidebar />
 						</ResizablePanel>
 						<ResizableHandle />
 						<ResizablePanel id="chat" minSize={360}>
-							<ChatView />
+							<ChatView navigationOpen={navigationOpen} toggleNavigation={toggleNavigation} />
 						</ResizablePanel>
 						{hasWorkspace ? (
 							<>
