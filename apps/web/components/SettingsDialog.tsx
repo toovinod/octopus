@@ -1,5 +1,6 @@
 "use client";
 
+import { providers } from "../lib/providers.ts";
 import {
 	openDialog,
 	refreshAgents,
@@ -235,7 +236,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 	const [apiKey, setApiKey] = useState("");
 	const [login, setLogin] = useState<string | null>(null);
 	const [code, setCode] = useState("");
-	const name = agent.kind === "claude" ? "Claude Code" : "Codex";
+	const { name, account, login: flow, keyHint } = providers[agent.kind];
 	const ready = agent.availability.status === "ready";
 	return (
 		<section className="flex flex-col gap-2.5 rounded-md border p-3">
@@ -261,7 +262,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 					<TabsList aria-label={`${name} sign-in`} className="w-full">
 						{agent.authModes.map((mode) => (
 							<TabsTrigger key={mode} value={mode} className="text-xs">
-								{mode === "subscription" ? (agent.kind === "codex" ? "ChatGPT account" : "Claude account") : "API key"}
+								{mode === "subscription" ? account + " account" : "API key"}
 							</TabsTrigger>
 						))}
 					</TabsList>
@@ -278,14 +279,14 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 							if (started === null) return;
 							setLogin(started.authUrl);
 							// claude opens the browser itself. Codex leaves it to us.
-							if (agent.kind === "codex") {
+							if (flow === "external") {
 								openExternal(started.authUrl).catch(() =>
 									toast("Could not open the sign-in page. Open the link below instead."),
 								);
 							}
 						}}
 					>
-						{agent.kind === "codex" ? "Sign in with ChatGPT" : "Sign in with Claude"}
+						Sign in with {account}
 					</Button>
 					{login === null ? null : (
 						<p className="text-xs break-all text-muted-foreground">
@@ -300,7 +301,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 							.
 						</p>
 					)}
-					{login !== null && agent.kind === "claude" ? (
+					{login !== null && flow === "provider-code" ? (
 						<form
 							className="flex gap-1.5"
 							onSubmit={async (event) => {
@@ -340,7 +341,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 							autoComplete="off"
 							value={apiKey}
 							onChange={(event) => setApiKey(event.target.value)}
-							placeholder={agent.kind === "claude" ? "sk-ant-..." : "sk-..."}
+							placeholder={keyHint}
 							aria-label={`${name} API key`}
 							className="h-8 font-mono"
 						/>
