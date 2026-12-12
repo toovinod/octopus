@@ -614,6 +614,7 @@ const defaultChoice = () => {
 export const newChat = async (
 	workspaceId = state.selectedWorkspaceId,
 	agentKind?: AgentKind,
+	selectionModel?: { id: string; effort: string | null },
 ): Promise<string | null> => {
 	if (workspaceId === null) {
 		toast("Pick a workspace first.", "info");
@@ -624,9 +625,11 @@ export const newChat = async (
 	const model =
 		agent === undefined
 			? undefined
-			: agent.kind === choice?.agent.kind
-				? choice.model
-				: agent.models.find((item) => item.id === agent.defaultModel);
+			: selectionModel
+				? agent.models.find((item) => item.id === selectionModel.id)
+				: agent.kind === choice?.agent.kind
+					? choice.model
+					: agent.models.find((item) => item.id === agent.defaultModel);
 	if (agent === undefined || model === undefined) {
 		toast("No agent is available. Check Settings.", "info");
 		return null;
@@ -634,7 +637,12 @@ export const newChat = async (
 	const selection = currentSelection();
 	const session = await attempt(() =>
 		callDaemon((daemon) =>
-			daemon.createSession({ workspaceId, agent: agent.kind, model: model.id, effort: model.defaultEffort }),
+			daemon.createSession({
+				workspaceId,
+				agent: agent.kind,
+				model: model.id,
+				effort: selectionModel ? selectionModel.effort : model.defaultEffort,
+			}),
 		),
 	);
 	if (session === null) return null;
@@ -675,17 +683,19 @@ export const updateSessionSettings = async (
 	changes: Partial<Pick<AgentSession, "model" | "effort" | "mode">>,
 ) => {
 	const before = state.sessions[sessionId];
-	if (before === undefined) return;
+	if (before === undefined) return false;
 	const { model, effort, mode } = { ...before, ...changes };
 	setState((current) => ({
 		sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
-		settings: { ...current.settings, lastAgent: before.agent, lastModel: model },
 	}));
-	saveSettings(state.settings);
+
 	const saved = await attempt(() =>
 		callDaemon((daemon) => daemon.updateSessionSettings({ sessionId, model, effort, mode })),
 	);
 	settleSession(sessionId, saved, { model: before.model, effort: before.effort, mode: before.mode });
+	if (saved === null) return false;
+	if (changes.model !== undefined) updateSettings({ lastAgent: before.agent, lastModel: saved.model });
+	return true;
 };
 
 // Closing a tab only hides the chat. A running agent keeps working in the background, its chat stays in the

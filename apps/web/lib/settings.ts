@@ -3,6 +3,8 @@ import { Effect, Schema } from "effect";
 
 // Preferences that belong to this window only, kept in localStorage.
 export const Settings = Schema.Struct({
+	favoriteModels: Schema.Array(Schema.String),
+	recentModels: Schema.Array(Schema.String),
 	darkPalette: Palette,
 	lightPalette: Palette,
 	fontSize: Schema.Literals(["small", "default", "large"]),
@@ -16,6 +18,8 @@ export const Settings = Schema.Struct({
 export type Settings = typeof Settings.Type;
 
 export const defaultSettings: Settings = {
+	favoriteModels: [],
+	recentModels: [],
 	darkPalette: palettes[0],
 	lightPalette: palettes[1],
 	fontSize: "default",

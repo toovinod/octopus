@@ -308,6 +308,21 @@ describe("workingChats", () => {
 });
 
 describe("new chats", () => {
+	test("switching providers keeps the original draft separate", async () => {
+		await boot();
+		await sleep(0);
+		lastWatch()?.onItem({ ...session, id: "source", agent: "codex", createdAt: "2" });
+		selectSession("source");
+		keepDraft("source", { text: "unfinished", images: [] });
+		const created = newChat("w", "claude", { id: "replay", effort: null });
+		settleUpdate({ ...session, id: "target", createdAt: "3" });
+		expect(await created).toBe("target");
+		expect(getState().selectedSessionId).toBe("target");
+		expect(draftOf("target").text).toBe("");
+		selectSession("source");
+		expect(draftOf("source").text).toBe("unfinished");
+		keepDraft("source", { text: "", images: [] });
+	});
 	test("a chat that arrives after the user moved on does not take the selection", async () => {
 		await boot();
 		await sleep(0);
