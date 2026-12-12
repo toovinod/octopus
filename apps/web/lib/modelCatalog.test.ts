@@ -46,3 +46,25 @@ test("model search matches terms across labels and providers and respects scope"
 	expect(modelCatalog(agents, "claude", "codex", [], [])).toEqual([]);
 	expect(modelCatalog([], "all", "", [], [])).toEqual([]);
 });
+
+test("exact and prefix matches outrank recent description hits without changing inputs", () => {
+	const source = provider("codex");
+	const catalog = [
+		{
+			...source,
+			models: ["other", "skyline", "sky"].map((id) => ({
+				efforts: ["low"],
+				defaultEffort: "low",
+				contextWindow: 32000,
+				supportsImages: true,
+				id,
+				label: id,
+				description: "sky",
+			})),
+		},
+	];
+	const recent = Object.freeze(["other", "skyline", "other"].map((id) => modelKey("codex", id)));
+	const ordered = (query: string) => modelCatalog(catalog, "all", query, [], recent).map((r) => r.model.id);
+	expect(ordered(" SKY ")).toEqual(["sky", "skyline", "other"]);
+	expect(ordered(" ")).toEqual(["other", "skyline", "sky"]);
+});
