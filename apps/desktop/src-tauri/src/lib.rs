@@ -186,7 +186,7 @@ async fn daemon_connection(daemon: State<'_, Daemon>) -> Result<DaemonConnection
 async fn restart_daemon(app: tauri::AppHandle, daemon: State<'_, Daemon>) -> Result<DaemonConnection, String> {
   if daemon.status.send_if_modified(DaemonStatus::begin_restart) {
     drop(take_daemon_child(&app));
-    start_daemon(app.clone());
+    start_daemon(app.clone(), login_shell_env);
   }
   wait_for_connection(&daemon).await
 }
@@ -247,10 +247,14 @@ fn parse_login_env(output: &[u8]) -> Vec<(String, String)> {
     .collect()
 }
 
-fn spawn_daemon(app: &tauri::AppHandle) -> Result<CommandChild, Box<dyn std::error::Error>> {
+type LoginEnvironment = Option<Vec<(String, String)>>;
+
+fn spawn_daemon(
+  app: &tauri::AppHandle,
+  login_env: LoginEnvironment,
+) -> Result<CommandChild, Box<dyn std::error::Error>> {
   let token = generate_token()?;
   let mut sidecar = app.shell().sidecar("octopusd")?;
-  let login_env = login_shell_env();
   app.state::<Daemon>().login_env_missing.store(login_env.is_none(), Ordering::SeqCst);
   match login_env {
     Some(variables) => sidecar = sidecar.envs(variables),
@@ -294,10 +298,10 @@ fn spawn_daemon(app: &tauri::AppHandle) -> Result<CommandChild, Box<dyn std::err
 }
 
 // Reading the login shell's PATH can take seconds, so the window does not wait for it.
-fn start_daemon(app: tauri::AppHandle) {
+fn start_daemon(app: tauri::AppHandle, environment: impl FnOnce() -> LoginEnvironment + Send + 'static) {
   tauri::async_runtime::spawn_blocking(move || {
     let daemon = app.state::<Daemon>();
-    match spawn_daemon(&app) {
+    match spawn_daemon(&app, environment()) {
       Ok(child) => {
         let pid = child.pid();
         if let Ok(mut slot) = daemon.child.lock() {
@@ -343,6 +347,9 @@ pub fn run() {
       app.manage(QuitCheck(Mutex::new(None)));
       #[cfg(target_os = "macos")]
       app.set_menu(app_menu(app.handle())?)?;
+      // Overlap interactive shell startup with WebKit. Only launch the sidecar once
+      // window creation succeeds, and read a fresh environment on explicit restarts.
+      let environment = thread::Builder::new().name("login-env".into()).spawn(login_shell_env);
       let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
       #[cfg(target_os = "macos")]
       let window = if objc2::available!(macos = 15.0) {
@@ -359,7 +366,7 @@ pub fn run() {
         window
       };
       window.build()?;
-      start_daemon(app.handle().clone());
+      start_daemon(app.handle().clone(), move || environment.ok()?.join().ok().flatten());
       Ok(())
     })
     .on_window_event(|window, event| {
