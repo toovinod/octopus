@@ -94,8 +94,14 @@ jobs:
       # The desktop package's own build skips bundling, so build what it bundles, then bundle here.
       - run: bunx turbo run build --filter=daemon --filter=web
       - run: bunx tauri build --bundles ${{ matrix.bundles }}
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.arch != 'ARM64'
         working-directory: apps/desktop
+      - name: Build ARM64 packages
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        working-directory: apps/desktop
+        run: |
+          bun run tauri build --no-bundle
+          bash bundle-linux-arm64.sh
       - name: Build the macOS app
         if: runner.os == 'macOS'
         env:

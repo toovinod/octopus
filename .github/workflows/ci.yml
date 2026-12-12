@@ -96,6 +96,8 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-24.04
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
           - name: macOS
             os: macos-15
     steps:
@@ -129,3 +131,8 @@ jobs:
         run: |
           bash bundle-macos.sh
           bash verify-macos.sh src-tauri/target/release/bundle/dmg/*.dmg
+
+      - name: Verify ARM64 Linux release packaging
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        working-directory: apps/desktop
+        run: bash bundle-linux-arm64.sh
