@@ -1,6 +1,7 @@
 import { Effect, FileSystem, Layer, Schedule, type Scope } from "effect";
 import type { TerminalService } from "../terminals/TerminalService.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import type { Orchestrator } from "../orchestration/Orchestrator.ts";
 import type { CredentialStore } from "../agents/CredentialStore.ts";
 import type { ProjectService } from "../projects/ProjectService.ts";
 import type { SessionService } from "../sessions/SessionService.ts";
@@ -15,6 +16,7 @@ import { BunServices } from "@effect/platform-bun";
 import { join } from "node:path";
 
 export type Services =
+	| Orchestrator
 	| LocalDatabase
 	| ProjectService
 	| WorkspaceService

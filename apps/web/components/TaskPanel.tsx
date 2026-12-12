@@ -567,6 +567,13 @@ function CreateTask({
 	);
 }
 
+const handoffFields = [
+	["objective", "Original objective"],
+	["progress", "Current status and dependencies"],
+	["files", "Changed file paths and branch"],
+	["findings", "Prior replies and worker findings"],
+	["outstanding", "Unfinished child assignments"],
+] as const;
 function Controls({
 	task,
 	control,
@@ -640,7 +647,13 @@ function Controls({
 						const data = new FormData(e.currentTarget);
 						const text =
 							mode === "handoff"
-								? JSON.stringify({ agent: data.get("agent"), model: String(data.get("model")).trim() })
+								? JSON.stringify({
+										agent: data.get("agent"),
+										model: String(data.get("model")).trim(),
+										workspace: data.get("workspace"),
+										instructions: data.get("instructions"),
+										include: Object.fromEntries(handoffFields.map(([key]) => [key, data.has(key)])),
+									})
 								: mode === "delegate"
 									? JSON.stringify({
 											agent: data.get("agent"),
@@ -666,8 +679,59 @@ function Controls({
 						<p>Apply this task’s changes to the source workspace? Review conflicts first.</p>
 					) : mode === "handoff" ? (
 						<>
-							<p>Continue from the original instructions and last result with another agent.</p>
+							<h4 className="font-semibold">Hand off task</h4>
+							<p className="truncate text-muted-foreground">
+								From {task.agent} · {task.model}
+							</p>
 							<Provider task={task} />
+							<fieldset className="space-y-2 border-y py-3">
+								<legend className="font-medium">Included context</legend>
+								{handoffFields.map(([key, label]) => (
+									<label key={key} className="flex gap-2">
+										<input type="checkbox" name={key} defaultChecked />
+										{label}
+									</label>
+								))}
+								<p className="text-muted-foreground">
+									Selections control the briefing. Replies may repeat earlier prompts or file paths.
+								</p>
+							</fieldset>
+							<fieldset className="space-y-2">
+								<legend className="font-medium">Workspace</legend>
+								<label className="flex gap-2">
+									<input type="radio" name="workspace" value="current" defaultChecked />
+									Continue here
+								</label>
+								<label className="flex gap-2">
+									<input
+										type="radio"
+										name="workspace"
+										value="isolated"
+										disabled={
+											!!task.checkpoint ||
+											!!(
+												task.executionWorkspaceId &&
+												task.executionWorkspaceId !== task.workspaceId &&
+												task.status !== "completed"
+											)
+										}
+									/>
+									New isolated worktree
+								</label>
+								<p className="text-muted-foreground">
+									New worktrees start at committed HEAD. Uncommitted edits stay here.
+								</p>
+							</fieldset>
+							<label className="block">
+								Next steps
+								<textarea
+									name="instructions"
+									maxLength={8000}
+									className={field}
+									rows={3}
+									placeholder="What should the next agent do?"
+								/>
+							</label>
 						</>
 					) : (
 						<>

@@ -166,7 +166,8 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			return files.map((file) => file.path);
 		}, Effect.provide(services));
 		const summary = Effect.fn("TaskWorktrees.summary")(function* (sourceId: string, targetId: string) {
-			const { source, base } = yield* pair(sourceId, targetId);
+			const source = yield* inspect(sourceId);
+			const base = sourceId === targetId ? source.head : (yield* pair(sourceId, targetId)).base;
 			const { files } = yield* changesSince(source.path, base);
 			return [
 				`Branch: ${source.branch.slice(0, 256)}`,
