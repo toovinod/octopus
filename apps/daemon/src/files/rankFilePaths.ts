@@ -5,11 +5,12 @@ const scoreOf = (lower: string, name: string, query: string): number | null => {
 	if (name.includes(query)) return 1;
 	if (lower.includes(query)) return 2;
 	let at = 0;
-	for (const char of lower) {
-		if (char === query[at]) at++;
-		if (at === query.length) return 3;
+	for (const char of query) {
+		const found = lower.indexOf(char, at);
+		if (found === -1) return null;
+		at = found + char.length;
 	}
-	return null;
+	return 3;
 };
 
 export const indexFilePaths = (paths: ReadonlyArray<string>) =>

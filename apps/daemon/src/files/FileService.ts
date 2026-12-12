@@ -19,12 +19,12 @@ const childrenOf = (directory: string, files: ReadonlyArray<string>): ReadonlyAr
 	const prefix = directory === "" ? "" : `${directory}/`;
 	const entries = new Map<string, FileEntry>();
 	for (const file of files) {
-		const rest = file.slice(prefix.length);
-		const [name = "", ...deeper] = rest.split("/");
+		const slash = file.indexOf("/", prefix.length);
+		const name = file.slice(prefix.length, slash === -1 ? undefined : slash);
 		if (name === "" || entries.has(name)) {
 			continue;
 		}
-		entries.set(name, { name, path: `${prefix}${name}`, kind: deeper.length > 0 ? "directory" : "file" });
+		entries.set(name, { name, path: `${prefix}${name}`, kind: slash !== -1 ? "directory" : "file" });
 	}
 	return [...entries.values()].sort((a, b) =>
 		a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "directory" ? -1 : 1,
