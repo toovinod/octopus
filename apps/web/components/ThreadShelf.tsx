@@ -1,4 +1,5 @@
 "use client";
+import { workspaceLabel as shortName } from "../lib/workspaceLabel.ts";
 import { Archive, CheckSquare, Pin, PinOff, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -129,7 +130,8 @@ export function ThreadShelf() {
 										<span className="min-w-0 flex-1">
 											<span className="block truncate">{title}</span>
 											<span className="block truncate text-[11px] text-muted-foreground">
-												{workspaces[session.workspaceId]?.name} · {busy ? session.status : session.agent}
+												{shortName(workspaces[session.workspaceId]?.name ?? "")} ·{" "}
+												{busy ? session.status : session.agent}
 											</span>
 										</span>
 									</button>

@@ -99,7 +99,7 @@ export function AgentMap({
 												{task.status === "awaitingApproval" ? "Approval" : task.status}
 											</span>
 										</span>
-										<span className="line-clamp-2 break-all">{task.prompt}</span>
+										<span className="line-clamp-2 [overflow-wrap:anywhere]">{task.prompt}</span>
 										<span className="w-full truncate text-[11px] text-muted-foreground">
 											{task.agent} · {task.model}
 										</span>

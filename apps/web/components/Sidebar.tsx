@@ -1,4 +1,5 @@
 "use client";
+import { workspaceLabel as shortName } from "../lib/workspaceLabel.ts";
 
 import { ThreadShelf } from "./ThreadShelf.tsx";
 import { useShortcutLabel } from "../lib/shortcutKey.ts";
@@ -270,7 +271,8 @@ const ProjectNode = ({
 	);
 };
 
-const workspaceLabel = (workspace: Workspace) => (workspace.kind === "inPlace" ? "Project folder" : workspace.name);
+const workspaceLabel = (workspace: Workspace) =>
+	workspace.kind === "inPlace" ? "Project folder" : shortName(workspace.name);
 
 // Archived workspaces stay out of the way, collapsed under their project, until one is restored.
 const ArchivedNode = ({ archived }: { readonly archived: ReadonlyArray<Workspace> }) => {
@@ -356,7 +358,7 @@ const WorkspaceNode = ({
 								attention={anyAttention === undefined ? undefined : attention[anyAttention.id]}
 							/>
 							{workspace.pullRequestUrl === null ? null : <GitPullRequestIcon className="text-muted-foreground" />}
-							<span>{workspaceLabel(workspace)}</span>
+							<span title={workspace.name}>{workspaceLabel(workspace)}</span>
 						</button>
 					</SidebarMenuSubButton>
 				</ContextMenuTrigger>

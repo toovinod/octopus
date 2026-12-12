@@ -1,6 +1,8 @@
 "use client";
+import { workspaceLabel as shortName } from "../lib/workspaceLabel.ts";
 
 import { useShortcutLabel } from "../lib/shortcutKey.ts";
+import { ThreadStart } from "./ThreadStart.tsx";
 import { OctopusLogo } from "./OctopusLogo.tsx";
 import {
 	closeTab,
@@ -80,7 +82,7 @@ export const ChatView = () => {
 					<NewChatMenu />
 				</div>
 				<span className="hidden truncate px-2 text-xs text-muted-foreground/60 lg:block">
-					{project.name} / {workspace.branch}
+					{project.name} / {shortName(workspace.branch)}
 				</span>
 				<Hint label={panelOpen ? "Hide the side panel" : "Show the side panel"}>
 					<Button
@@ -95,7 +97,7 @@ export const ChatView = () => {
 				</Hint>
 			</header>
 			{session === undefined || chatSessionId !== session.id ? (
-				<EmptyWorkspace name={workspace.kind === "inPlace" ? project.name : workspace.name} />
+				<EmptyWorkspace name={workspace.kind === "inPlace" ? project.name : shortName(workspace.name)} />
 			) : (
 				<div
 					id={CHAT_PANEL_ID}
@@ -123,9 +125,7 @@ const OpenChat = ({ session, workspacePath }: { readonly session: AgentSession; 
 				chat={chat}
 				footer={
 					chat.items.length === 0 ? (
-						<p className="mx-auto max-w-3xl px-6 text-center text-muted-foreground">
-							{session.agent === "claude" ? "Claude Code" : "Codex"} works in {workspacePath}
-						</p>
+						<ThreadStart provider={session.agent === "claude" ? "Claude Code" : "Codex"} path={workspacePath} />
 					) : session.status === "running" ? (
 						<p className="mx-auto max-w-3xl px-6 pb-3 text-xs text-muted-foreground">Working</p>
 					) : null
