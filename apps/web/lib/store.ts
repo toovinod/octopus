@@ -167,18 +167,14 @@ export const refreshAgents = async () => {
 // The lists replace what was held, so a reload after a reconnect also drops what was deleted meanwhile.
 const loadProjects = async () => {
 	const projects = await callDaemon((daemon) => daemon.listProjects());
-	const workspaces = (
-		await Promise.all(
-			projects.map((project) => callDaemon((daemon) => daemon.listWorkspaces({ projectId: project.id }))),
-		)
-	).flat();
-	const sessions = (
-		await Promise.all(
-			workspaces
-				.filter((workspace) => workspace.status === "active")
-				.map((workspace) => callDaemon((daemon) => daemon.listSessions({ workspaceId: workspace.id }))),
-		)
-	).flat();
+	// Fetch session metadata in one indexed join while workspaces check their Git state.
+	const [groups, allSessions] = await Promise.all([
+		Promise.all(projects.map((project) => callDaemon((daemon) => daemon.listWorkspaces({ projectId: project.id })))),
+		callDaemon((daemon) => daemon.listActiveSessions()),
+	]);
+	const workspaces = groups.flat();
+	const active = new Set(workspaces.filter((row) => row.status === "active").map((row) => row.id));
+	const sessions = allSessions.filter((session) => active.has(session.workspaceId));
 	const sessionIds = new Set(sessions.map((session) => session.id));
 	const before = state.sessions;
 	const kept = <A>(record: Readonly<Record<string, A>>) =>
@@ -302,13 +298,28 @@ export const reconnectDelay = (attempt: number, random: () => number = Math.rand
 const CONNECTION_TOAST = "daemon-connection";
 
 // Session changes from every workspace. They drive status dots, tab badges and notifications.
+// The subscription starts with a snapshot. Replaying identical rows would copy the
+// entire session map and rebuild the sidebar once per thread.
+const sameSession = (a: AgentSession, b: AgentSession) =>
+	a.updatedAt === b.updatedAt &&
+	a.status === b.status &&
+	a.title === b.title &&
+	a.model === b.model &&
+	a.effort === b.effort &&
+	a.mode === b.mode &&
+	a.authMode === b.authMode &&
+	a.nativeSessionId === b.nativeSessionId &&
+	a.workspaceId === b.workspaceId &&
+	a.agent === b.agent &&
+	a.createdAt === b.createdAt;
+
 const watchSessions = () => {
 	followDaemon((daemon) => daemon.watchSessions(), {
 		onItem: (session) => {
 			const before = state.sessions[session.id];
 			// The watch opens with a snapshot that can overlap changes it also sends, and the lists loaded at
 			// boot can be newer than either. Never step a session back to an older state.
-			if (before !== undefined && session.updatedAt < before.updatedAt) return;
+			if (before && (session.updatedAt < before.updatedAt || sameSession(before, session))) return;
 			setState((current) => ({ sessions: { ...current.sessions, [session.id]: session } }));
 			// A chat that stopped working has started or dropped every queued message.
 			if (!isWorking(session)) clearQueued(session.id);

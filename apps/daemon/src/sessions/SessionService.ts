@@ -1284,6 +1284,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Subscribed before the snapshot is read, so a change made while a client loads is never lost. A change
 		// read in the snapshot can also come through the subscription, so clients keep the newest updatedAt.
+		const activeSessions = database
+			.query((db) =>
+				db
+					.select({ session: agentSession })
+					.from(agentSession)
+					.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
+					.where(eq(workspace.status, "active"))
+					.orderBy(asc(agentSession.createdAt)),
+			)
+			.pipe(Effect.map((rows) => rows.map((row) => toSession(row.session))));
 		const watch = Stream.unwrap(
 			Effect.gen(function* () {
 				const subscription = yield* PubSub.subscribe(sessionChanges);
@@ -1307,15 +1317,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						return Stream.fromIterable(batch);
 					}),
 				);
-				const rows = yield* database.query((db) =>
-					db
-						.select({ session: agentSession })
-						.from(agentSession)
-						.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
-						.where(eq(workspace.status, "active"))
-						.orderBy(asc(agentSession.createdAt)),
-				);
-				return Stream.concat(Stream.fromIterable(rows.map((row) => toSession(row.session))), changes);
+				const rows = yield* activeSessions;
+				return Stream.concat(Stream.fromIterable(rows), changes);
 			}),
 		);
 
@@ -1488,6 +1491,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			searchConversations,
 			history,
 			subscribe,
+			activeSessions,
 			watch,
 			watchLogins: Stream.fromPubSub(agentLogins),
 		};

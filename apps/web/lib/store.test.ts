@@ -72,6 +72,7 @@ const daemon = {
 		return failure === undefined ? [project] : Promise.reject(failure);
 	},
 	listWorkspaces: () => [workspace],
+	listActiveSessions: () => sessionLists.shift() ?? [session],
 	listSessions: () => sessionLists.shift() ?? [session],
 	listAgents: () => {
 		agentLists++;
@@ -597,5 +598,23 @@ test("thread pins, unread results and archive survive reload without hiding acti
 	} finally {
 		if (previous) Object.defineProperty(globalThis, "localStorage", previous);
 		else Reflect.deleteProperty(globalThis, "localStorage");
+	}
+});
+
+test("boot batches session lookup and ignores unchanged replay without dropping same-time edits", async () => {
+	const bulk = spyOn(daemon, "listActiveSessions");
+	const single = spyOn(daemon, "listSessions");
+	try {
+		await boot();
+		expect(bulk).toHaveBeenCalledTimes(1);
+		expect(single).not.toHaveBeenCalled();
+		const before = getState().sessions;
+		lastWatch()?.onItem({ ...session });
+		expect(getState().sessions).toBe(before);
+		lastWatch()?.onItem({ ...session, title: "Changed" });
+		expect(getState().sessions.s?.title).toBe("Changed");
+	} finally {
+		bulk.mockRestore();
+		single.mockRestore();
 	}
 });
