@@ -111,19 +111,30 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 		setPicked(null);
 	};
 
+	const requests = useRef(new Map<string, symbol>());
 	const loadFullFile = useCallback(
 		// A reload loads files again in the background, where a toast on every poll would be noise.
-		async (path: string, background = false) => {
+		async (path: string, summary?: DiffFile) => {
 			loadedInFull.current.add(path);
+			const token = Symbol();
+			requests.current.set(path, token);
 			const file = await callDaemon((daemon) => daemon.getFileDiff({ workspaceId: workspace.id, path })).catch(
 				(failure: unknown) => {
-					if (background) logWarning("Could not load a file's full diff again", failure);
+					if (requests.current.get(path) !== token) return null;
+					if (summary) logWarning("Could not load a file's full diff again", failure);
 					else toast(errorMessage(failure));
-					return null;
+					return summary;
 				},
 			);
+			if (requests.current.get(path) !== token) return;
+			requests.current.delete(path);
 			const current = shown.current;
-			if (file === null || current === null) return;
+			if (file?.content.kind !== "text") loadedInFull.current.delete(path);
+			if (current === null || file === undefined) return;
+			if (file === null) {
+				show({ ...current, files: current.files.filter((item) => item.path !== path) });
+				return;
+			}
 			show({ ...current, files: current.files.map((item) => (item.path === path ? file : item)) });
 		},
 		[workspace.id, show],
@@ -131,23 +142,32 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 
 	// Loads can overlap, and an older one can answer last. Only the latest request may show its result.
 	const latestLoad = useRef(0);
+	const busy = useRef(false);
 	const load = useCallback(async () => {
 		const request = ++latestLoad.current;
-		const isLatest = () => request === latestLoad.current;
-		setLoading(true);
-		await callDaemon((daemon) => daemon.getWorkspaceDiff({ workspaceId: workspace.id })).then(
-			(loaded) => {
-				if (!isLatest()) return;
-				const { files, stale } = keepFullFiles(shown.current?.files ?? [], loaded.files, loadedInFull.current);
-				show({ ...loaded, files });
-				setError(null);
-				for (const path of stale) void loadFullFile(path, true);
-			},
-			(failure: unknown) => {
-				if (isLatest()) setError(errorMessage(failure));
-			},
-		);
-		if (isLatest()) setLoading(false);
+		if (busy.current) return;
+		busy.current = true;
+		let active = request;
+		do {
+			active = latestLoad.current;
+			const isLatest = () => active === latestLoad.current;
+			setLoading(true);
+			await callDaemon((daemon) => daemon.getWorkspaceDiff({ workspaceId: workspace.id })).then(
+				(loaded) => {
+					if (!isLatest()) return;
+					requests.current.clear();
+					const { files, stale } = keepFullFiles(shown.current?.files ?? [], loaded.files, loadedInFull.current);
+					show({ ...loaded, files });
+					setError(null);
+					for (const summary of stale) void loadFullFile(summary.path, summary);
+				},
+				(failure: unknown) => {
+					if (isLatest()) setError(errorMessage(failure));
+				},
+			);
+		} while (active !== latestLoad.current);
+		busy.current = false;
+		setLoading(false);
 	}, [workspace.id, show, loadFullFile]);
 
 	// A chat starting or stopping work and a revert are when files change. Renames and model changes are not.
@@ -158,10 +178,17 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 	}, [load, working, reverts, visible]);
 
 	useEffect(() => {
-		if (working === "" || !visible) return;
-		const timer = setInterval(() => void load(), WORKING_RELOAD_MS);
-		return () => clearInterval(timer);
-	}, [load, working, visible]);
+		if (!visible || loading) return;
+		const refresh = () => {
+			if (!document.hidden && !busy.current && requests.current.size === 0) void load();
+		};
+		const timer = setInterval(refresh, working === "" ? 15000 : WORKING_RELOAD_MS);
+		window.addEventListener("focus", refresh);
+		return () => {
+			clearInterval(timer);
+			window.removeEventListener("focus", refresh);
+		};
+	}, [load, working, visible, loading]);
 
 	const isOpen = useCallback((file: DiffFile) => toggled.get(file.path) ?? startsOpen(file), [toggled]);
 	const rows = useMemo(() => (diff === null ? [] : diffRows(diff.files, mode, isOpen)), [diff, mode, isOpen]);
@@ -178,7 +205,9 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 		<div className="flex h-full flex-col">
 			<div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3 text-xs">
 				<span className="text-muted-foreground">
-					{diff === null ? "Loading changes" : `${diff.files.length} files changed against ${diff.baseBranch}`}
+					{diff === null
+						? "Loading changes"
+						: `${diff.files.length} files changed against ${diff.mergeBase === "HEAD" ? "HEAD" : diff.baseBranch}`}
 				</span>
 				{diff === null ? null : (
 					<span className="font-mono">
@@ -208,6 +237,11 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 					</Button>
 				</Hint>
 			</div>
+			{diff?.mergeBase === "HEAD" ? (
+				<p className="px-3 py-2 text-xs text-attention">
+					No shared base with {diff.baseBranch}. Showing only uncommitted changes.
+				</p>
+			) : null}
 			<CommitBar
 				workspace={workspace}
 				files={diff?.files ?? []}
@@ -220,7 +254,9 @@ export const DiffView = ({ workspace, visible }: { readonly workspace: Workspace
 			{error !== null ? (
 				<p className="p-4 text-xs text-destructive">{error}</p>
 			) : diff !== null && diff.files.length === 0 ? (
-				<p className="p-4 text-xs text-muted-foreground">No changes against {diff.baseBranch} yet.</p>
+				<p className="p-4 text-xs text-muted-foreground">
+					No changes against {diff.mergeBase === "HEAD" ? "HEAD" : diff.baseBranch} yet.
+				</p>
 			) : (
 				<DiffRows
 					rows={rows}

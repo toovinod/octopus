@@ -198,6 +198,7 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			cwd: string,
 			path: string,
 			lineBudget: number,
+			consume: (bytes: number) => void,
 		) {
 			const base = { path, oldPath: null, status: "untracked", deletions: 0 } as const;
 			const read = yield* readWorkspaceFile(cwd, path, UNTRACKED_BYTE_LIMIT).pipe(
@@ -209,6 +210,8 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			if (read === null) {
 				return null;
 			}
+			if (read.kind === "text") consume(Buffer.byteLength(read.text));
+			if (read.kind === "binary") consume(read.size);
 			switch (read.kind) {
 				case "tooLarge":
 					return new DiffFile({ ...base, additions: 0, content: { kind: "tooLarge" } });
@@ -217,12 +220,19 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 				case "symlink":
 				case "text": {
 					// Like git, a new symlink shows the path it points to.
-					const hunks = untrackedHunks(read.kind === "text" ? read.text : read.target);
-					const additions = hunks[0]?.lines.length ?? 0;
+					const text = read.kind === "text" ? read.text : read.target;
+					// Count without allocating a line object for every line of a summarized file.
+					let additions = 0;
+					for (let at = 0; at < text.length; ) {
+						additions++;
+						const end = text.indexOf("\n", at);
+						if (end === -1) break;
+						at = end + 1;
+					}
 					return new DiffFile({
 						...base,
 						additions,
-						content: additions > lineBudget ? { kind: "tooLarge" } : { kind: "text", hunks },
+						content: additions > lineBudget ? { kind: "tooLarge" } : { kind: "text", hunks: untrackedHunks(text) },
 					});
 				}
 			}
@@ -236,21 +246,24 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 			const mergeBase = yield* findMergeBase(current);
 			const only = options.onlyPath === null ? [] : pathspecs([options.onlyPath]);
 			const [nameStatus, numstat, untrackedOutput] = yield* Effect.all([
-				runGit(cwd, ["diff", "--name-status", "-z", "-M", mergeBase, ...only]),
-				runGit(cwd, ["diff", "--numstat", "-z", "-M", mergeBase, ...only]),
+				runGit(cwd, ["diff", "--name-status", "-z", "-M", mergeBase]),
+				runGit(cwd, ["diff", "--numstat", "-z", "-M", mergeBase]),
 				runGit(cwd, ["ls-files", "--others", "--exclude-standard", "-z", ...only]),
 			]);
 			const counts = parseNumstat(numstat);
 			let budget = options.totalLimit;
-			const tracked = parseNameStatus(nameStatus).map((changed) => {
-				const count = counts.get(changed.path) ?? { additions: 0, deletions: 0, binary: false };
-				const lines = count.additions + count.deletions;
-				const fits = !count.binary && lines <= options.fileLimit && lines <= budget;
-				if (fits) {
-					budget -= lines;
-				}
-				return { changed, count, fits };
-			});
+			// Git needs both sides to recognize a rename. Restrict the patch only after detecting renames.
+			const tracked = parseNameStatus(nameStatus)
+				.filter((change) => options.onlyPath === null || change.path === options.onlyPath)
+				.map((changed) => {
+					const count = counts.get(changed.path) ?? { additions: 0, deletions: 0, binary: false };
+					const lines = count.additions + count.deletions;
+					const fits = !count.binary && lines <= options.fileLimit && lines <= budget;
+					if (fits) {
+						budget -= lines;
+					}
+					return { changed, count, fits };
+				});
 
 			const fitting = tracked.filter((file) => file.fits);
 			const patch =
@@ -316,10 +329,25 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 
 			const untrackedPaths = untrackedOutput.split("\0").filter((path) => path !== "");
 			const untracked: Array<DiffFile> = [];
+			// Bound aggregate reads even when every file is a one-line bundle.
+			let remainingBytes = PATCH_MAX_LENGTH;
 			for (const path of untrackedPaths) {
-				// With the budget spent each file is still read, a megabyte at most and one at a time, so it shows as
-				// binary or too large with its line count, and one deleted since git listed it is left out.
-				const file = yield* untrackedFile(cwd, path, Math.max(0, Math.min(options.fileLimit, budget)));
+				if (remainingBytes <= 0) {
+					untracked.push(
+						new DiffFile({
+							path,
+							oldPath: null,
+							status: "untracked",
+							additions: 0,
+							deletions: 0,
+							content: { kind: "tooLarge" },
+						}),
+					);
+					continue;
+				}
+				const file = yield* untrackedFile(cwd, path, Math.max(0, Math.min(options.fileLimit, budget)), (bytes) => {
+					remainingBytes -= bytes;
+				});
 				if (file === null) {
 					continue;
 				}

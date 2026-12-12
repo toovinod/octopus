@@ -13,12 +13,12 @@ export const keepFullFiles = (
 			.filter((file) => loadedInFull.has(file.path) && file.content.kind === "text")
 			.map((file) => [file.path, file] as const),
 	);
-	const stale: Array<string> = [];
+	const stale: Array<DiffFile> = [];
 	const files = next.map((file) => {
 		const before = loaded.get(file.path);
-		if (file.content.kind !== "tooLarge" || before === undefined) return file;
-		stale.push(file.path);
-		return before;
+		if (file.content.kind !== "tooLarge" || !loadedInFull.has(file.path)) return file;
+		stale.push(file);
+		return before?.oldPath === file.oldPath && before.status === file.status ? before : file;
 	});
 	return { files, stale };
 };

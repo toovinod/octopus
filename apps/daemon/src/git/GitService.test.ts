@@ -183,6 +183,16 @@ describe("GitService diff", () => {
 		expect(diff.files.map((file) => [file.path, file.status])).toEqual([["feature.txt", "added"]]);
 	});
 
+	test("reports the HEAD fallback when the base branch disappears", async () => {
+		const diff = await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const created = yield* createWorkspace(tempDir);
+				yield* runGit(join(tempDir, "repo"), ["branch", "-m", "main", "renamed-base"]);
+				return yield* Effect.flatMap(GitService, (git) => git.getWorkspaceDiff(created.id));
+			}),
+		);
+		expect(diff).toMatchObject({ baseBranch: "main", mergeBase: "HEAD", files: [] });
+	});
 	test("diffs against a base branch that only origin has", async () => {
 		const diff = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {
@@ -214,6 +224,26 @@ describe("GitService diff", () => {
 		);
 		expect(diff.diff.mergeBase).toBe(diff.base);
 		expect(diff.diff.files.map((file) => file.path)).toEqual(["feature.txt"]);
+	});
+
+	test("bounds untracked reads and still expands a deferred path", async () => {
+		const result = await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const git = yield* GitService;
+				const created = yield* createWorkspace(tempDir);
+				const data = new Uint8Array(1024 * 1024);
+				for (let i = 0; i < PATCH_MAX_LENGTH / data.length; i++)
+					yield* fs.writeFile(join(created.path, `blob-${i}`), data);
+				yield* fs.writeFileString(join(created.path, "z.txt"), "visible\n");
+				return {
+					last: (yield* git.getWorkspaceDiff(created.id)).files.at(-1),
+					full: yield* git.getFileDiff(created.id, "z.txt"),
+				};
+			}),
+		);
+		expect(result.last).toMatchObject({ path: "z.txt", content: { kind: "tooLarge" } });
+		expect(result.full).toMatchObject({ additions: 1, content: { kind: "text" } });
 	});
 
 	test("once the line budget is spent, still labels untracked files and counts their lines", async () => {
