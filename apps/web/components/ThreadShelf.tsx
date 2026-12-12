@@ -1,10 +1,16 @@
 "use client";
 import { ordinaryWorkspace, threadTitle } from "../lib/threadNavigation.ts";
 import { StatusDot } from "./StatusDot.tsx";
-import { Archive, CheckSquare, Pin, PinOff, RotateCcw } from "lucide-react";
+import { Archive, CheckSquare, Clock3, Folders, Pin, PinOff, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { archiveThreads, pinThread, unpinThread, reopenThread, selectSession, useAppState } from "../lib/store.ts";
 import { cn } from "@repo/ui/lib/utils";
+
+const views = [
+	["Folders", Folders],
+	["Recent", Clock3],
+	["Archive", Archive],
+] as const;
 
 export function ThreadShelf({
 	children,
@@ -109,21 +115,24 @@ export function ThreadShelf({
 			);
 		});
 	return (
-		<section className="px-2 pt-2 text-xs" aria-label="Thread library">
+		<section className="@container min-w-0 px-2 pt-2 text-xs" aria-label="Thread library">
 			<div className="mb-2 flex items-center gap-1 text-muted-foreground">
-				{(["Folders", "Recent", "Archive"] as const).map((name) => (
+				{views.map(([name, Icon]) => (
 					<button
 						type="button"
 						key={name}
+						title={name}
+						aria-label={name}
 						aria-pressed={view === name}
-						className="rounded-md px-1.5 py-1 hover:text-foreground aria-pressed:bg-sidebar-accent aria-pressed:text-foreground"
+						className="flex h-7 items-center justify-center rounded-md px-1.5 py-1 hover:text-foreground aria-pressed:bg-sidebar-accent aria-pressed:text-foreground"
 						onClick={() => {
 							setView(name);
 							setSelection(null);
 							setLimit(5);
 						}}
 					>
-						{name}
+						<Icon size={15} className="@[20em]:hidden" aria-hidden="true" />
+						<span className="hidden @[20em]:inline">{name}</span>
 					</button>
 				))}
 				<span className="flex-1" />

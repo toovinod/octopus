@@ -84,7 +84,7 @@ export const Sidebar = () => {
 					/>
 				</SidebarMenu>
 			</SidebarHeader>
-			<SidebarContent>
+			<SidebarContent className="overflow-x-hidden">
 				<ThreadShelf>
 					{(threads) => (
 						<SidebarGroup>
