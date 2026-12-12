@@ -42,6 +42,7 @@ import {
 	PlusIcon,
 	RotateCcwIcon,
 	SearchIcon,
+	DownloadIcon,
 	SettingsIcon,
 	SquarePenIcon,
 } from "lucide-react";
@@ -151,7 +152,7 @@ export const Sidebar = () => {
 					</SidebarGroupContent>
 				</SidebarGroup>
 			</SidebarContent>
-			<SidebarFooter className="border-t border-sidebar-border">
+			<SidebarFooter className="flex-row items-center border-t border-sidebar-border">
 				<SidebarMenu>
 					<SidebarAction
 						icon={<SettingsIcon />}
@@ -160,6 +161,15 @@ export const Sidebar = () => {
 						onClick={() => openDialog({ kind: "settings", tab: "accounts" })}
 					/>
 				</SidebarMenu>
+				<button
+					type="button"
+					title="Updates"
+					aria-label="Updates"
+					className="rounded-lg p-2 text-muted-foreground hover:bg-accent"
+					onClick={() => openDialog({ kind: "settings", tab: "updates" })}
+				>
+					<DownloadIcon size={15} />
+				</button>
 			</SidebarFooter>
 		</SidebarRoot>
 	);

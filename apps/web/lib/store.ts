@@ -37,7 +37,7 @@ export type DialogState =
 	| { readonly kind: "revert"; readonly sessionId: string; readonly messageId: string }
 	| {
 			readonly kind: "settings";
-			readonly tab: "accounts" | "appearance" | "notifications" | "chat" | "diff" | "terminal";
+			readonly tab: "accounts" | "appearance" | "notifications" | "chat" | "diff" | "terminal" | "updates";
 	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };
 

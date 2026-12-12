@@ -26,7 +26,8 @@ import { useTheme } from "next-themes";
 import { useState } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
-import { Bell, MessagesSquare, Palette, PanelsTopLeft, Search, TerminalSquare, Workflow } from "lucide-react";
+import { Updates } from "./Updates.tsx";
+import { Download, Bell, MessagesSquare, Palette, PanelsTopLeft, Search, TerminalSquare, Workflow } from "lucide-react";
 
 const sections = [
 	["accounts", "Providers", Workflow, "accounts claude codex subscription sign in login api key"],
@@ -35,6 +36,7 @@ const sections = [
 	["notifications", "Notifications", Bell, "alerts desktop sound chime"],
 	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
 	["terminal", "Terminal", TerminalSquare, "shell font size cursor blink"],
+	["updates", "Updates", Download, "about version install release maintenance"],
 ] as const;
 type Section = (typeof sections)[number][0];
 
@@ -54,7 +56,7 @@ function Preferences({ tab }: { tab: Section }) {
 			.trim()
 			.toLowerCase()
 			.split(/\s+/)
-			.every((word) => (label + " " + keywords).toLowerCase().includes(word)),
+			.every((word) => `${label} ${keywords}`.toLowerCase().includes(word)),
 	);
 	const section = matches.find(([id]) => id === tab) ?? matches[0];
 	return (
@@ -99,6 +101,8 @@ function Preferences({ tab }: { tab: Section }) {
 						<Appearance />
 					) : section[0] === "notifications" ? (
 						<Notifications />
+					) : section[0] === "updates" ? (
+						<Updates />
 					) : (
 						<Options tab={section[0]} />
 					)}

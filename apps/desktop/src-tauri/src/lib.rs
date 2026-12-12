@@ -1,3 +1,4 @@
+mod updates;
 use std::{
   io::Read,
   process::{Command, Stdio},
@@ -317,6 +318,7 @@ pub fn run() {
     // First, so a second launch hands over to the running app before it starts a second daemon on the same
     // data dir, which would fail and leave that window stuck on "The daemon stopped".
     .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_windows(app)))
+    .plugin(tauri_plugin_updater::Builder::new().build())
     .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_dialog::init())
     .plugin(tauri_plugin_notification::init())
@@ -362,6 +364,8 @@ pub fn run() {
       daemon_connection,
       daemon_stopped,
       login_env_missing,
+      updates::check_release,
+      updates::install_release,
       quit_checked,
       restart_daemon,
       set_quit_warning
