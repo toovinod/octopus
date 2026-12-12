@@ -116,6 +116,9 @@ const desktop = await import("./desktop.ts");
 const {
 	boot,
 	closeTab,
+	archiveThreads,
+	pinThread,
+	reopenThread,
 	discardFailedSend,
 	failedSendsOf,
 	getState,
@@ -550,5 +553,49 @@ test("task navigation discovers new isolated sessions and opens the approval cha
 		expect(getState().sessions.s).toBeDefined();
 	} finally {
 		listing.mockRestore();
+	}
+});
+
+test("thread pins, unread results and archive survive reload without hiding active work", async () => {
+	const storage = new Map<string, string>();
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+	Object.defineProperty(globalThis, "localStorage", {
+		configurable: true,
+		value: {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+		},
+	});
+	try {
+		const rows = [
+			session,
+			{ ...session, id: "two", createdAt: "2" },
+			{ ...session, id: "three", createdAt: "3", status: "running" },
+			{ ...session, id: "four", createdAt: "4", status: "awaitingApproval" },
+		];
+		sessionLists.push(rows);
+		await boot();
+		pinThread("s");
+		pinThread("two", "s");
+		expect(getState().shelf.pins).toEqual(["two", "s"]);
+		archiveThreads(["two", "three", "four"]);
+		expect(getState().shelf.archive).toEqual(["two"]);
+		expect(getState().shelf.pins).toEqual(["s"]);
+		lastWatch()?.onItem({ ...session, id: "three", status: "idle", updatedAt: "3", createdAt: "3" });
+		expect(getState().shelf.unread).toContain("three");
+		sessionLists.push(rows);
+		await boot();
+		expect(getState().closedTabs.has("two")).toBe(true);
+		expect(getState().shelf.unread).toContain("three");
+		selectSession("three");
+		expect(getState().shelf.unread).not.toContain("three");
+		closeTab("three");
+		reopenThread();
+		expect(getState().selectedSessionId).toBe("three");
+		selectSession("two");
+		expect(getState().shelf.archive).toEqual([]);
+	} finally {
+		if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+		else Reflect.deleteProperty(globalThis, "localStorage");
 	}
 });

@@ -3,7 +3,16 @@
 import { applyPalette } from "../lib/settings.ts";
 
 import { OctopusLogo } from "./OctopusLogo.tsx";
-import { boot, closeTab, newChat, onWindowFocus, openDialog, setPanel, useAppState } from "../lib/store.ts";
+import {
+	boot,
+	reopenThread,
+	closeTab,
+	newChat,
+	onWindowFocus,
+	openDialog,
+	setPanel,
+	useAppState,
+} from "../lib/store.ts";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup, usePanelRef } from "@repo/ui/components/resizable";
 import { callDaemon, isReason, onDaemonStopped, restartDaemon } from "../lib/daemonRuntime.ts";
 import { isMac, shortcutKey } from "../lib/shortcutKey.ts";
@@ -50,7 +59,9 @@ const useShortcuts = () =>
 				key === "k"
 					? () => openDialog({ kind: "palette" })
 					: key === "t"
-						? () => void newChat()
+						? event.shiftKey
+							? reopenThread
+							: () => void newChat()
 						: key === ","
 							? () => openDialog({ kind: "settings", tab: "accounts" })
 							: key === "w" && selectedSessionId !== null

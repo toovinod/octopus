@@ -9,6 +9,7 @@ import {
 } from "./settings.ts";
 import type { AgentAuthMode, AgentInfo, AgentKind, AgentSession, ImageData } from "@repo/contracts/AgentSession";
 import type { ApprovalDecision, QuestionAnswers, PlanAnswer } from "@repo/contracts/AgentEvent";
+import { emptyShelf, loadShelf, saveShelf, movePin, type ThreadShelf } from "./threadShelf.ts";
 import { applyEvents, type ChatState, emptyChat, prependEvents } from "./chatReducer.ts";
 import { callDaemon, errorMessage, errorTag, followDaemon } from "./daemonRuntime.ts";
 import { allComments, keepComments, releaseComments } from "./pendingComments.ts";
@@ -70,6 +71,7 @@ export interface AppState {
 	readonly sessions: Readonly<Record<string, AgentSession>>;
 	readonly agents: ReadonlyArray<AgentInfo>;
 	// Chats closed as tabs. They stay in the sidebar and reopen as a tab when picked.
+	readonly shelf: ThreadShelf;
 	readonly closedTabs: ReadonlySet<string>;
 	readonly attention: Readonly<Record<string, Attention>>;
 	// Keyed by session id, oldest first.
@@ -95,6 +97,7 @@ let state: AppState = {
 	workspaces: {},
 	sessions: {},
 	agents: [],
+	shelf: emptyShelf,
 	closedTabs: new Set(),
 	attention: {},
 	failedSends: {},
@@ -210,7 +213,8 @@ const loadProjects = async () => {
 export const boot = async () => {
 	const settings = loadSettings();
 	applyFontSize(settings);
-	setState(() => ({ settings }));
+	const shelf = loadShelf();
+	setState(() => ({ settings, shelf, closedTabs: new Set([...shelf.closed, ...shelf.archive]) }));
 	const loaded = await loadProjects().then(
 		() => {
 			setState(() => ({ connection: { status: "ready" } }));
@@ -385,6 +389,7 @@ const markAttention = (before: AgentSession, after: AgentSession): Attention | n
 					: null;
 	if (attention === null) return null;
 	const visible = state.selectedSessionId === after.id && document.visibilityState === "visible";
+	if (!visible && !state.shelf.unread.includes(after.id)) changeShelf({ unread: [after.id, ...state.shelf.unread] });
 	if (!visible) setState((current) => ({ attention: { ...current.attention, [after.id]: attention } }));
 	return attention;
 };
@@ -564,9 +569,44 @@ export const selectWorkspace = (workspaceId: string) => {
 
 // Sessions
 
+const changeShelf = (changes: Partial<ThreadShelf>) => {
+	const shelf = { ...state.shelf, ...changes };
+	saveShelf(shelf);
+	setState(() => ({ shelf }));
+};
+export const pinThread = (id: string, before?: string) => {
+	if (!state.sessions[id] || state.shelf.archive.includes(id)) return;
+	changeShelf({ pins: movePin(state.shelf.pins, id, before) });
+};
+export const unpinThread = (id: string) => changeShelf({ pins: state.shelf.pins.filter((pin) => pin !== id) });
+export const reopenThread = () => {
+	const id = state.shelf.closed.find(
+		(id) => state.sessions[id] && state.workspaces[state.sessions[id].workspaceId]?.status === "active",
+	);
+	if (id) selectSession(id);
+};
+export const archiveThreads = (ids: readonly string[]) => {
+	const selected = new Set(ids.filter((id) => state.sessions[id] && !isWorking(state.sessions[id])));
+	if (!selected.size) return;
+	const keep = (id: string) => !selected.has(id);
+	const { pins, closed, archive } = state.shelf;
+	changeShelf({
+		pins: pins.filter(keep),
+		closed: closed.filter(keep),
+		archive: [...selected, ...archive.filter(keep)],
+	});
+	setState((current) => ({ closedTabs: new Set([...current.closedTabs, ...selected]) }));
+	if (state.selectedSessionId && selected.has(state.selectedSessionId) && state.selectedWorkspaceId)
+		selectWorkspace(state.selectedWorkspaceId);
+};
 export const selectSession = (sessionId: string) => {
 	const session = state.sessions[sessionId];
 	if (session === undefined) return;
+	const { archive, closed, unread } = state.shelf;
+	if (archive.includes(sessionId) || closed.includes(sessionId) || unread.includes(sessionId)) {
+		const keep = (id: string) => id !== sessionId;
+		changeShelf({ archive: archive.filter(keep), closed: closed.filter(keep), unread: unread.filter(keep) });
+	}
 	setState((current) => {
 		const closedTabs = new Set(current.closedTabs);
 		closedTabs.delete(sessionId);
@@ -709,6 +749,8 @@ export const closeTab = (sessionId: string) => {
 	const remaining = workspaceTabs(state.sessions, state.closedTabs, session.workspaceId).filter(
 		(tab) => tab.id !== sessionId,
 	);
+	if (!state.shelf.archive.includes(sessionId))
+		changeShelf({ closed: [sessionId, ...state.shelf.closed.filter((id) => id !== sessionId)] });
 	setState((current) => ({ closedTabs: new Set([...current.closedTabs, sessionId]) }));
 	if (state.selectedSessionId !== sessionId) return;
 	const next = remaining.at(-1);

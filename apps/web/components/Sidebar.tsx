@@ -1,5 +1,6 @@
 "use client";
 
+import { ThreadShelf } from "./ThreadShelf.tsx";
 import { useShortcutLabel } from "../lib/shortcutKey.ts";
 import {
 	Sidebar as SidebarRoot,
@@ -109,13 +110,18 @@ export const Sidebar = () => {
 	const projects = useAppState((current) => current.projects);
 	const workspaces = useAppState((current) => current.workspaces);
 	const sessions = useAppState((current) => current.sessions);
-	const tree = useTree(projects, workspaces, sessions);
+	const archive = useAppState((s) => s.shelf.archive);
+	const visible = useMemo(() => {
+		const hidden = new Set(archive);
+		return Object.fromEntries(Object.entries(sessions).filter(([id]) => !hidden.has(id)));
+	}, [sessions, archive]);
+	const tree = useTree(projects, workspaces, visible);
 
 	return (
 		<SidebarRoot collapsible="none" className="w-full">
 			<SidebarHeader className="pt-3">
 				<SidebarMenu className="gap-0.5">
-					<SidebarAction icon={<SquarePenIcon />} label="New chat" shortcut="T" onClick={() => void newChat()} />
+					<SidebarAction icon={<SquarePenIcon />} label="New thread" shortcut="T" onClick={() => void newChat()} />
 					<SidebarAction
 						icon={<SearchIcon />}
 						label="Search"
@@ -125,6 +131,7 @@ export const Sidebar = () => {
 				</SidebarMenu>
 			</SidebarHeader>
 			<SidebarContent>
+				<ThreadShelf />
 				<SidebarGroup>
 					<SidebarGroupLabel>Projects</SidebarGroupLabel>
 					<Hint label="Add a project">
