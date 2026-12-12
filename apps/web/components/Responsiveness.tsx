@@ -1,18 +1,22 @@
+import { inheritLaunchEnvironment, isDesktop, loginOnly } from "../lib/desktop.ts";
 import { budgets, clearTimings, summary } from "../lib/responsiveness.ts";
-import { inheritLaunchEnvironment, isDesktop } from "../lib/desktop.ts";
 import { Button } from "@repo/ui/components/button";
 import { useEffect, useState } from "react";
 const read = () => budgets.map(([name, target]) => ({ name, target, ...summary(name) }));
 function LaunchEnvironment() {
 	const [enabled, setEnabled] = useState<boolean | null>(null);
+	const [brief, setBrief] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [failed, setFailed] = useState(false);
 	useEffect(() => {
 		if (!isDesktop()) return;
 		let current = true;
-		void inheritLaunchEnvironment().then(
-			(value) => {
-				if (current) setEnabled(value);
+		void Promise.all([inheritLaunchEnvironment(), loginOnly()]).then(
+			([value, short]) => {
+				if (current) {
+					setEnabled(value);
+					setBrief(short);
+				}
 			},
 			() => {
 				if (current) setFailed(true);
@@ -44,6 +48,29 @@ function LaunchEnvironment() {
 				Use the environment Octopus starts with to open faster. When launched from Finder, providers, Git tools and
 				proxy settings from your shell may be unavailable. Restart Octopus to apply.
 			</p>
+			{enabled === false && (
+				<>
+					<label className="flex items-center gap-2 font-medium">
+						<input
+							type="checkbox"
+							checked={brief}
+							disabled={saving}
+							onChange={(event) => {
+								setSaving(true);
+								setFailed(false);
+								void loginOnly(event.currentTarget.checked)
+									.then(setBrief, () => setFailed(true))
+									.finally(() => setSaving(false));
+							}}
+						/>
+						Use a noninteractive login shell
+					</label>
+					<p className="text-xs text-muted-foreground">
+						Avoid loading interactive plugins at startup. Tools configured only in .zshrc or .bashrc may disappear.
+						Restart Octopus to apply.
+					</p>
+				</>
+			)}
 			{failed && <p role="alert">Couldn’t access the startup preference.</p>}
 		</div>
 	);

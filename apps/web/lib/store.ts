@@ -1025,9 +1025,15 @@ const follow = (sessionId: string, afterSequence: number, failures = 0) => {
 
 // A long chat opens on its latest events. Older pages load as the user scrolls up.
 const HISTORY_PAGE = 200;
+const INITIAL_HISTORY_PAGE = 96;
 
-const loadHistory = (sessionId: string, beforeSequence: number | null) =>
-	callDaemon((daemon) => daemon.loadSessionHistory({ sessionId, beforeSequence, limit: HISTORY_PAGE }));
+const loadHistory = (sessionId: string, beforeSequence: number | null) => {
+	// Preserve the larger replay window for approvals and queued-message reconciliation.
+	const compact =
+		beforeSequence === null && state.sessions[sessionId]?.status === "idle" && queuedOf(state, sessionId).length === 0;
+	const limit = compact ? INITIAL_HISTORY_PAGE : HISTORY_PAGE;
+	return callDaemon((daemon) => daemon.loadSessionHistory({ sessionId, beforeSequence, limit }));
+};
 
 const openChat = async (sessionId: string) => {
 	const ready = beginTiming("Thread history");

@@ -75,3 +75,42 @@ export function dependencyLayout<T extends Pick<Task, "id" | "parentId" | "depen
 	}
 	return { positions, edges, width, height, cyclic: ready.length !== tasks.length };
 }
+
+type Candidate = Pick<
+	Task,
+	| "id"
+	| "role"
+	| "sourceTaskId"
+	| "status"
+	| "isolated"
+	| "workspaceId"
+	| "executionWorkspaceId"
+	| "checkpoint"
+	| "worktreeOutcome"
+	| "updatedAt"
+>;
+export function reviewQueue<T extends Candidate>(tasks: readonly T[]) {
+	const reviews = new Map<string, T[]>();
+	for (const task of tasks) {
+		if (task.role !== "review" || !task.sourceTaskId) continue;
+		const group = reviews.get(task.sourceTaskId) ?? [];
+		group.push(task);
+		reviews.set(task.sourceTaskId, group);
+	}
+	return tasks
+		.filter(
+			(t) =>
+				t.status === "completed" &&
+				t.isolated &&
+				t.executionWorkspaceId &&
+				t.executionWorkspaceId !== t.workspaceId &&
+				!t.checkpoint &&
+				(!t.role || t.role === "implementation"),
+		)
+		.sort(
+			(a, b) =>
+				Number(Boolean(a.worktreeOutcome)) - Number(Boolean(b.worktreeOutcome)) ||
+				b.updatedAt.localeCompare(a.updatedAt),
+		)
+		.map((task) => ({ task, reviews: reviews.get(task.id) ?? [] }));
+}

@@ -50,6 +50,7 @@ const pendingUpdate = () =>
 	});
 
 interface HistoryRequest {
+	readonly limit: number;
 	readonly sessionId: string;
 	readonly beforeSequence: number | null;
 }
@@ -369,6 +370,29 @@ describe("following the open chat", () => {
 });
 
 describe("older history", () => {
+	test("only idle first pages use the smaller replay budget", async () => {
+		const requests: HistoryRequest[] = [];
+		history = (request) => {
+			requests.push(request);
+			return request.beforeSequence === null ? [userMessage(500)] : [];
+		};
+		try {
+			await boot();
+			for (const status of ["idle", "running", "awaitingApproval"] as const) {
+				const id = "history-" + status;
+				lastWatch()?.onItem({ ...session, id, status, createdAt: "2" });
+				selectSession(id);
+				await sleep(0);
+				await loadOlderEvents();
+				expect(requests.filter((r) => r.sessionId === id).map((r) => [r.beforeSequence, r.limit])).toEqual([
+					[null, status === "idle" ? 96 : 200],
+					[500, 200],
+				]);
+			}
+		} finally {
+			history = () => [];
+		}
+	});
 	test("an empty older page stops the chat asking again", async () => {
 		history = ({ beforeSequence }) => (beforeSequence === null ? [userMessage(5)] : []);
 		await boot();

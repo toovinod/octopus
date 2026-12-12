@@ -209,11 +209,11 @@ const SHELL_SESSION_VARIABLES: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
 
 // An app opened from Finder or a desktop launcher gets a minimal environment without the user's PATH (so no
 // `claude`, `codex`, `node` or `gh`), proxy settings or tool variables. Their login shell sets the real ones.
-fn login_shell_env() -> Option<Vec<(String, String)>> {
+fn login_shell_env(login_only: bool) -> Option<Vec<(String, String)>> {
   let shell = std::env::var("SHELL").ok()?;
   // Interactive too, because many people set PATH in .zshrc or .bashrc.
   let mut command = Command::new(shell);
-  command.args(["-ilc", r#"printf '\0OCTOPUS_LOGIN_ENV\0'; env -0"#]);
+  command.args([if login_only { "-lc" } else { "-ilc" }, r#"printf '\0OCTOPUS_LOGIN_ENV\0'; env -0"#]);
   let output = output_within(command, LOGIN_SHELL_TIMEOUT)?;
   Some(parse_login_env(&output)).filter(|variables| !variables.is_empty())
 }
@@ -250,17 +250,19 @@ fn parse_login_env(output: &[u8]) -> Vec<(String, String)> {
 
 const INHERIT_MARKER: &str = "inherit-launch-environment";
 
+const LOGIN_ONLY: &str = "noninteractive-login";
+
 fn inherited(config: &std::path::Path) -> bool {
   config.join(INHERIT_MARKER).is_file()
 }
 
-fn set_inherited(config: &std::path::Path, enabled: bool) -> std::io::Result<()> {
-  let marker = config.join(INHERIT_MARKER);
+fn set_marker(config: &std::path::Path, name: &str, enabled: bool) -> std::io::Result<()> {
+  let marker = config.join(name);
   if enabled {
     std::fs::create_dir_all(config)?;
-    match std::fs::File::create_new(marker) {
+    match std::fs::File::create_new(&marker) {
       Ok(_) => Ok(()),
-      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && inherited(config) => Ok(()),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() => Ok(()),
       Err(e) => Err(e),
     }
   } else {
@@ -275,9 +277,18 @@ fn set_inherited(config: &std::path::Path, enabled: bool) -> std::io::Result<()>
 fn inherit_launch_environment(app: tauri::AppHandle, enabled: Option<bool>) -> Result<bool, String> {
   let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
   if let Some(value) = enabled {
-    set_inherited(&config, value).map_err(|e| e.to_string())?;
+    set_marker(&config, INHERIT_MARKER, value).map_err(|e| e.to_string())?;
   }
   Ok(inherited(&config))
+}
+
+#[tauri::command]
+fn login_only(app: tauri::AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+  let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+  if let Some(value) = enabled {
+    set_marker(&config, LOGIN_ONLY, value).map_err(|e| e.to_string())?;
+  }
+  Ok(config.join(LOGIN_ONLY).is_file())
 }
 
 fn resolve_environment(app: &tauri::AppHandle) -> LoginEnvironment {
@@ -285,7 +296,7 @@ fn resolve_environment(app: &tauri::AppHandle) -> LoginEnvironment {
     // The sidecar inherits the launch environment without overrides. This is intentional.
     Some(Vec::new())
   } else {
-    login_shell_env()
+    login_shell_env(app.path().app_config_dir().is_ok_and(|dir| dir.join(LOGIN_ONLY).is_file()))
   }
 }
 
@@ -343,11 +354,18 @@ fn spawn_daemon(
 fn start_daemon(app: tauri::AppHandle, environment: impl FnOnce() -> LoginEnvironment + Send + 'static) {
   tauri::async_runtime::spawn_blocking(move || {
     let daemon = app.state::<Daemon>();
-    match spawn_daemon(&app, environment()) {
+    let env = environment();
+    if daemon.quitting.load(Ordering::SeqCst) {
+      return;
+    }
+    match spawn_daemon(&app, env) {
       Ok(child) => {
         let pid = child.pid();
         if let Ok(mut slot) = daemon.child.lock() {
-          *slot = Some((child, pid));
+          // A late spawn must close stdin if shutdown already drained the slot.
+          if !daemon.quitting.load(Ordering::SeqCst) {
+            *slot = Some((child, pid));
+          }
         }
       }
       Err(error) => {
@@ -448,6 +466,7 @@ pub fn run() {
       daemon_stopped,
       login_env_missing,
       inherit_launch_environment,
+      login_only,
       workspace_rendered,
       updates::check_release,
       updates::install_release,
@@ -610,9 +629,12 @@ mod tests {
     std::fs::create_dir(&dir).unwrap();
     assert!(!inherited(&dir));
     for enabled in [true, true, false, false] {
-      set_inherited(&dir, enabled).unwrap();
+      set_marker(&dir, LOGIN_ONLY, !enabled).unwrap();
+      set_marker(&dir, INHERIT_MARKER, enabled).unwrap();
+      assert_eq!(dir.join(LOGIN_ONLY).is_file(), !enabled);
       assert_eq!(inherited(&dir), enabled);
     }
+    set_marker(&dir, LOGIN_ONLY, false).unwrap();
     std::fs::remove_dir(dir).unwrap();
   }
 

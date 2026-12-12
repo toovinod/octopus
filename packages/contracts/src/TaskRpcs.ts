@@ -43,6 +43,7 @@ export const TaskInput = Schema.Struct({
 export type TaskInput = typeof TaskInput.Type;
 export const Task = Schema.Struct({
 	...TaskInput.fields,
+	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),
 	id: Schema.String,
@@ -81,9 +82,14 @@ export const TaskUpdate = Schema.Struct({
 	snapshot: Schema.Boolean,
 });
 export type TaskUpdate = typeof TaskUpdate.Type;
+export const TaskContextUsage = Schema.Struct({
+	contextTokens: Schema.Int,
+	contextWindow: Schema.NullOr(Schema.Int),
+});
 export const TaskDiagnostics = Schema.Struct({
 	runs: Schema.Array(
 		Schema.Struct({
+			usage: Schema.optional(Schema.NullOr(TaskContextUsage)),
 			taskId: Schema.String,
 			attempt: Schema.Int,
 			status: Schema.String,

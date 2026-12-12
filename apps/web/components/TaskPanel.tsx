@@ -844,6 +844,16 @@ function RunHistory({ id }: { id: string }) {
 								Attempt {run.attempt} · {run.status} · {new Date(run.startedAt).toLocaleString()}
 							</summary>
 							<p className="mt-1 break-all">Session {run.sessionId ?? "not started"}</p>
+							<p className="text-muted-foreground tabular-nums">
+								{run.usage ? (
+									<>
+										Context · {run.usage.contextTokens.toLocaleString()}
+										{run.usage.contextWindow !== null && <> of {run.usage.contextWindow.toLocaleString()}</>} tokens
+									</>
+								) : (
+									"Context usage unavailable"
+								)}
+							</p>
 							{page.dispatches
 								.filter((d) => d.attempt === run.attempt)
 								.map((d) => (
