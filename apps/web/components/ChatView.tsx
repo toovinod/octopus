@@ -129,6 +129,7 @@ const OpenChat = ({ session, workspacePath }: { readonly session: AgentSession; 
 	return (
 		<>
 			<ChatTimeline
+				key={chat.sessionId}
 				chat={chat}
 				footer={
 					chat.items.length === 0 ? (

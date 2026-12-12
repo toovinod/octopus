@@ -1,9 +1,10 @@
 "use client";
 
 import { scrollSampler } from "../lib/responsiveness.ts";
-import { useLayoutEffect, useRef, useMemo } from "react";
+import { useLayoutEffect, useRef, useMemo, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ChatState, timelineRows } from "../lib/chatReducer.ts";
+import { ArrowDown } from "lucide-react";
 import { useTeam } from "./TeamActivity.tsx";
 import { loadOlderEvents, useAppState } from "../lib/store.ts";
 import { ChatItemView } from "./ChatItemView.tsx";
@@ -27,6 +28,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	const rows = useMemo(() => timelineRows(positions, hideReasoning), [positions, hideReasoning]);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const atEnd = useRef(true);
+	const [showLatest, setShowLatest] = useState(false);
 	const sampler = useMemo(
 		() =>
 			scrollSampler(
@@ -75,40 +77,63 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	});
 
 	return (
-		<div
-			ref={scrollRef}
-			className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]"
-			onScroll={(event) => {
-				sampler.scroll();
-				const element = event.currentTarget;
-				atEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < STICK_DISTANCE;
-				fromEnd.current = element.scrollHeight - element.scrollTop;
-				if (element.scrollTop < LOAD_DISTANCE) void loadOlderEvents();
-			}}
-		>
-			<div className="relative mx-auto w-full max-w-3xl px-6" style={{ height: virtualizer.getTotalSize() }}>
-				{virtualizer.getVirtualItems().map((row) => {
-					const index = positions[String(row.key)];
-					const item = index === undefined ? undefined : chat.items[index];
-					return item === undefined ? null : (
-						<div
-							key={row.key}
-							data-index={row.index}
-							ref={virtualizer.measureElement}
-							className="absolute inset-x-6"
-							style={{ transform: `translateY(${row.start}px)` }}
-						>
-							<ChatItemView
-								teamLead={Boolean(task?.team)}
-								expandReasoning={reasoning === "expanded"}
-								item={item}
-								sessionId={chat.sessionId}
-							/>
-						</div>
-					);
-				})}
+		<div className="relative flex min-h-0 flex-1 flex-col">
+			<div
+				ref={scrollRef}
+				className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]"
+				onScroll={(event) => {
+					sampler.scroll();
+					const element = event.currentTarget;
+					const nearEnd = element.scrollHeight - element.scrollTop - element.clientHeight < STICK_DISTANCE;
+					if (nearEnd !== atEnd.current) {
+						atEnd.current = nearEnd;
+						setShowLatest(!nearEnd);
+					}
+					fromEnd.current = element.scrollHeight - element.scrollTop;
+					if (element.scrollTop < LOAD_DISTANCE) void loadOlderEvents();
+				}}
+			>
+				<div className="relative mx-auto w-full max-w-3xl px-6" style={{ height: virtualizer.getTotalSize() }}>
+					{virtualizer.getVirtualItems().map((row) => {
+						const index = positions[String(row.key)];
+						const item = index === undefined ? undefined : chat.items[index];
+						return item === undefined ? null : (
+							<div
+								key={row.key}
+								data-index={row.index}
+								ref={virtualizer.measureElement}
+								className="absolute inset-x-6"
+								style={{ transform: `translateY(${row.start}px)` }}
+							>
+								<ChatItemView
+									teamLead={Boolean(task?.team)}
+									expandReasoning={reasoning === "expanded"}
+									item={item}
+									sessionId={chat.sessionId}
+								/>
+							</div>
+						);
+					})}
+				</div>
+				{footer}
 			</div>
-			{footer}
+			{showLatest && (
+				<button
+					type="button"
+					aria-label="Jump to latest message"
+					title="Jump to latest message"
+					className="absolute bottom-3 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border bg-background text-foreground shadow-md hover:bg-accent focus-visible:ring-2"
+					onClick={() => {
+						const element = scrollRef.current;
+						if (!element) return;
+						atEnd.current = true;
+						setShowLatest(false);
+						element.scrollTop = element.scrollHeight;
+					}}
+				>
+					<ArrowDown size={16} />
+				</button>
+			)}
 		</div>
 	);
 };
