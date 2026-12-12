@@ -35,8 +35,9 @@ export function Responsiveness() {
 				</tbody>
 			</table>
 			<p className="text-xs text-muted-foreground">
-				The last 100 timings per action stay in this window until reset or closed. Try an action and return here to see
-				its timing.
+				Chat scroll intervals measure consecutive animation frames with movement, including automatic scrolling. At 60
+				Hz, a frame takes about 16.7 ms. The last 100 timings per action stay in this window until reset or closed. Try
+				an action and return here to see its timing.
 			</p>
 			<Button
 				variant="outline"

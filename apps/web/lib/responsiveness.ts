@@ -1,6 +1,7 @@
-// Only numeric durations survive the interaction. No listeners or timers while idle.
+// Only numeric durations survive the interaction. No sampling or timers while idle.
 export const budgets = [
 	["Thread history", 75],
+	["Chat scroll interval", 17],
 	["Composer input", 16],
 	["Model picker", 50],
 	["Thread sidebar", 50],
@@ -28,13 +29,51 @@ export function beginTiming(key: Interaction) {
 	return () =>
 		requestAnimationFrame(() => {
 			if (epoch !== generation || document.hidden) return;
-			const duration = performance.now() - start;
-			const values = samples.get(key) ?? [];
-			if (values.length === 100) values.shift();
-			values.push(duration);
-			samples.set(key, values);
+			record(key, performance.now() - start);
 		});
 }
 export function timeFrame(key: Interaction) {
 	beginTiming(key)();
+}
+
+function record(key: Interaction, duration: number) {
+	const values = samples.get(key) ?? [];
+	if (values.length === 100) values.shift();
+	values.push(duration);
+	samples.set(key, values);
+}
+
+// A frame without a scroll ends the burst, so idle time never enters the distribution.
+export function scrollSampler(frame: (callback: FrameRequestCallback) => number, hidden: () => boolean) {
+	let previous: number | undefined;
+	let epoch = generation;
+	let moved = false;
+	let pending: number | undefined;
+	function sample(now: number) {
+		pending = undefined;
+		if (!moved || hidden() || epoch !== generation) {
+			previous = undefined;
+			moved = false;
+			return;
+		}
+		if (previous !== undefined && now > previous) record("Chat scroll interval", now - previous);
+		previous = now;
+		moved = false;
+		pending = frame(sample);
+	}
+	return {
+		scroll() {
+			if (epoch !== generation) previous = undefined;
+			epoch = generation;
+			moved = true;
+			pending ??= frame(sample);
+		},
+		reset() {
+			previous = undefined;
+			moved = false;
+			const handle = pending;
+			pending = undefined;
+			return handle;
+		},
+	};
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { scrollSampler } from "../lib/responsiveness.ts";
 import { useLayoutEffect, useRef, useMemo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ChatState, timelineRows } from "../lib/chatReducer.ts";
@@ -26,6 +27,25 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	const rows = useMemo(() => timelineRows(positions, hideReasoning), [positions, hideReasoning]);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const atEnd = useRef(true);
+	const sampler = useMemo(
+		() =>
+			scrollSampler(
+				(callback) => requestAnimationFrame(callback),
+				() => document.hidden,
+			),
+		[],
+	);
+	useLayoutEffect(() => {
+		const reset = () => {
+			const handle = sampler.reset();
+			if (handle !== undefined) cancelAnimationFrame(handle);
+		};
+		document.addEventListener("visibilitychange", reset);
+		return () => {
+			document.removeEventListener("visibilitychange", reset);
+			reset();
+		};
+	}, [sampler]);
 	// Where the reader was, measured from the end, and the first item then. When older items arrive above,
 	// the same distance from the end keeps the same messages in view.
 	const fromEnd = useRef(0);
@@ -59,6 +79,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 			ref={scrollRef}
 			className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]"
 			onScroll={(event) => {
+				sampler.scroll();
 				const element = event.currentTarget;
 				atEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < STICK_DISTANCE;
 				fromEnd.current = element.scrollHeight - element.scrollTop;
