@@ -1,4 +1,5 @@
 "use client";
+import { composerFocus } from "../lib/desktop.ts";
 import { isMac } from "../lib/shortcutKey.ts";
 import { timeFrame } from "../lib/responsiveness.ts";
 
@@ -95,17 +96,12 @@ export const Composer = memo(
 
 		// WebKit exposes even unfocused, empty text areas to Write with Siri on hover.
 		const [editing, setEditing] = useState(false);
-		const emptyMac = isMac() && draft.text === "";
-		const idlePrompt = emptyMac && !editing;
-		const entry = useRef<HTMLInputElement>(null);
-		const composing = useRef(false);
-		const startText = (text: string) => {
-			if (!text) return;
-			timeFrame("Composer input");
-			setDraft((current) => ({ ...current, text }));
-			setCaret(text.length);
-			setDismissedAt(null);
-		};
+		useLayoutEffect(() => {
+			if (!editing || !isMac()) return;
+			composerFocus(true);
+			return () => composerFocus(false);
+		}, [editing]);
+		const idlePrompt = isMac() && !editing && draft.text === "";
 		const placeholder = busy
 			? steer
 				? "Steer the agent"
@@ -113,13 +109,10 @@ export const Composer = memo(
 			: "Ask Octopus, @mention a file, or type / for commands";
 		useLayoutEffect(() => {
 			if (idlePrompt) return;
-			const field = emptyMac ? entry.current : textRef.current;
+			const field = textRef.current;
 			field?.setAttribute("writingsuggestions", "false");
-			if (editing && field && document.activeElement !== field) {
-				field.focus();
-				field.setSelectionRange(field.value.length, field.value.length);
-			}
-		}, [editing, idlePrompt, emptyMac]);
+			if (editing) field?.focus();
+		}, [editing, idlePrompt]);
 
 		const addFiles = async (files: ReadonlyArray<File>) => {
 			if (files.length === 0) return;
@@ -229,61 +222,6 @@ export const Composer = memo(
 						>
 							{placeholder}
 						</button>
-					) : emptyMac ? (
-						<div className="min-h-14 cursor-text px-3.5 pt-3 pb-1">
-							<input
-								ref={entry}
-								data-message-composer=""
-								type="search"
-								aria-label="Message"
-								placeholder={placeholder}
-								className="block w-full appearance-none bg-transparent text-sm outline-none placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
-								autoComplete="off"
-								autoCorrect="off"
-								spellCheck={false}
-								onBlur={() => {
-									composing.current = false;
-									setEditing(false);
-								}}
-								onCompositionStart={() => {
-									composing.current = true;
-								}}
-								onCompositionEnd={(e) => {
-									composing.current = false;
-									startText(e.currentTarget.value);
-								}}
-								onChange={(e) => {
-									if (!composing.current) startText(e.currentTarget.value);
-								}}
-								onPaste={(e) => {
-									const files = [...e.clipboardData.files].filter((file) => file.type.startsWith("image/"));
-									const text = e.clipboardData.getData("text/plain");
-									if (files.length) {
-										e.preventDefault();
-										void addFiles(files);
-									} else if (text) {
-										e.preventDefault();
-										startText(text);
-									}
-								}}
-								onKeyDown={(e) => {
-									if (e.nativeEvent.isComposing || composing.current) return;
-									if (e.key === "Escape") {
-										e.preventDefault();
-										e.currentTarget.blur();
-									}
-									if (e.key === "Enter") {
-										e.preventDefault();
-										if (!e.shiftKey && (sendShortcut === "enter" || e.metaKey || e.ctrlKey)) send();
-										else startText("\n");
-									}
-									if (e.key === "Tab" && e.shiftKey && agent !== undefined) {
-										e.preventDefault();
-										void updateSessionSettings(session.id, { mode: nextMode(agent.capabilities.modes, session.mode) });
-									}
-								}}
-							/>
-						</div>
 					) : (
 						<Textarea
 							ref={textRef}

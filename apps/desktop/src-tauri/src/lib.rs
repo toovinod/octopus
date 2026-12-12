@@ -1,4 +1,7 @@
+#[cfg(target_os = "macos")]
+mod composer;
 mod updates;
+
 use std::{
   io::Read,
   process::{Command, Stdio},
@@ -144,6 +147,17 @@ struct QuitWarning(Mutex<Option<String>>);
 // The webview reports its warning as things change, but terminals and scripts only every few seconds. Before
 // asking, the shell has it check again, and this is how it says it is done.
 struct QuitCheck(Mutex<Option<oneshot::Sender<()>>>);
+
+#[tauri::command]
+fn composer_focus(window: tauri::WebviewWindow, active: bool) -> Result<(), String> {
+  #[cfg(target_os = "macos")]
+  if objc2::available!(macos = 27.0) {
+    window.with_webview(move |webview| composer::focus(webview, active)).map_err(|e| e.to_string())?;
+  }
+  #[cfg(not(target_os = "macos"))]
+  let _ = (window, active);
+  Ok(())
+}
 
 #[tauri::command]
 fn quit_checked(quit_check: State<'_, QuitCheck>) {
@@ -462,6 +476,7 @@ pub fn run() {
       }
     })
     .invoke_handler(tauri::generate_handler![
+      composer_focus,
       daemon_connection,
       daemon_stopped,
       login_env_missing,
