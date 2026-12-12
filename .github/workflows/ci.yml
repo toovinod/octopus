@@ -123,3 +123,9 @@ jobs:
         working-directory: apps/desktop/src-tauri
       - run: cargo test
         working-directory: apps/desktop/src-tauri
+      - name: Build and verify the macOS disk image
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          bash bundle-macos.sh
+          bash verify-macos.sh src-tauri/target/release/bundle/dmg/*.dmg
