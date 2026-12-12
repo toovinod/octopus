@@ -342,6 +342,7 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 	// Tool calls shown as a plan or question card instead.
 	const cardTools = new Set<string>();
 	const interrupting = yield* Ref.make(false);
+	const assistantFailure = yield* Ref.make<string | null>(null);
 	// The uuid of the last message Octopus sent claude.
 	const lastSent = yield* Ref.make("");
 	// A Stop can leave a steer in claude's queue, which claude then runs as a turn of its own once the stopped turn
@@ -414,6 +415,8 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 				if ("error" in message && message.error === "authentication_failed") {
 					return yield* new AgentAuthError({ agent: "claude", cause: message.error });
 				}
+				// Claude can return a success envelope for a rejected API call.
+				yield* Ref.set(assistantFailure, "error" in message ? (message.error ?? null) : null);
 				const { id, content, model, usage } = message.message;
 				if (usage !== undefined) {
 					const contextTokens =
@@ -482,6 +485,7 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 			}
 			case "result": {
 				if (!("uuid" in message)) return;
+				const rejected = yield* Ref.getAndSet(assistantFailure, null);
 				const failure = [...(message.errors ?? []), ...(message.is_error ? [message.result ?? ""] : [])].join("; ");
 				if (isAuthFailureText(failure)) {
 					return yield* new AgentAuthError({ agent: "claude", cause: failure });
@@ -516,11 +520,11 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 					turnId: message.uuid,
 					result: interrupted
 						? { status: "interrupted" }
-						: message.subtype === "success"
+						: message.subtype === "success" && !message.is_error && !rejected
 							? { status: "completed" }
 							: {
 									status: "failed",
-									message: message.errors?.join("; ") || message.subtype,
+									message: failure || rejected || message.subtype,
 								},
 				});
 			}
