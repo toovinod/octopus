@@ -2579,6 +2579,8 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "log",
+ "objc2",
+ "objc2-web-kit",
  "reqwest",
  "rustls",
  "semver",

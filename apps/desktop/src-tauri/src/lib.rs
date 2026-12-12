@@ -343,6 +343,22 @@ pub fn run() {
       app.manage(QuitCheck(Mutex::new(None)));
       #[cfg(target_os = "macos")]
       app.set_menu(app_menu(app.handle())?)?;
+      let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+      #[cfg(target_os = "macos")]
+      let window = if objc2::available!(macos = 15.0) {
+        let mtm = objc2::MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
+        // SAFETY: WKWebViewConfiguration is initialized on the main thread. On macOS 15+
+        // setWritingToolsBehavior: accepts NSInteger, with -1 meaning NSWritingToolsBehaviorNone.
+        let config = unsafe {
+          let config = objc2_web_kit::WKWebViewConfiguration::new(mtm);
+          let _: () = objc2::msg_send![&*config, setWritingToolsBehavior: -1_isize];
+          config
+        };
+        window.with_webview_configuration(config)
+      } else {
+        window
+      };
+      window.build()?;
       start_daemon(app.handle().clone());
       Ok(())
     })
