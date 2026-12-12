@@ -56,6 +56,14 @@ const useShortcuts = (toggleNavigation: () => void) =>
 			const dialogOpen = document.querySelector('[role="dialog"], [role="alertdialog"]') !== null;
 			const key = shortcutKey(event, mac, dialogOpen);
 			if (key === null) return;
+			if (key === "l" && !event.shiftKey) {
+				const field = document.querySelector<HTMLTextAreaElement>("textarea[data-message-composer]");
+				if (field && !field.disabled) {
+					event.preventDefault();
+					field.focus();
+				}
+				return;
+			}
 			if (key === "b" && !event.shiftKey) {
 				event.preventDefault();
 				toggleNavigation();

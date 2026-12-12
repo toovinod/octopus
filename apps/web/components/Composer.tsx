@@ -95,7 +95,8 @@ export const Composer = memo(
 		useEffect(() => {
 			const field = textRef.current;
 			field?.setAttribute("writingsuggestions", "false");
-			field?.focus();
+			// Focusing a blank editor on mount summons the macOS writing overlay.
+			// Leave focus with navigation until the user explicitly starts editing.
 		}, []);
 
 		const addFiles = async (files: ReadonlyArray<File>) => {
@@ -197,6 +198,8 @@ export const Composer = memo(
 					)}
 					<Textarea
 						ref={textRef}
+						data-message-composer=""
+						autoComplete="off"
 						spellCheck={spellCheck}
 						autoCorrect="off"
 						autoCapitalize="off"
@@ -253,6 +256,11 @@ export const Composer = memo(
 									setDismissedAt(token.start);
 									return;
 								}
+							}
+							if (event.key === "Escape") {
+								event.preventDefault();
+								event.currentTarget.blur();
+								return;
 							}
 							if (
 								event.key === "Enter" &&
