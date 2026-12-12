@@ -7,11 +7,6 @@ import { listen } from "@tauri-apps/api/event";
 // What the desktop shell adds over a browser. In a browser during development these fall back or do nothing.
 export const isDesktop = () => isTauri();
 
-export function composerFocus(active: boolean) {
-	if (isDesktop())
-		void invoke("composer_focus", { active }).catch(() => console.warn("Could not update macOS composer focus."));
-}
-
 export const pickFolder = async (title: string) => {
 	const picked = await open({ directory: true, multiple: false, title });
 	return typeof picked === "string" ? picked : null;

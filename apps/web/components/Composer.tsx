@@ -1,5 +1,4 @@
 "use client";
-import { composerFocus } from "../lib/desktop.ts";
 import { isMac } from "../lib/shortcutKey.ts";
 import { timeFrame } from "../lib/responsiveness.ts";
 
@@ -96,11 +95,6 @@ export const Composer = memo(
 
 		// WebKit exposes even unfocused, empty text areas to Write with Siri on hover.
 		const [editing, setEditing] = useState(false);
-		useLayoutEffect(() => {
-			if (!editing || !isMac()) return;
-			composerFocus(true);
-			return () => composerFocus(false);
-		}, [editing]);
 		const idlePrompt = isMac() && !editing && draft.text === "";
 		const placeholder = busy
 			? steer
