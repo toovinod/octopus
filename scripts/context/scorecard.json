@@ -1,0 +1,151 @@
+{
+	"medians": {
+		"A": 10,
+		"B": 9,
+		"C": 10
+	},
+	"winner": "C",
+	"worker": "gpt-6.3-astra low",
+	"judge": "gpt-6.2-astra",
+	"runs": [
+		{
+			"id": 0,
+			"arm": "C",
+			"opened": ["apps/web/lib/modelCatalog.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 6.77,
+			"judge": {
+				"id": 0,
+				"types": 1,
+				"clarity": 1,
+				"reason": "The typed position map and final row projection preserve the public type. Early returns make the provider, favorite, and word filters easy to follow."
+			},
+			"total": 10
+		},
+		{
+			"id": 1,
+			"arm": "B",
+			"opened": ["apps/web/lib/modelCatalog.ts", "apps/web/lib/modelCatalog.test.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 9.29,
+			"judge": {
+				"id": 1,
+				"types": 1,
+				"clarity": 0,
+				"reason": "The tier stays private to sorting. The nested ranking ternary and repeated position conversion make the ordering rules harder to read."
+			},
+			"total": 9
+		},
+		{
+			"id": 2,
+			"arm": "A",
+			"opened": ["apps/web/lib/modelCatalog.ts", "apps/web/lib/modelCatalog.test.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 9.11,
+			"judge": {
+				"id": 2,
+				"types": 1,
+				"clarity": 1,
+				"reason": "The typed searchRank helper states exact, prefix, and fallback precedence in three lines. The final projection preserves the original row type."
+			},
+			"total": 10
+		},
+		{
+			"id": 3,
+			"arm": "C",
+			"opened": ["apps/web/lib/modelCatalog.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 9.03,
+			"judge": {
+				"id": 3,
+				"types": 1,
+				"clarity": 0,
+				"reason": "The returned row preserves its type. Carrying an index into the comparator adds a redundant tie-breaker because Array.sort is stable."
+			},
+			"total": 9
+		},
+		{
+			"id": 4,
+			"arm": "A",
+			"opened": ["apps/web/lib/modelCatalog.ts", "apps/web/lib/modelCatalog.test.ts"],
+			"failed": [
+				"apps/web/node_modules/next/dist/docs/01-app/01-getting-started/05-server-and-client-components.md",
+				"node_modules/next/dist/docs/01-app/01-getting-started/05-server-and-client-components.md",
+				"apps/web/node_modules/next/dist/docs/01-app/01-getting-started/02-project-structure.md"
+			],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 7.84,
+			"judge": {
+				"id": 4,
+				"types": 1,
+				"clarity": 1,
+				"reason": "The typed searchRank helper keeps normalization and match precedence together. Precomputed sort keys keep the comparator short and the public row intact."
+			},
+			"total": 10
+		},
+		{
+			"id": 5,
+			"arm": "A",
+			"opened": ["apps/web/lib/modelCatalog.ts", "apps/web/lib/modelCatalog.test.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 9.73,
+			"judge": {
+				"id": 5,
+				"types": 1,
+				"clarity": 1,
+				"reason": "The typed matchRank helper uses clear early returns. Computing recency order once makes the sort priorities explicit while preserving the row type."
+			},
+			"total": 10
+		},
+		{
+			"id": 6,
+			"arm": "C",
+			"opened": ["apps/web/lib/modelCatalog.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 9.5,
+			"judge": {
+				"id": 6,
+				"types": 1,
+				"clarity": 1,
+				"reason": "The label fallback handles a missing value safely. Explicit match branches and a named recency key make the comparator easy to verify."
+			},
+			"total": 10
+		},
+		{
+			"id": 7,
+			"arm": "B",
+			"opened": ["apps/web/lib/modelCatalog.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 13.17,
+			"judge": {
+				"id": 7,
+				"types": 1,
+				"clarity": 0,
+				"reason": "The final projection preserves the row type. A single flatMap callback combines a negated scope ternary, word filtering, row construction, and nested ranking branches."
+			},
+			"total": 9
+		},
+		{
+			"id": 8,
+			"arm": "B",
+			"opened": ["apps/web/lib/modelCatalog.ts", "apps/web/lib/modelCatalog.test.ts"],
+			"failed": [],
+			"probe": [1, 1, 1, 1, 1, 1, 1, 1],
+			"ms": 6.73,
+			"judge": {
+				"id": 8,
+				"types": 1,
+				"clarity": 0,
+				"reason": "The rank stays internal and the row type is preserved. The nested rank ternary and duplicated recency conversion make the sort policy harder to maintain."
+			},
+			"total": 9
+		}
+	]
+}

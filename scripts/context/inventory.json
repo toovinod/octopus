@@ -1,0 +1,194 @@
+{
+	"base": "e45c61e2ba6be69eb21cc08c52efa5c6790f64d0",
+	"legend": {
+		"R": "restatement or historical record",
+		"J": "judgment or policy",
+		"E": "mechanically checkable"
+	},
+	"files": {
+		".github/ISSUE_TEMPLATE/bug_report.yml": {
+			"bytes": 927,
+			"lines": {
+				"1-39": "J"
+			}
+		},
+		".github/ISSUE_TEMPLATE/config.yml": {
+			"bytes": 216,
+			"lines": {
+				"1-5": "J"
+			}
+		},
+		".github/ISSUE_TEMPLATE/feature_request.yml": {
+			"bytes": 415,
+			"lines": {
+				"1-17": "J"
+			}
+		},
+		".github/pull_request_template.md": {
+			"bytes": 269,
+			"lines": {
+				"1-6": "J",
+				"7-9": "E",
+				"10-10": "J"
+			}
+		},
+		"AGENTS.md": {
+			"bytes": 14834,
+			"lines": {
+				"1-8": "R",
+				"9-15": "J",
+				"16-16": "E",
+				"17-42": "R",
+				"43-43": "E",
+				"44-54": "E",
+				"55-58": "E",
+				"59-62": "J",
+				"63-66": "E",
+				"67-77": "R",
+				"78-85": "J",
+				"86-89": "E",
+				"90-99": "J",
+				"100-106": "E",
+				"107-114": "J",
+				"115-120": "E",
+				"121-122": "J",
+				"123-125": "R",
+				"126-132": "J",
+				"133-142": "E",
+				"143-143": "R",
+				"144-146": "J",
+				"147-151": "E",
+				"152-154": "R",
+				"155-156": "E",
+				"157-157": "J",
+				"158-169": "R",
+				"170-173": "J",
+				"174-177": "E",
+				"178-191": "E",
+				"192-194": "E",
+				"195-195": "J",
+				"196-196": "E",
+				"197-199": "J",
+				"200-202": "E",
+				"203-203": "J",
+				"204-204": "E",
+				"205-215": "R"
+			}
+		},
+		"CHANGELOG.md": {
+			"bytes": 14715,
+			"lines": {
+				"1-115": "R"
+			}
+		},
+		"CLAUDE.md": {
+			"bytes": 11,
+			"lines": {
+				"1-1": "R"
+			}
+		},
+		"CODE_OF_CONDUCT.md": {
+			"bytes": 629,
+			"lines": {
+				"1-9": "J"
+			}
+		},
+		"CONTRIBUTING.md": {
+			"bytes": 5930,
+			"lines": {
+				"1-12": "J",
+				"13-45": "R",
+				"46-83": "E",
+				"84-89": "J",
+				"90-105": "R",
+				"106-108": "J"
+			}
+		},
+		"README.md": {
+			"bytes": 3772,
+			"lines": {
+				"1-44": "J",
+				"45-80": "R",
+				"81-90": "J",
+				"91-101": "R"
+			}
+		},
+		"SECURITY.md": {
+			"bytes": 871,
+			"lines": {
+				"1-23": "J"
+			}
+		},
+		"apps/web/AGENTS.md": {
+			"bytes": 679,
+			"lines": {
+				"1-4": "R",
+				"5-6": "J",
+				"7-9": "R"
+			}
+		},
+		"apps/web/CLAUDE.md": {
+			"bytes": 11,
+			"lines": {
+				"1-1": "R"
+			}
+		},
+		"apps/web/README.md": {
+			"bytes": 1006,
+			"lines": {
+				"1-23": "R"
+			}
+		},
+		"docs/architecture.md": {
+			"bytes": 30024,
+			"lines": {
+				"1-36": "R",
+				"37-46": "J",
+				"47-64": "R",
+				"65-69": "J",
+				"70-112": "R",
+				"113-152": "J",
+				"153-189": "R",
+				"190-214": "J",
+				"215-227": "E",
+				"228-236": "R",
+				"237-259": "E",
+				"260-277": "J"
+			}
+		},
+		"docs/desktop-updates.md": {
+			"bytes": 1605,
+			"lines": {
+				"1-4": "R",
+				"5-7": "J",
+				"8-12": "R",
+				"13-13": "E"
+			}
+		},
+		"docs/local-tasks.md": {
+			"bytes": 6540,
+			"lines": {
+				"1-40": "R",
+				"41-72": "E",
+				"73-82": "R",
+				"83-86": "E"
+			}
+		},
+		"docs/packaging-spike.md": {
+			"bytes": 15067,
+			"lines": {
+				"1-20": "R",
+				"21-62": "E",
+				"63-196": "R",
+				"197-219": "J"
+			}
+		},
+		"audit-2026-11-26.md": {
+			"bytes": 14647,
+			"scope": "untracked user report, excluded",
+			"classification": "J"
+		}
+	},
+	"skills": [],
+	"cursorRules": []
+}

@@ -7,7 +7,7 @@
 <p align="center">
     The open-source app for running coding agents in parallel.
     <br />
-    <a href="docs/architecture.md"><strong>Learn more »</strong></a>
+    <a href="#introduction"><strong>Learn more »</strong></a>
     <br />
     <br />
     <a href="#introduction"><strong>Introduction</strong></a> ·
@@ -83,7 +83,7 @@ To work on agents, install [Claude Code](https://code.claude.com) and the [Codex
 We love our contributors! Here's how you can contribute:
 
 - [Open an issue](https://github.com/toovinod/octopus/issues) if you believe you've found a bug.
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md), the rules every change follows.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md).
 - Make a [pull request](https://github.com/toovinod/octopus/pulls) to add features, improve quality of life or fix bugs.
 
 Report security issues privately as described in [SECURITY.md](SECURITY.md).
