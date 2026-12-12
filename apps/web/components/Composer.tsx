@@ -1,4 +1,5 @@
 "use client";
+import { isMac } from "../lib/shortcutKey.ts";
 import { timeFrame } from "../lib/responsiveness.ts";
 
 import { ArrowUpIcon, ChevronDownIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
@@ -25,7 +26,7 @@ import {
 } from "../lib/store.ts";
 import { MAX_IMAGES_PER_MESSAGE, readImages } from "../lib/images.ts";
 import { addImages, type Draft, draftOf, keepDraft, withReturned } from "../lib/drafts.ts";
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useId, useRef, useState } from "react";
 import type { AgentInfo, AgentSession } from "@repo/contracts/AgentSession";
 import type { ChatState } from "../lib/chatReducer.ts";
 import { formatClockTime, formatTokens } from "../lib/format.ts";
@@ -92,12 +93,20 @@ export const Composer = memo(
 			setHighlight(0);
 		}, [token?.start, token?.query]);
 
-		useEffect(() => {
+		// WebKit exposes even unfocused, empty text areas to Write with Siri on hover.
+		const [editing, setEditing] = useState(false);
+		const idlePrompt = isMac() && !editing && draft.text === "";
+		const placeholder = busy
+			? steer
+				? "Steer the agent"
+				: "Queue a message for when the turn ends"
+			: "Ask Octopus, @mention a file, or type / for commands";
+		useLayoutEffect(() => {
+			if (idlePrompt) return;
 			const field = textRef.current;
 			field?.setAttribute("writingsuggestions", "false");
-			// Focusing a blank editor on mount summons the macOS writing overlay.
-			// Leave focus with navigation until the user explicitly starts editing.
-		}, []);
+			if (editing) field?.focus();
+		}, [editing, idlePrompt]);
 
 		const addFiles = async (files: ReadonlyArray<File>) => {
 			if (files.length === 0) return;
@@ -196,87 +205,96 @@ export const Composer = memo(
 							))}
 						</div>
 					)}
-					<Textarea
-						ref={textRef}
-						data-message-composer=""
-						autoComplete="off"
-						spellCheck={spellCheck}
-						autoCorrect="off"
-						autoCapitalize="off"
-						rows={1}
-						role="combobox"
-						aria-label="Message"
-						aria-autocomplete="list"
-						aria-expanded={suggestions.length > 0}
-						aria-controls={suggestions.length > 0 ? suggestionsId : undefined}
-						aria-activedescendant={suggestions.length > 0 ? suggestionOptionId(suggestionsId, shown) : undefined}
-						value={draft.text}
-						placeholder={
-							busy
-								? steer
-									? "Steer the agent"
-									: "Queue a message for when the turn ends"
-								: "Ask Octopus, @mention a file, or type / for commands"
-						}
-						onChange={(event) => {
-							timeFrame("Composer input");
-							// Never in a transition: a controlled field that updates late drops keys and moves the caret.
-							const text = event.target.value;
-							setDraft((current) => ({ ...current, text }));
-							const nextCaret = event.target.selectionStart;
-							setCaret(nextCaret);
-							// The dismissal lasts only while that word does, so a new one gets suggestions again.
-							setDismissedAt((current) => (tokenAt(text, nextCaret)?.start === current ? current : null));
-						}}
-						onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-						onPaste={(event) => {
-							const files = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
-							if (files.length > 0) {
-								event.preventDefault();
-								void addFiles(files);
-							}
-						}}
-						onKeyDown={(event) => {
-							if (event.nativeEvent.isComposing) return;
-							const picked = suggestions[shown];
-							if (picked !== undefined && token !== null) {
-								const move = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-								if (move !== 0) {
+					{idlePrompt ? (
+						<button
+							type="button"
+							data-start-message=""
+							aria-label="Write a message"
+							aria-keyshortcuts="Meta+L"
+							className="flex min-h-14 w-full cursor-text items-start rounded-t-2xl px-3.5 pt-3 pb-1 text-left text-sm text-muted-foreground focus-visible:ring-2"
+							onClick={() => setEditing(true)}
+						>
+							{placeholder}
+						</button>
+					) : (
+						<Textarea
+							ref={textRef}
+							onFocus={() => setEditing(true)}
+							data-message-composer=""
+							autoComplete="off"
+							spellCheck={spellCheck}
+							autoCorrect="off"
+							autoCapitalize="off"
+							rows={1}
+							role="combobox"
+							aria-label="Message"
+							aria-autocomplete="list"
+							aria-expanded={suggestions.length > 0}
+							aria-controls={suggestions.length > 0 ? suggestionsId : undefined}
+							aria-activedescendant={suggestions.length > 0 ? suggestionOptionId(suggestionsId, shown) : undefined}
+							value={draft.text}
+							placeholder={placeholder}
+							onBlur={() => setEditing(false)}
+							onChange={(event) => {
+								timeFrame("Composer input");
+								// Never in a transition: a controlled field that updates late drops keys and moves the caret.
+								const text = event.target.value;
+								setDraft((current) => ({ ...current, text }));
+								const nextCaret = event.target.selectionStart;
+								setCaret(nextCaret);
+								// The dismissal lasts only while that word does, so a new one gets suggestions again.
+								setDismissedAt((current) => (tokenAt(text, nextCaret)?.start === current ? current : null));
+							}}
+							onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+							onPaste={(event) => {
+								const files = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
+								if (files.length > 0) {
 									event.preventDefault();
-									setHighlight((shown + move + suggestions.length) % suggestions.length);
-									return;
+									void addFiles(files);
 								}
-								if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
-									event.preventDefault();
-									pick(picked);
-									return;
+							}}
+							onKeyDown={(event) => {
+								if (event.nativeEvent.isComposing) return;
+								const picked = suggestions[shown];
+								if (picked !== undefined && token !== null) {
+									const move = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+									if (move !== 0) {
+										event.preventDefault();
+										setHighlight((shown + move + suggestions.length) % suggestions.length);
+										return;
+									}
+									if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
+										event.preventDefault();
+										pick(picked);
+										return;
+									}
+									if (event.key === "Escape") {
+										event.preventDefault();
+										setDismissedAt(token.start);
+										return;
+									}
 								}
 								if (event.key === "Escape") {
 									event.preventDefault();
-									setDismissedAt(token.start);
+									event.currentTarget.blur();
 									return;
 								}
-							}
-							if (event.key === "Escape") {
-								event.preventDefault();
-								event.currentTarget.blur();
-								return;
-							}
-							if (
-								event.key === "Enter" &&
-								!event.shiftKey &&
-								(sendShortcut === "enter" || event.metaKey || event.ctrlKey)
-							) {
-								event.preventDefault();
-								send();
-							}
-							if (event.key === "Tab" && event.shiftKey && agent !== undefined) {
-								event.preventDefault();
-								void updateSessionSettings(session.id, { mode: nextMode(agent.capabilities.modes, session.mode) });
-							}
-						}}
-						className="max-h-60 min-h-14 resize-none rounded-none border-0 bg-transparent px-3.5 pt-3 pb-1 shadow-none placeholder:text-muted-foreground focus-visible:ring-0 md:text-sm dark:bg-transparent"
-					/>
+								if (
+									event.key === "Enter" &&
+									!event.shiftKey &&
+									(sendShortcut === "enter" || event.metaKey || event.ctrlKey)
+								) {
+									event.preventDefault();
+									send();
+								}
+								if (event.key === "Tab" && event.shiftKey && agent !== undefined) {
+									event.preventDefault();
+									void updateSessionSettings(session.id, { mode: nextMode(agent.capabilities.modes, session.mode) });
+								}
+							}}
+							className="max-h-60 min-h-14 resize-none rounded-none border-0 bg-transparent px-3.5 pt-3 pb-1 shadow-none placeholder:text-muted-foreground focus-visible:ring-0 md:text-sm dark:bg-transparent"
+						/>
+					)}
 					<div className="flex flex-wrap items-center gap-1 px-2 pb-2">
 						<Hint label={model?.supportsImages === false ? "This model cannot read images" : "Attach images"}>
 							<Button
