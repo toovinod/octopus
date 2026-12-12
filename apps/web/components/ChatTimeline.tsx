@@ -1,8 +1,8 @@
 "use client";
 
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useMemo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { ChatState } from "../lib/chatReducer.ts";
+import { type ChatState, timelineRows } from "../lib/chatReducer.ts";
 import { useTeam } from "./TeamActivity.tsx";
 import { loadOlderEvents, useAppState } from "../lib/store.ts";
 import { ChatItemView } from "./ChatItemView.tsx";
@@ -19,7 +19,11 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 		if ((!resolved || (origin && !task)) && settings.leadReasoning !== settings.subagentReasoning) return "hidden";
 		return task?.parentId ? settings.subagentReasoning : settings.leadReasoning;
 	});
-	const items = reasoning === "hidden" ? chat.items.filter((item) => item.kind !== "reasoning") : chat.items;
+	// TanStack invalidates all row measurements when getItemKey changes. Content deltas
+	// retain positions, so neither the key callback nor the visible row order needs to change.
+	const hideReasoning = reasoning === "hidden";
+	const { positions } = chat;
+	const rows = useMemo(() => timelineRows(positions, hideReasoning), [positions, hideReasoning]);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const atEnd = useRef(true);
 	// Where the reader was, measured from the end, and the first item then. When older items arrive above,
@@ -27,10 +31,10 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	const fromEnd = useRef(0);
 	const firstKey = useRef<string | undefined>(undefined);
 	const virtualizer = useVirtualizer({
-		count: items.length,
+		count: rows.keys.length,
 		getScrollElement: () => scrollRef.current,
 		estimateSize: () => 56,
-		getItemKey: (index) => items[index]?.key ?? index,
+		getItemKey: rows.getItemKey,
 		overscan: 6,
 		gap: 14,
 		paddingStart: 24,
@@ -41,7 +45,7 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 	useLayoutEffect(() => {
 		const element = scrollRef.current;
 		if (element === null) return;
-		const first = items[0]?.key;
+		const first = rows.keys[0];
 		if (atEnd.current) element.scrollTop = element.scrollHeight;
 		else if (first !== firstKey.current) element.scrollTop = element.scrollHeight - fromEnd.current;
 		firstKey.current = first;
@@ -63,7 +67,8 @@ export const ChatTimeline = ({ chat, footer }: { readonly chat: ChatState; reado
 		>
 			<div className="relative mx-auto w-full max-w-3xl px-6" style={{ height: virtualizer.getTotalSize() }}>
 				{virtualizer.getVirtualItems().map((row) => {
-					const item = items[row.index];
+					const index = positions[String(row.key)];
+					const item = index === undefined ? undefined : chat.items[index];
 					return item === undefined ? null : (
 						<div
 							key={row.key}

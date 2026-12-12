@@ -62,6 +62,8 @@ export interface ChatState {
 	readonly items: ReadonlyArray<ChatItem>;
 	// Item key to its position in items, so a delta updates its message without a search.
 	readonly positions: Readonly<Record<string, number>>;
+	// Keys stay valid when older pages move the active rows.
+	readonly streamingKeys: ReadonlySet<string>;
 	// The last stored event applied. Resubscribing starts after it.
 	readonly lastSequence: number;
 	// The oldest stored event loaded, or null before any. Sequences start at 0, so older pages exist while it is above 0.
@@ -76,10 +78,19 @@ export interface ChatState {
 	readonly rateLimit: RateLimit | null;
 }
 
+// Every key has a non-numeric kind prefix. Positions are inserted in timeline
+// order, including when prependEvents rebuilds the index from the oldest page.
+export function timelineRows(positions: ChatState["positions"], hideReasoning: boolean) {
+	const all = Object.keys(positions);
+	const keys = hideReasoning ? all.filter((key) => !key.startsWith("reasoning:")) : all;
+	return { keys, getItemKey: (index: number) => keys[index] ?? index };
+}
+
 export const emptyChat = (sessionId: string): ChatState => ({
 	sessionId,
 	items: [],
 	positions: {},
+	streamingKeys: new Set(),
 	lastSequence: -1,
 	firstSequence: null,
 	earlierOutcomes: {},
@@ -92,6 +103,7 @@ export const emptyChat = (sessionId: string): ChatState => ({
 // Applies a batch of events with one copy of the item list, however many events arrive.
 export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent>): ChatState => {
 	const items = state.items.slice();
+	const streamingKeys = new Set(state.streamingKeys);
 	// Copied only when a new item arrives. Most batches are deltas to a message that already has a position.
 	let positions = state.positions;
 	let ownPositions: Record<string, number> | null = null;
@@ -99,6 +111,10 @@ export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent
 		state;
 
 	const put = (item: ChatItem) => {
+		if (item.kind === "assistant" || item.kind === "reasoning") {
+			if (item.streaming) streamingKeys.add(item.key);
+			else streamingKeys.delete(item.key);
+		}
 		const at = positions[item.key];
 		if (at === undefined) {
 			ownPositions ??= { ...positions };
@@ -224,11 +240,16 @@ export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent
 				break;
 			}
 			case "turn.completed":
-				for (const [index, item] of items.entries()) {
+				for (const key of streamingKeys) {
+					const index = positions[key];
+					if (index === undefined) continue;
+					const item = items[index];
+					if (!item) continue;
 					if ((item.kind === "assistant" || item.kind === "reasoning") && item.streaming) {
 						items[index] = { ...item, streaming: false };
 					}
 				}
+				streamingKeys.clear();
 				if (event.result.status === "interrupted") {
 					put({ kind: "notice", key: `turn:${event.turnId}`, tone: "warning", text: "Interrupted" });
 				} else if (event.result.status === "failed") {
@@ -261,6 +282,7 @@ export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent
 		sessionId: state.sessionId,
 		items,
 		positions,
+		streamingKeys,
 		lastSequence,
 		firstSequence,
 		earlierOutcomes,
@@ -309,6 +331,13 @@ export const prependEvents = (state: ChatState, older: ReadonlyArray<SessionEven
 	}
 	return {
 		...state,
+		streamingKeys:
+			earlier.streamingKeys.size === 0
+				? state.streamingKeys
+				: new Set([
+						...state.streamingKeys,
+						...Array.from(earlier.streamingKeys).filter((key) => state.positions[key] === undefined),
+					]),
 		items,
 		positions,
 		firstSequence: earlier.firstSequence ?? state.firstSequence,
