@@ -186,6 +186,11 @@ export class SessionRpcs extends RpcGroup.make(
 		payload: { sessionId: Schema.String },
 		error: Schema.Union([SessionNotFoundError, DaemonInternalError]),
 	}),
+	Rpc.make("searchConversations", {
+		payload: { query: Schema.String.check(Schema.isMaxLength(160)) },
+		success: Schema.Array(Schema.Struct({ sessionId: Schema.String, sequence: Schema.Int, excerpt: Schema.String })),
+		error: DaemonInternalError,
+	}),
 	// Up to limit stored events before beforeSequence, oldest first. null reads the latest page. A chat opens on
 	// that page, subscribes after its last event, and loads older pages as the user scrolls up.
 	Rpc.make("loadSessionHistory", {

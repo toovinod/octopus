@@ -31,6 +31,8 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 				sessions.answerQuestion(sessionId, requestId, answers).pipe(orInternalError("answer the questions")),
 			interruptSession: ({ sessionId }) => sessions.interrupt(sessionId).pipe(orInternalError("stop the turn")),
 			stopSession: ({ sessionId }) => sessions.stop(sessionId).pipe(orInternalError("stop the agent")),
+			searchConversations: ({ query }) =>
+				sessions.searchConversations(query).pipe(orInternalError("search conversations")),
 			loadSessionHistory: ({ sessionId, beforeSequence, limit }) =>
 				sessions.history(sessionId, beforeSequence, limit).pipe(orInternalError("load the chat")),
 			subscribeSession: ({ sessionId, afterSequence }) =>

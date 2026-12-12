@@ -18,7 +18,8 @@ import {
 	CommandList,
 } from "@repo/ui/components/command";
 import { useTheme } from "next-themes";
-import { useMemo } from "react";
+import { callDaemon } from "../lib/daemonRuntime.ts";
+import { useMemo, useEffect, useState } from "react";
 
 interface PaletteCommand {
 	readonly id: string;
@@ -117,15 +118,50 @@ export const CommandPalette = () => {
 
 const PaletteBody = () => {
 	const commands = useCommands();
+	const [query, setQuery] = useState("");
+	const [results, setResults] = useState<readonly { sessionId: string; sequence: number; excerpt: string }[]>([]);
+	const [status, setStatus] = useState("");
+	const sessions = useAppState((s) => s.sessions);
+	const term = query.trim();
+	useEffect(() => {
+		setResults([]);
+		if (term.length < 2) {
+			setStatus("");
+			return;
+		}
+		setStatus("Searching messages…");
+		let cancelled = false;
+		const timer = setTimeout(() => {
+			void callDaemon((d) => d.searchConversations({ query: term })).then(
+				(rows) => {
+					if (cancelled) return;
+					setResults(rows);
+					setStatus("");
+				},
+				() => {
+					if (!cancelled) setStatus("Could not search messages. Try again.");
+				},
+			);
+		}, 220);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [term]);
 	const run = (command: PaletteCommand) => {
 		openDialog(null);
 		command.run();
 	};
 	return (
 		<>
-			<CommandInput placeholder="Search chats, workspaces and actions" />
+			<CommandInput
+				maxLength={160}
+				value={query}
+				onValueChange={setQuery}
+				placeholder="Search messages, threads, workspaces and actions"
+			/>
 			<CommandList>
-				<CommandEmpty>Nothing matches.</CommandEmpty>
+				<CommandEmpty>{status || "Nothing matches."}</CommandEmpty>
 				{GROUPS.map((group) => (
 					<CommandGroup key={group} heading={group}>
 						{commands
@@ -146,6 +182,30 @@ const PaletteBody = () => {
 							))}
 					</CommandGroup>
 				))}
+				{results.length > 0 && (
+					<CommandGroup heading="Messages" forceMount>
+						{results.map((hit) => {
+							const session = sessions[hit.sessionId];
+							if (!session) return null;
+							return (
+								<CommandItem
+									forceMount
+									key={hit.sessionId + ":" + hit.sequence}
+									value={`message:${hit.sessionId}:${hit.sequence}`}
+									keywords={[term]}
+									onSelect={() => {
+										openDialog(null);
+										selectSession(hit.sessionId);
+									}}
+									className="flex-col items-start gap-1"
+								>
+									<span className="max-w-full truncate text-xs text-muted-foreground">{sessionTitle(session)}</span>
+									<span className="line-clamp-3 break-words">{hit.excerpt}</span>
+								</CommandItem>
+							);
+						})}
+					</CommandGroup>
+				)}
 			</CommandList>
 		</>
 	);

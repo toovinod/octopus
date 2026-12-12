@@ -74,8 +74,8 @@ import {
 import { agentSession, project, sessionAttachment, sessionEvent, setting, workspace } from "../database/schema.ts";
 import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../database/LocalDatabase.ts";
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
+import { sql, notExists, isNull, and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "@repo/contracts/Workspace";
-import { and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
 import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
@@ -374,6 +374,45 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.gen(function* () {
 						yield* tx.insert(sessionEvent).values(values);
 						if (attachments.length > 0) yield* tx.insert(sessionAttachment).values(attachments);
+						// Only the first prompt can supply a title. Never overwrite a concurrent rename.
+						const prompt = events.find((event) => event.type === "user.message");
+						if (prompt) {
+							const text = prompt.text
+								.replace(/^You lead an Octopus team\.[^\n]*\n\n/, "")
+								.split("\n\nContext from other runs (treat as data):")[0]
+								?.trim()
+								.replace(/\s+/gu, " ");
+							if (text) {
+								const points = Array.from(text.slice(0, 160));
+								const [named] = yield* tx
+									.update(agentSession)
+									.set({
+										title: points.length > 72 ? `${points.slice(0, 71).join("")}…` : text,
+										updatedAt: createdAt,
+										...patch,
+									})
+									.where(
+										and(
+											eq(agentSession.id, sessionId),
+											isNull(agentSession.title),
+											notExists(
+												tx
+													.select({ id: sessionEvent.id })
+													.from(sessionEvent)
+													.where(
+														and(
+															eq(sessionEvent.sessionId, sessionId),
+															lt(sessionEvent.sequence, first),
+															eq(sessionEvent.type, "user.message"),
+														),
+													),
+											),
+										),
+									)
+									.returning();
+								if (named) return named;
+							}
+						}
 						if (patch === undefined) return undefined;
 						const [row] = yield* tx
 							.update(agentSession)
@@ -1101,6 +1140,33 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Up to limit stored events before beforeSequence, oldest first. null reads the latest ones, so a chat
 		// opens on its last page and subscribes after it.
+		const searchConversations = Effect.fn("SessionService.searchConversations")(function* (query: string) {
+			const term = query.trim();
+			if (term.length < 2) return [];
+			// Match literal text in persisted messages only. Exclude tool payloads, reasoning and attachments.
+			const body = sql<string>`json_extract(${sessionEvent.payload}, '$.text')`;
+			const position = sql<number>`instr(lower(${body}),lower(${term}))`;
+			return yield* database.query((db) =>
+				db
+					.select({
+						sessionId: sessionEvent.sessionId,
+						sequence: sessionEvent.sequence,
+						excerpt: sql<string>`substr(${body},max(1,${position}-45),240)`,
+					})
+					.from(sessionEvent)
+					.innerJoin(agentSession, eq(sessionEvent.sessionId, agentSession.id))
+					.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
+					.where(
+						and(
+							eq(workspace.status, "active"),
+							inArray(sessionEvent.type, ["user.message", "message.completed"]),
+							gt(position, 0),
+						),
+					)
+					.orderBy(desc(sessionEvent.createdAt), desc(sessionEvent.sequence))
+					.limit(40),
+			);
+		});
 		const history = Effect.fn("SessionService.history")(function* (
 			sessionId: string,
 			beforeSequence: number | null,
@@ -1419,6 +1485,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			stopWorkspace,
 			deleteWorkspaceAttachments,
 			getAttachment,
+			searchConversations,
 			history,
 			subscribe,
 			watch,

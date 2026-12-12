@@ -545,6 +545,13 @@ describe("SessionService", () => {
 				const empty = yield* sessions.history(session.id, null, 4);
 				yield* sessions.sendMessage(session.id, "first", [], false);
 				yield* waitForStored(session.id, 10);
+				expect((yield* sessions.list(session.workspaceId)).find((row) => row.id === session.id)?.title).toBe("first");
+				expect(yield* sessions.searchConversations("FIRST")).toEqual([
+					{ sessionId: session.id, sequence: 1, excerpt: "first" },
+				]);
+				expect((yield* sessions.searchConversations("ok")).length).toBe(7);
+				expect(yield* sessions.searchConversations("%%")).toEqual([]);
+				expect(yield* sessions.searchConversations("thread-pages")).toEqual([]);
 				const latest = yield* sessions.history(session.id, null, 4);
 				const before = yield* sessions.history(session.id, 6, 4);
 				const oldest = yield* sessions.history(session.id, 2, 4);
