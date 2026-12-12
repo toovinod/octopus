@@ -138,3 +138,67 @@ export const task = sqliteTable(
 	},
 	(table) => [index("taskWorkspace").on(table.workspaceId), index("taskStatus").on(table.status)],
 );
+
+export const taskEvent = sqliteTable(
+	"taskEvent",
+	{
+		sequence: integer().primaryKey({ autoIncrement: true }),
+		workspaceId: text()
+			.notNull()
+			.references(() => workspace.id, { onDelete: "cascade" }),
+		taskId: text().notNull(),
+		attempt: integer().notNull(),
+		kind: text().notNull(),
+		at: text().notNull(),
+		detail: text().notNull(),
+		state: text({ mode: "json" }).notNull(),
+	},
+	(table) => [
+		index("taskEventWorkspace").on(table.workspaceId, table.sequence),
+		index("taskEventLatest").on(table.taskId, table.sequence),
+	],
+);
+
+export const taskRun = sqliteTable(
+	"taskRun",
+	{
+		taskId: text()
+			.notNull()
+			.references(() => task.id, { onDelete: "cascade" }),
+		attempt: integer().notNull(),
+		sessionId: text(),
+		workspaceId: text(),
+		status: text().notNull(),
+		startedAt: text().notNull(),
+		updatedAt: text().notNull(),
+		result: text().notNull(),
+	},
+	(table) => [uniqueIndex("taskAttempt").on(table.taskId, table.attempt), index("taskSession").on(table.sessionId)],
+);
+
+export const taskEffect = sqliteTable(
+	"taskEffect",
+	{
+		id: text().primaryKey(),
+		taskId: text()
+			.notNull()
+			.references(() => task.id, { onDelete: "cascade" }),
+		attempt: integer().notNull(),
+		kind: text().notNull(),
+		sender: text(),
+		body: text().notNull(),
+		status: text().notNull(),
+		createdAt: text().notNull(),
+	},
+	(table) => [index("taskEffectPending").on(table.taskId, table.attempt, table.status)],
+);
+
+export const taskReceipt = sqliteTable("taskReceipt", {
+	id: text().primaryKey(),
+	workspaceId: text()
+		.notNull()
+		.references(() => workspace.id, { onDelete: "cascade" }),
+	fingerprint: text().notNull(),
+	response: text(),
+	createdAt: text().notNull(),
+});

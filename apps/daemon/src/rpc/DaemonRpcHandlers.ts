@@ -21,8 +21,10 @@ export const DaemonRpcHandlers = Layer.mergeAll(
 			const tasks = yield* Orchestrator;
 			return TaskRpcs.of({
 				createTask: (input) => tasks.create(input),
+				taskDiagnostics: ({ id, before }) => tasks.diagnostics(id, before),
+				watchTasks: ({ workspaceId }) => tasks.watch(workspaceId),
 				listTasks: ({ workspaceId }) => tasks.list(workspaceId),
-				controlTask: ({ id, action, text }) => tasks.control(id, action, text),
+				controlTask: ({ id, action, text, requestId }) => tasks.control(id, action, text, requestId),
 			});
 		}),
 	),

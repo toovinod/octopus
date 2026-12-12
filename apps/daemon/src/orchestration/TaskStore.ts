@@ -1,17 +1,24 @@
-import { Task, TaskError, type TaskInput } from "@repo/contracts/TaskRpcs";
+import { Task, TaskError, type TaskInput, type TaskEvent, type TaskUpdate } from "@repo/contracts/TaskRpcs";
+import { task, taskEvent, taskRun, taskEffect, taskReceipt } from "../database/schema.ts";
+import { eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
+import { Effect, Schema, Stream, PubSub } from "effect";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
-import { task } from "../database/schema.ts";
-import { eq, inArray } from "drizzle-orm";
-import { Effect, Schema } from "effect";
 
 export const rejectTask = (message: string) => new TaskError({ message });
 const decode = Schema.decodeUnknownEffect(Task);
+type Delivery = typeof taskEffect.$inferInsert;
+type Change = { state: Task; kind: string; detail?: string; insert?: boolean };
+export type Receipt = { id: string; fingerprint: string; response: string };
 export const makeTaskStore = Effect.gen(function* () {
 	const database = yield* LocalDatabase;
 	const ids = yield* Effect.context<SecureRandom.SecureRandom>();
+	const id = newId.pipe(Effect.provide(ids));
+	// A signal only invalidates the cursor. A slow client catches up from the journal.
+	const changed = yield* PubSub.sliding<void>(1);
+	const invalidate = PubSub.publish(changed, undefined);
 	const read = Effect.fnUntraced(function* (condition: ReturnType<typeof eq>) {
 		const rows = yield* database.query((db) =>
 			db.select({ state: task.state }).from(task).where(condition).orderBy(task.id),
@@ -24,10 +31,87 @@ export const makeTaskStore = Effect.gen(function* () {
 		return found;
 	});
 	const list = (workspaceId: string) => read(eq(task.workspaceId, workspaceId));
+	const children = (parentId: string) => read(sql`json_extract(${task.state}, '$.parentId') = ${parentId}`);
+	const commit = Effect.fn("TaskStore.commit")(function* (
+		changes: readonly Change[],
+		deliveries: readonly Delivery[] = [],
+		receipt?: Receipt,
+	) {
+		const first = changes[0];
+		if (!first) return;
+		yield* database.query((db) =>
+			db.transaction((tx) =>
+				Effect.gen(function* () {
+					for (const { state, kind, detail = "", insert } of changes) {
+						const { workspaceId, attempt, status, updatedAt, sessionId, result } = state;
+						if (insert) yield* tx.insert(task).values({ id: state.id, workspaceId, status, state });
+						else {
+							const rows = yield* tx
+								.update(task)
+								.set({ state, status })
+								.where(eq(task.id, state.id))
+								.returning({ id: task.id });
+							if (!rows.length) continue;
+						}
+						yield* tx.insert(taskEvent).values({
+							workspaceId,
+							taskId: state.id,
+							state,
+							attempt,
+							kind,
+							at: updatedAt,
+							detail: detail.slice(0, 512),
+						});
+						if (attempt > 0 && status !== "queued" && status !== "blocked") {
+							const run = { sessionId, workspaceId: state.executionWorkspaceId, status, result, updatedAt };
+							yield* tx
+								.insert(taskRun)
+								.values({ ...run, taskId: state.id, attempt, startedAt: updatedAt })
+								.onConflictDoUpdate({ target: [taskRun.taskId, taskRun.attempt], set: run });
+						}
+						if (["completed", "interrupted", "failed", "cancelled"].includes(status)) {
+							yield* tx
+								.update(taskEffect)
+								.set({ status: "closed" })
+								.where(
+									and(
+										eq(taskEffect.taskId, state.id),
+										eq(taskEffect.attempt, attempt),
+										inArray(taskEffect.status, ["pending", "dispatching"]),
+									),
+								);
+						}
+					}
+					if (deliveries.length) yield* tx.insert(taskEffect).values([...deliveries]);
+					if (receipt)
+						yield* tx
+							.insert(taskReceipt)
+							.values({ ...receipt, workspaceId: first.state.workspaceId, createdAt: first.state.updatedAt });
+				}),
+			),
+		);
+		yield* invalidate;
+	}, Effect.uninterruptible);
+	const receipt = Effect.fnUntraced(function* (key: string, fingerprint: string) {
+		const [row] = yield* database.query((db) => db.select().from(taskReceipt).where(eq(taskReceipt.id, key)));
+		if (!row) return null;
+		if (row.fingerprint !== fingerprint) return yield* rejectTask("Request ID already used for a different command.");
+		if (row.response === null)
+			return yield* rejectTask("Previous command outcome uncertain. Inspect the task before retrying.");
+		if (row.response.startsWith("!rejected:")) return yield* rejectTask(row.response.slice(10));
+		return row.response;
+	});
+	const reserve = Effect.fnUntraced(function* (workspaceId: string, id: string, fingerprint: string) {
+		const createdAt = yield* nowIso;
+		yield* database.query((db) => db.insert(taskReceipt).values({ workspaceId, id, fingerprint, createdAt }));
+	});
+	const respond = (id: string, response: string) =>
+		database.query((db) => db.update(taskReceipt).set({ response }).where(eq(taskReceipt.id, id)));
 	const create = Effect.fn("TaskStore.create")(function* (
-		input: TaskInput,
+		input: TaskInput & { sourceTaskId?: string; delegatedBySessionId?: string },
 		executionWorkspaceId: string | null = null,
 		messages: readonly string[] = [],
+		command?: Omit<Receipt, "response">,
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
 			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
@@ -50,88 +134,150 @@ export const makeTaskStore = Effect.gen(function* () {
 			attempt: 0,
 			updatedAt: yield* nowIso,
 		};
-		yield* database.query((db) =>
-			db.insert(task).values({ id: state.id, workspaceId: state.workspaceId, status: state.status, state }),
+		yield* commit(
+			[{ state, insert: true, kind: "queued", detail: state.prompt.slice(0, 120) }],
+			[],
+			command ? { ...command, response: state.id } : undefined,
 		);
 		return state;
 	});
-	const save = Effect.fnUntraced(function* (current: Task, patch: Partial<Task>) {
-		const state = { ...current, ...patch, updatedAt: yield* nowIso };
-		const updated = yield* database.query((db) =>
-			db.update(task).set({ state, status: state.status }).where(eq(task.id, state.id)).returning({ id: task.id }),
-		);
-		if (!updated.length) return yield* rejectTask("Task was removed.");
-		return state;
-	});
-	// Commit the result, parent notification and any delegated work together.
-	const settle = Effect.fn("TaskStore.settle")(function* (
-		finished: Task,
-		parent: Task | undefined,
-		workers: readonly string[],
+	const save = Effect.fnUntraced(function* (
+		current: Task,
+		patch: Partial<Task>,
+		kind?: string,
+		detail?: string,
+		deliveries: readonly Delivery[] = [],
+		receipt?: Receipt,
 	) {
-		const updatedAt = yield* nowIso;
-		const children: Task[] = [];
-		if (finished.team && workers.length) {
-			const child = Effect.fnUntraced(function* (
-				agent: TaskInput["agent"],
-				model: string,
-				prompt: string,
-				dependsOn: readonly string[],
-			) {
-				return {
-					agent,
-					model,
-					prompt,
-					dependsOn,
-					id: yield* newId.pipe(Effect.provide(ids)),
-					workspaceId: finished.workspaceId,
-					parentId: finished.id,
-					isolated: true,
-					checkpoint: null,
-					sessionId: null,
-					executionWorkspaceId: null,
-					status: "queued",
-					attempt: 0,
-					result: "",
-					messages: [],
-					updatedAt,
-				} satisfies Task;
-			});
-			for (const prompt of workers) children.push(yield* child(finished.team.agent, finished.team.model, prompt, []));
-			children.push(
-				yield* child(
-					finished.agent,
-					finished.model,
-					"Summarize the worker results for this objective. Report unresolved issues. Do not edit files or merge.\n" +
-						finished.prompt,
-					children.map((item) => item.id),
-				),
-			);
-		}
-		yield* database.query((db) =>
-			db.transaction((tx) =>
-				Effect.gen(function* () {
-					for (const state of parent ? [finished, parent] : [finished])
-						yield* tx.update(task).set({ state, status: state.status }).where(eq(task.id, state.id));
-					if (children.length)
-						yield* tx.insert(task).values(
-							children.map((state) => ({
-								id: state.id,
-								workspaceId: state.workspaceId,
-								status: state.status,
-								state,
-							})),
-						);
-				}),
-			),
-		);
+		const state = { ...current, ...patch, updatedAt: yield* nowIso };
+		yield* commit([{ state, kind: kind ?? patch.status ?? "updated", detail: detail ?? "" }], deliveries, receipt);
+		return state;
 	});
+	const diagnostics = Effect.fn("TaskStore.diagnostics")(function* (id: string, before: number | null) {
+		yield* get(id);
+		const runs = yield* database.query((db) =>
+			db
+				.select()
+				.from(taskRun)
+				.where(and(eq(taskRun.taskId, id), before === null ? undefined : lt(taskRun.attempt, before)))
+				.orderBy(desc(taskRun.attempt))
+				.limit(10),
+		);
+		const { attempt, kind, status } = taskEffect;
+		const dispatches = yield* database.query((db) =>
+			db
+				.select({ attempt, kind, status, count: count() })
+				.from(taskEffect)
+				.where(
+					and(
+						eq(taskEffect.taskId, id),
+						inArray(
+							attempt,
+							runs.map((run) => run.attempt),
+						),
+					),
+				)
+				.groupBy(attempt, kind, status),
+		);
+		return { runs, dispatches };
+	});
+	const pendingFor = (taskId: string, attempt: number) =>
+		database.query((db) =>
+			db
+				.select()
+				.from(taskEffect)
+				.where(
+					and(
+						eq(taskEffect.taskId, taskId),
+						eq(taskEffect.attempt, attempt),
+						inArray(taskEffect.status, ["pending", "dispatching"]),
+					),
+				)
+				.orderBy(taskEffect.createdAt, taskEffect.id),
+		);
+	const mark = (ids: readonly string[], status: string) =>
+		database.query((db) =>
+			db
+				.update(taskEffect)
+				.set({ status })
+				.where(inArray(taskEffect.id, [...ids])),
+		);
+	const watch = (workspaceId: string) =>
+		Stream.unwrap(
+			Effect.gen(function* () {
+				const subscription = yield* PubSub.subscribe(changed);
+				let cursor = 0;
+				const page = Effect.fnUntraced(function* (snapshot: boolean) {
+					const rows = yield* database.query((db) =>
+						db
+							.select({
+								sequence: taskEvent.sequence,
+								taskId: taskEvent.taskId,
+								attempt: taskEvent.attempt,
+								kind: taskEvent.kind,
+								at: taskEvent.at,
+								detail: taskEvent.detail,
+							})
+							.from(taskEvent)
+							.where(and(eq(taskEvent.workspaceId, workspaceId), gt(taskEvent.sequence, cursor)))
+							.orderBy(desc(taskEvent.sequence))
+							.limit(201),
+					);
+					const reset = snapshot || rows.length > 200;
+					const events: TaskEvent[] = rows
+						.slice(0, 200)
+						.reverse()
+						.map(({ sequence, ...row }) => ({ ...row, id: String(sequence) }));
+					cursor = rows[0]?.sequence ?? cursor;
+					const tasks = reset
+						? yield* list(workspaceId)
+						: yield* read(inArray(task.id, [...new Set(events.map((row) => row.taskId))]));
+					return { tasks, events, snapshot: reset } satisfies TaskUpdate;
+				});
+				return Stream.concat(
+					Stream.fromEffect(page(true)),
+					Stream.fromSubscription(subscription).pipe(
+						Stream.mapEffect(() => page(false)),
+						Stream.filter((update) => update.events.length > 0),
+					),
+				);
+			}),
+		);
+	// Import pre-journal tasks once. Restore only a missing or divergent projection.
+	const recover = database.query((db) =>
+		db.transaction((tx) =>
+			Effect.gen(function* () {
+				yield* tx.run(sql`insert into taskEvent (workspaceId,taskId,attempt,kind,at,detail,state)
+ select workspaceId,id,json_extract(state,'$.attempt'),'imported',json_extract(state,'$.updatedAt'),'',state from task
+ where not exists(select 1 from taskEvent where taskId=task.id)`);
+				yield* tx.run(sql`insert into task (id,workspaceId,status,state)
+ select taskId,workspaceId,json_extract(state,'$.status'),state from taskEvent where sequence in (select max(sequence) from taskEvent group by taskId)
+ on conflict(id) do update set status=excluded.status,state=excluded.state where task.state<>excluded.state or task.status<>excluded.status`);
+				yield* tx.run(sql`insert into taskRun (taskId,attempt,sessionId,workspaceId,status,startedAt,updatedAt,result)
+ select taskId,attempt,json_extract(state,'$.sessionId'),json_extract(state,'$.executionWorkspaceId'),json_extract(state,'$.status'),firstAt,at,json_extract(state,'$.result') from taskEvent join (select min(at) firstAt,max(sequence) lastSeq from taskEvent where attempt>0 and json_extract(state,'$.status') not in ('queued','blocked') group by taskId,attempt) on sequence=lastSeq where true on conflict(taskId,attempt) do update set sessionId=excluded.sessionId,workspaceId=excluded.workspaceId,status=excluded.status,startedAt=excluded.startedAt,updatedAt=excluded.updatedAt,result=excluded.result where taskRun.updatedAt<>excluded.updatedAt or taskRun.status<>excluded.status or taskRun.result<>excluded.result`);
+			}),
+		),
+	);
 	return {
 		create,
-		settle,
 		get,
 		list,
+		children,
+		commit,
 		save,
+		watch,
+		recover,
+		receipt,
+		reserve,
+		respond,
+		id,
+		pendingFor,
+		diagnostics,
+		mark,
+		activeBySession: (sessionId: string) =>
+			read(
+				sql`${task.status} in ('starting','running','awaitingApproval') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,
+			).pipe(Effect.map((rows) => rows[0])),
 		active: read(inArray(task.status, ["starting", "running", "awaitingApproval"])),
 		pending: read(inArray(task.status, ["queued", "blocked"])),
 	};
