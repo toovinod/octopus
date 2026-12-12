@@ -66,6 +66,23 @@ describe("followTerminal", () => {
 		expect(view.text()).toBe("$ \r\n\x1b[2m[Disconnected. Reconnecting]\x1b[0m\r\n");
 	});
 
+	test("backs off across repeated drops without output and resets after data", () => {
+		const daemon = fakeDaemon();
+		const stop = followTerminal(daemon.attach, fakeScreen().screen);
+		const drop = { _tag: "RpcClientError", reason: { _tag: "SocketCloseError" } };
+		for (let step = 0; step < 4; step++) {
+			daemon.attaches[step]?.onEnd?.(drop);
+			jest.advanceTimersByTime(250 * 2 ** step - 1);
+			expect(daemon.attaches).toHaveLength(step + 1);
+			jest.advanceTimersByTime(250 * 2 ** step + 1);
+			expect(daemon.attaches).toHaveLength(step + 2);
+		}
+		daemon.attaches[4]?.onItem({ type: "data", data: "ready" });
+		daemon.attaches[4]?.onEnd?.(drop);
+		jest.advanceTimersByTime(500);
+		expect(daemon.attaches).toHaveLength(6);
+		stop();
+	});
 	test("says the shell exited and does not reattach", () => {
 		const daemon = fakeDaemon();
 		const view = fakeScreen();

@@ -17,7 +17,7 @@ export const followTerminal = (
 	screen: TerminalScreen,
 ): (() => void) => {
 	let replayed = false;
-	// Retries run every second while the daemon is away, so the screen says it once until output flows again.
+	// Retries back off while the daemon is away, so the screen says it once until output flows again.
 	let reconnecting = false;
 	return followReattaching(attach, {
 		onItem: (output) => {

@@ -1,4 +1,4 @@
-import { bootErrorMessage, errorMessage } from "./errorMessage.ts";
+import { bootErrorMessage, errorMessage, isConnectionDrop } from "./errorMessage.ts";
 import { describe, expect, test } from "bun:test";
 
 const generic = "Something went wrong. Try again.";
@@ -36,4 +36,11 @@ describe("bootErrorMessage", () => {
 			"The agent is busy. Try again.",
 		);
 	});
+});
+
+test("a protocol decode failure is permanent", () => {
+	const error = { _tag: "RpcClientError", reason: { _tag: "RpcClientDefect" }, message: "bad frame" };
+	expect(isConnectionDrop(error)).toBe(false);
+	expect(bootErrorMessage(error)).toBe(generic);
+	expect(errorMessage({ _tag: "ParseError", message: "raw" })).toBe(generic);
 });
