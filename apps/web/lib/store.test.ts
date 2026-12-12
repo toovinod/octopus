@@ -520,3 +520,20 @@ describe("watching sign-ins", () => {
 		shown.mockRestore();
 	});
 });
+
+test("task navigation discovers new isolated sessions and opens the approval chat", async () => {
+	await boot();
+	const isolated = { ...workspace, id: "isolated" };
+	const listing = spyOn(daemon, "listWorkspaces").mockReturnValue([workspace, isolated]);
+	try {
+		sessionLists.push([{ ...session, id: "child", workspaceId: isolated.id, status: "awaitingApproval" }]);
+		const { openTaskSession } = await import("./store.ts");
+		await openTaskSession(workspace.id, isolated.id, "child");
+		expect(getState().selectedWorkspaceId).toBe(isolated.id);
+		expect(getState().selectedSessionId).toBe("child");
+		expect(getState().sessions.child?.status).toBe("awaitingApproval");
+		expect(getState().sessions.s).toBeDefined();
+	} finally {
+		listing.mockRestore();
+	}
+});

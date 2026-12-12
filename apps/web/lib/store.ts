@@ -26,7 +26,7 @@ import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
 import { Redacted } from "effect";
 
-export type PanelTab = "diff" | "files" | "terminal" | "run" | "pr";
+export type PanelTab = "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
 
 export type DialogState =
 	| { readonly kind: "palette" }
@@ -576,6 +576,25 @@ export const selectSession = (sessionId: string) => {
 	});
 	rememberWorkspace(session.workspaceId);
 	if (state.chat?.sessionId !== sessionId) void openChat(sessionId);
+};
+
+// Task sessions and isolated workspaces can be created outside this window.
+export const openTaskSession = async (sourceId: string, workspaceId: string, sessionId: string | null) => {
+	const source = state.workspaces[sourceId];
+	if (!source) throw new Error("Task workspace unavailable.");
+	const selection = currentSelection();
+	const workspaces = await callDaemon((d) => d.listWorkspaces({ projectId: source.projectId }));
+	const workspace = workspaces.find((w) => w.id === workspaceId && w.status === "active");
+	if (!workspace) throw new Error("Execution workspace unavailable.");
+	const sessions = await callDaemon((d) => d.listSessions({ workspaceId }));
+	if (sessionId && !sessions.some((s) => s.id === sessionId)) throw new Error("Task session unavailable.");
+	if (selection !== currentSelection()) return;
+	setState((current) => ({
+		workspaces: { ...current.workspaces, [workspaceId]: workspace },
+		sessions: { ...current.sessions, ...byId(sessions) },
+	}));
+	if (sessionId) selectSession(sessionId);
+	else selectWorkspace(workspaceId);
 };
 
 const defaultChoice = () => {
