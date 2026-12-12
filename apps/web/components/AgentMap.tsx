@@ -153,7 +153,7 @@ function Parallel({
 						{span ? (
 							<span
 								className="relative h-5 rounded bg-muted"
-								title={new Date(span.start).toLocaleString() + " – " + new Date(span.end).toLocaleString()}
+								title={`${new Date(span.start).toLocaleString()} – ${new Date(span.end).toLocaleString()}`}
 							>
 								<span
 									className="absolute inset-y-1 min-w-1 rounded bg-primary"

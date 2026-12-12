@@ -133,7 +133,7 @@ export const ChatView = ({
 					className="flex min-h-0 flex-1 flex-col"
 				>
 					{/* Keyed so each chat gets its own timeline (scroll position, measurements, stick-to-end) and composer. */}
-					<TeamActivity key={session.id + "-team"} />
+					<TeamActivity key={`${session.id}-team`} />
 					<OpenChat key={session.id} session={session} workspacePath={workspace.path} />
 				</div>
 			)}

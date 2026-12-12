@@ -120,7 +120,7 @@ const FolderList = ({
 					>
 						Root
 					</button>
-					{folder &&
+					{folder !== "" &&
 						folder.split("/").map((part, index, parts) => {
 							const path = parts.slice(0, index + 1).join("/");
 							return (

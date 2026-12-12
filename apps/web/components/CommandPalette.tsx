@@ -190,7 +190,7 @@ const PaletteBody = () => {
 							return (
 								<CommandItem
 									forceMount
-									key={hit.sessionId + ":" + hit.sequence}
+									key={`${hit.sessionId}:${hit.sequence}`}
 									value={`message:${hit.sessionId}:${hit.sequence}`}
 									keywords={[term]}
 									onSelect={() => {

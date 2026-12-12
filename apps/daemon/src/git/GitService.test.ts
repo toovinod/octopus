@@ -917,7 +917,7 @@ test("index operations preserve partial work, literal names and unrelated files"
 			});
 			expect(yield* Effect.isFailure(git.setFileStaged(id, ".", true))).toBe(true);
 			yield* git.commit(id, "index only", null, true);
-			expect(yield* runGit(path, ["show", "HEAD:" + name])).toBe("one");
+			expect(yield* runGit(path, ["show", `HEAD:${name}`])).toBe("one");
 			expect(yield* fs.readFileString(join(path, name))).toBe("two\n");
 			expect(yield* runGit(path, ["status", "--porcelain"])).toContain("?? abc.txt");
 			yield* git.setFileStaged(id, name, true);
