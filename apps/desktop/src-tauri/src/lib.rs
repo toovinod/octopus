@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod composer;
 mod updates;
 use std::{
   io::Read,
@@ -413,6 +415,10 @@ pub fn run() {
       }
     })
     .setup(|app| {
+      #[cfg(target_os = "macos")]
+      if objc2::available!(macos = 27.0) && !objc2::available!(macos = 28.0) {
+        composer::install();
+      }
       let (status, _) = watch::channel(DaemonStatus::Starting);
       app.manage(Daemon {
         status,
