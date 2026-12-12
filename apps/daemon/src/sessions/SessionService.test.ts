@@ -14,6 +14,7 @@ import {
 	FileSystem,
 	Layer,
 	Logger,
+	Option,
 	Queue,
 	Redacted,
 	Schedule,
@@ -2010,25 +2011,106 @@ describe("SessionService", () => {
 		expect(agents[0]?.availability).toEqual({ status: "notInstalled" });
 	});
 
-	test("lists both agents when the keychain cannot be read", async () => {
+	test("only a launch in key mode reads the keychain and a denial never falls back to subscription", async () => {
+		let reads = 0;
 		const brokenKeychain = Layer.succeed(
 			CredentialStore,
 			CredentialStore.of({
-				get: () => Effect.fail(new CredentialStoreError({ cause: "locked" })),
+				get: () =>
+					Effect.suspend(() => {
+						reads++;
+						return Effect.fail(new CredentialStoreError({ cause: "locked" }));
+					}),
 				set: () => Effect.void,
 				remove: () => Effect.void,
 			}),
 		);
-		const agents = await runInTempDir((tempDir) =>
+		await runInTempDir((tempDir) =>
 			withServices(
 				join(tempDir, "data"),
 				Layer.merge(testAgentServices(), brokenKeychain),
-			)(Effect.flatMap(SessionService, (sessions) => sessions.listAgents)),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					yield* sessions.listAgents;
+					yield* sessions.setAuthMode("codex", "subscription");
+					yield* sessions.setAuthMode("claude", "apiKey");
+					const session = yield* addSession(tempDir, "claude");
+					yield* sessions.listAgents;
+					expect(reads).toBe(0);
+					const error = yield* Effect.flip(sessions.sendMessage(session.id, "hi", [], false));
+					expect(error).toMatchObject({ _tag: "AgentUnavailableError", availability: { status: "unknown" } });
+					expect((yield* sessions.listAgents)[0]).toMatchObject({
+						authMode: "apiKey",
+						availability: { status: "unknown" },
+					});
+					expect(reads).toBe(1);
+				}),
+			),
 		);
-		expect(agents.map((agent) => [agent.kind, agent.availability.status])).toEqual([
-			["claude", "unknown"],
-			["codex", "unknown"],
-		]);
+	});
+
+	test("saved key metadata survives restart and an explicit subscription never reads that key", async () => {
+		await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const data = join(tempDir, "data");
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						yield* sessions.setAuthMode("codex", "apiKey");
+						yield* sessions.setApiKey("codex", Redacted.make("saved"));
+					}),
+				);
+				let reads = 0;
+				const keychain = Layer.succeed(
+					CredentialStore,
+					CredentialStore.of({
+						get: () =>
+							Effect.sync(() => {
+								reads++;
+								return Option.none();
+							}),
+						set: () => Effect.void,
+						remove: () => Effect.void,
+					}),
+				);
+				yield* withServices(
+					data,
+					Layer.merge(testAgentServices(), keychain),
+				)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						expect((yield* sessions.listAgents)[1]).toMatchObject({
+							authMode: "apiKey",
+							availability: { status: "ready" },
+						});
+						yield* sessions.setAuthMode("codex", "subscription");
+						const session = yield* addSession(tempDir);
+						yield* sessions.sendMessage(session.id, "hi", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						expect(reads).toBe(0);
+					}),
+				);
+			}),
+		);
+	});
+
+	test("legacy sessions keep API key mode without an explicit setting or key metadata", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const database = yield* LocalDatabase;
+				const session = yield* addSession(tempDir);
+				yield* database.query((db) =>
+					db.update(agentSession).set({ authMode: "apiKey" }).where(eq(agentSession.id, session.id)),
+				);
+				expect((yield* sessions.listAgents)[1]?.authMode).toBe("apiKey");
+				const missing = yield* Effect.flip(sessions.sendMessage(session.id, "hi", [], false));
+				expect(missing).toMatchObject({ availability: { status: "needsApiKey" } });
+				yield* sessions.setAuthMode("codex", "subscription");
+				expect((yield* sessions.listAgents)[1]?.authMode).toBe("subscription");
+			}),
+		);
 	});
 
 	test("an agent that never answers its probe is reported, not waited on", async () => {
@@ -2072,7 +2154,31 @@ describe("SessionService", () => {
 		expect(calls).toBe(1);
 	});
 
-	test("the sign-in check and the model list run with the auth a session would get", async () => {
+	test("subscription authentication failures do not mask API key availability", async () => {
+		const denied = () => Effect.fail(new AgentAuthError({ agent: "codex", cause: "not signed in" }));
+		const codex: AgentAdapter = { ...makeReplayAdapter(commandWithApproval), checkAuth: denied, listModels: denied };
+		await runInTempDir((dir) =>
+			withServices(
+				join(dir, "data"),
+				testAgentServices({ claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }), codex }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const availability = Effect.map(
+						sessions.listAgents,
+						(rows) => rows.find((row) => row.kind === "codex")?.availability.status,
+					);
+					yield* sessions.setAuthMode("codex", "apiKey");
+					expect(yield* availability).toBe("needsApiKey");
+					yield* sessions.setApiKey("codex", Redacted.make("example"));
+					expect(yield* availability).toBe("ready");
+					yield* sessions.setAuthMode("codex", "subscription");
+					expect(yield* availability).toBe("loggedOut");
+				}),
+			),
+		);
+	});
+	test("discovery never injects an API key into CLI probes", async () => {
 		const replay = makeReplayAdapter(commandWithApproval);
 		const seen: Array<[string, string]> = [];
 		const record = (probe: string, auth: AgentAuth) =>
@@ -2103,8 +2209,8 @@ describe("SessionService", () => {
 			// API key mode without a stored key probes with none, so it only finds a missing or broken CLI.
 			["checkAuth", "subscription"],
 			["listModels", "subscription"],
-			["checkAuth", "sk-test"],
-			["listModels", "sk-test"],
+			["checkAuth", "subscription"],
+			["listModels", "subscription"],
 		]);
 	});
 

@@ -56,17 +56,19 @@ describe("CredentialStore", () => {
 		expect(keychain.reads()).toBe(1);
 	});
 
-	test("a denied read is tried again next time", async () => {
+	test("a denied read stays denied until an explicit save", async () => {
 		const keychain = fakeKeychain({ claude: "sk-ant-1" });
 		const result = await run(keychain, (store) =>
 			Effect.gen(function* () {
 				keychain.lock(true);
 				const denied = yield* Effect.flip(store.get("claude"));
 				keychain.lock(false);
-				return { denied: denied._tag, key: reveal(yield* store.get("claude")) };
+				const repeated = yield* Effect.flip(store.get("claude"));
+				yield* store.set("claude", Redacted.make("replacement"));
+				return { denied: denied._tag, repeated: repeated._tag, key: reveal(yield* store.get("claude")) };
 			}),
 		);
-		expect(result).toEqual({ denied: "CredentialStoreError", key: "sk-ant-1" });
-		expect(keychain.reads()).toBe(2);
+		expect(result).toEqual({ denied: "CredentialStoreError", repeated: "CredentialStoreError", key: "replacement" });
+		expect(keychain.reads()).toBe(1);
 	});
 });

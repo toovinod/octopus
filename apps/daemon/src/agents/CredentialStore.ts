@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Redacted, Schema, SynchronizedRef } from "effect";
+import { Context, Effect, Layer, Option, Redacted, Result, Schema, SynchronizedRef } from "effect";
 import type { AgentKind } from "@repo/contracts/AgentSession";
 
 export class CredentialStoreError extends Schema.TaggedError<CredentialStoreError>()("CredentialStoreError", {
@@ -18,9 +18,9 @@ type ApiKey = Option.Option<Redacted.Redacted<string>>;
 export const makeCredentialStore = Effect.fnUntraced(function* (secrets: KeychainSecrets) {
 	const keychain = <A>(run: () => Promise<A>) =>
 		Effect.tryPromise({ try: run, catch: (cause) => new CredentialStoreError({ cause }) });
-	const known = yield* SynchronizedRef.make(new Map<AgentKind, ApiKey>());
+	const known = yield* SynchronizedRef.make(new Map<AgentKind, Result.Result<ApiKey, CredentialStoreError>>());
 	const remember = (agent: AgentKind, apiKey: ApiKey) =>
-		SynchronizedRef.update(known, (current) => new Map(current).set(agent, apiKey));
+		SynchronizedRef.update(known, (current) => new Map(current).set(agent, Result.succeed(apiKey)));
 
 	return CredentialStore.of({
 		get: (agent) =>
@@ -28,12 +28,12 @@ export const makeCredentialStore = Effect.fnUntraced(function* (secrets: Keychai
 				const cached = current.get(agent);
 				if (cached !== undefined) return Effect.succeed([cached, current] as const);
 				return keychain(() => secrets.get({ service: KEYCHAIN_SERVICE, name: agent })).pipe(
-					Effect.map((value) => {
-						const apiKey = Option.map(Option.fromNullishOr(value), Redacted.make);
-						return [apiKey, new Map(current).set(agent, apiKey)] as const;
-					}),
+					Effect.map((value) => Option.map(Option.fromNullishOr(value), Redacted.make)),
+					// A denial is sticky until restart or an explicit save/remove. Never treat it as a missing key.
+					Effect.result,
+					Effect.map((result) => [result, new Map(current).set(agent, result)] as const),
 				);
-			}),
+			}).pipe(Effect.flatMap(Effect.fromResult)),
 		set: (agent, apiKey) =>
 			keychain(() => secrets.set({ service: KEYCHAIN_SERVICE, name: agent, value: Redacted.value(apiKey) })).pipe(
 				Effect.andThen(remember(agent, Option.some(apiKey))),
