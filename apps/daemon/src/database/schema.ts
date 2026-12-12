@@ -136,7 +136,14 @@ export const task = sqliteTable(
 		status: text().notNull(),
 		state: text({ mode: "json" }).notNull(),
 	},
-	(table) => [index("taskWorkspace").on(table.workspaceId), index("taskStatus").on(table.status)],
+	(table) => [
+		index("taskWorkspace").on(table.workspaceId),
+		index("taskStatus").on(table.status),
+		index("taskParentLookup").on(sql`json_extract(${table.state}, '$.parentId')`, table.id),
+		index("taskActiveSessionLookup")
+			.on(sql`json_extract(${table.state}, '$.sessionId')`)
+			.where(sql`${table.status} in ('starting','running','awaitingApproval')`),
+	],
 );
 
 export const taskEvent = sqliteTable(
