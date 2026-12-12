@@ -186,7 +186,8 @@ async fn daemon_connection(daemon: State<'_, Daemon>) -> Result<DaemonConnection
 async fn restart_daemon(app: tauri::AppHandle, daemon: State<'_, Daemon>) -> Result<DaemonConnection, String> {
   if daemon.status.send_if_modified(DaemonStatus::begin_restart) {
     drop(take_daemon_child(&app));
-    start_daemon(app.clone(), login_shell_env);
+    let handle = app.clone();
+    start_daemon(app.clone(), move || resolve_environment(&handle));
   }
   wait_for_connection(&daemon).await
 }
@@ -245,6 +246,47 @@ fn parse_login_env(output: &[u8]) -> Vec<(String, String)> {
     .filter(|(name, _)| !name.is_empty() && !SHELL_SESSION_VARIABLES.contains(name))
     .map(|(name, value)| (name.to_string(), value.to_string()))
     .collect()
+}
+
+const INHERIT_MARKER: &str = "inherit-launch-environment";
+
+fn inherited(config: &std::path::Path) -> bool {
+  config.join(INHERIT_MARKER).is_file()
+}
+
+fn set_inherited(config: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+  let marker = config.join(INHERIT_MARKER);
+  if enabled {
+    std::fs::create_dir_all(config)?;
+    match std::fs::File::create_new(marker) {
+      Ok(_) => Ok(()),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && inherited(config) => Ok(()),
+      Err(e) => Err(e),
+    }
+  } else {
+    match std::fs::remove_file(marker) {
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+      result => result,
+    }
+  }
+}
+
+#[tauri::command]
+fn inherit_launch_environment(app: tauri::AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+  let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+  if let Some(value) = enabled {
+    set_inherited(&config, value).map_err(|e| e.to_string())?;
+  }
+  Ok(inherited(&config))
+}
+
+fn resolve_environment(app: &tauri::AppHandle) -> LoginEnvironment {
+  if app.path().app_config_dir().is_ok_and(|dir| inherited(&dir)) {
+    // The sidecar inherits the launch environment without overrides. This is intentional.
+    Some(Vec::new())
+  } else {
+    login_shell_env()
+  }
 }
 
 type LoginEnvironment = Option<Vec<(String, String)>>;
@@ -349,7 +391,8 @@ pub fn run() {
       app.set_menu(app_menu(app.handle())?)?;
       // Overlap interactive shell startup with WebKit. Only launch the sidecar once
       // window creation succeeds, and read a fresh environment on explicit restarts.
-      let environment = thread::Builder::new().name("login-env".into()).spawn(login_shell_env);
+      let handle = app.handle().clone();
+      let environment = thread::Builder::new().name("login-env".into()).spawn(move || resolve_environment(&handle));
       let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
       #[cfg(target_os = "macos")]
       let window = if objc2::available!(macos = 15.0) {
@@ -387,6 +430,7 @@ pub fn run() {
       daemon_connection,
       daemon_stopped,
       login_env_missing,
+      inherit_launch_environment,
       updates::check_release,
       updates::install_release,
       quit_checked,
@@ -534,6 +578,19 @@ fn quit(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn launch_environment_is_opt_in_reversible_and_idempotent() {
+    let dir = std::env::temp_dir().join(format!("octopus-env-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(!inherited(&dir));
+    for enabled in [true, true, false, false] {
+      set_inherited(&dir, enabled).unwrap();
+      assert_eq!(inherited(&dir), enabled);
+    }
+    std::fs::remove_dir(dir).unwrap();
+  }
+
   use tauri_plugin_shell::process::TerminatedPayload;
 
   fn connection() -> DaemonConnection {

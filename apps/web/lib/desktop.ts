@@ -64,3 +64,6 @@ export const playChime = () => {
 	// Autoplay rules can refuse sound before the user has clicked anything. Silence is the right fallback.
 	chime.play().catch(() => undefined);
 };
+
+export const inheritLaunchEnvironment = (enabled?: boolean) =>
+	invoke<boolean>("inherit_launch_environment", { enabled: enabled ?? null });

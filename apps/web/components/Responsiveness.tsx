@@ -1,11 +1,58 @@
 import { budgets, clearTimings, summary } from "../lib/responsiveness.ts";
+import { inheritLaunchEnvironment, isDesktop } from "../lib/desktop.ts";
 import { Button } from "@repo/ui/components/button";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 const read = () => budgets.map(([name, target]) => ({ name, target, ...summary(name) }));
+function LaunchEnvironment() {
+	const [enabled, setEnabled] = useState<boolean | null>(null);
+	const [saving, setSaving] = useState(false);
+	const [failed, setFailed] = useState(false);
+	useEffect(() => {
+		if (!isDesktop()) return;
+		let current = true;
+		void inheritLaunchEnvironment().then(
+			(value) => {
+				if (current) setEnabled(value);
+			},
+			() => {
+				if (current) setFailed(true);
+			},
+		);
+		return () => {
+			current = false;
+		};
+	}, []);
+	if (enabled === null && !failed) return null;
+	return (
+		<div className="space-y-2 border-b pb-4">
+			<label className="flex items-center gap-2 font-medium">
+				<input
+					type="checkbox"
+					checked={enabled === true}
+					disabled={saving || enabled === null}
+					onChange={(event) => {
+						setSaving(true);
+						setFailed(false);
+						void inheritLaunchEnvironment(event.currentTarget.checked)
+							.then(setEnabled, () => setFailed(true))
+							.finally(() => setSaving(false));
+					}}
+				/>
+				Skip login shell at startup
+			</label>
+			<p className="text-xs text-muted-foreground">
+				Use the environment Octopus starts with to open faster. When launched from Finder, providers, Git tools and
+				proxy settings from your shell may be unavailable. Restart Octopus to apply.
+			</p>
+			{failed && <p role="alert">Couldn’t access the startup preference.</p>}
+		</div>
+	);
+}
 export function Responsiveness() {
 	const [rows, setRows] = useState(read);
 	return (
 		<div className="space-y-4 text-sm">
+			<LaunchEnvironment />
 			<p className="text-muted-foreground">
 				Time to the next animation frame, in milliseconds. Thread history includes the daemon read and applying the
 				latest page. Rendering may finish later.

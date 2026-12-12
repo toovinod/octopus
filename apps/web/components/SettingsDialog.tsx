@@ -43,7 +43,7 @@ const sections = [
 	["notifications", "Notifications", Bell, "alerts desktop sound chime"],
 	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
 	["terminal", "Terminal", TerminalSquare, "shell font size cursor blink"],
-	["performance", "Performance", Activity, "latency metrics diagnostics timings speed"],
+	["performance", "Performance", Activity, "latency metrics diagnostics timings speed startup login shell environment"],
 	["updates", "Updates", Download, "about version install release maintenance"],
 ] as const;
 type Section = (typeof sections)[number][0];
