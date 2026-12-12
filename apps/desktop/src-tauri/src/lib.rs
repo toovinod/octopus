@@ -358,12 +358,29 @@ fn start_daemon(app: tauri::AppHandle, environment: impl FnOnce() -> LoginEnviro
   });
 }
 
+struct LaunchClock(Mutex<Option<std::time::Instant>>);
+
+impl LaunchClock {
+  fn finish(&self) -> Option<u64> {
+    self.0.lock().ok()?.take().map(|start| start.elapsed().as_millis() as u64)
+  }
+}
+
+#[tauri::command]
+fn workspace_rendered(clock: State<'_, LaunchClock>) -> Option<u64> {
+  let duration = clock.finish()?;
+  log::info!("Workspace frame after {duration} ms");
+  Some(duration)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  let clock = LaunchClock(Mutex::new(Some(std::time::Instant::now())));
   tauri::Builder::default()
     // First, so a second launch hands over to the running app before it starts a second daemon on the same
     // data dir, which would fail and leave that window stuck on "The daemon stopped".
     .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_windows(app)))
+    .manage(clock)
     .plugin(tauri_plugin_updater::Builder::new().build())
     .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_dialog::init())
@@ -431,6 +448,7 @@ pub fn run() {
       daemon_stopped,
       login_env_missing,
       inherit_launch_environment,
+      workspace_rendered,
       updates::check_release,
       updates::install_release,
       quit_checked,
@@ -578,6 +596,13 @@ fn quit(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn reconnects_cannot_replace_launch_time() {
+    let clock = LaunchClock(Mutex::new(Some(std::time::Instant::now())));
+    assert!(clock.finish().is_some());
+    assert_eq!(clock.finish(), None);
+  }
 
   #[test]
   fn launch_environment_is_opt_in_reversible_and_idempotent() {

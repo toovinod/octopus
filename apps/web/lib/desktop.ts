@@ -67,3 +67,5 @@ export const playChime = () => {
 
 export const inheritLaunchEnvironment = (enabled?: boolean) =>
 	invoke<boolean>("inherit_launch_environment", { enabled: enabled ?? null });
+
+export const workspaceRendered = () => invoke<number | null>("workspace_rendered");

@@ -1,5 +1,6 @@
 // Only numeric durations survive the interaction. No sampling or timers while idle.
 export const budgets = [
+	["Workspace startup", 1500],
 	["Thread history", 75],
 	["Chat scroll interval", 17],
 	["Composer input", 16],
@@ -75,5 +76,24 @@ export function scrollSampler(frame: (callback: FrameRequestCallback) => number,
 			pending = undefined;
 			return handle;
 		},
+	};
+}
+
+// Wait through one rendering opportunity after React commits the loaded workspace.
+export function measureStartup(read: () => Promise<number | null>) {
+	const epoch = generation;
+	let cancelled = false;
+	let frame = requestAnimationFrame(() => {
+		frame = requestAnimationFrame(() => {
+			if (cancelled || epoch !== generation) return;
+			void read().then((duration) => {
+				if (!cancelled && epoch === generation && duration !== null && Number.isFinite(duration) && duration >= 0)
+					record("Workspace startup", duration);
+			}, noop);
+		});
+	});
+	return () => {
+		cancelled = true;
+		cancelAnimationFrame(frame);
 	};
 }

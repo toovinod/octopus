@@ -1,5 +1,5 @@
 "use client";
-import { beginTiming, timeFrame } from "../lib/responsiveness.ts";
+import { beginTiming, measureStartup, timeFrame } from "../lib/responsiveness.ts";
 
 import { applyPalette } from "../lib/settings.ts";
 
@@ -18,7 +18,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup, usePanelRef } fro
 import { callDaemon, isReason, onDaemonStopped, restartDaemon } from "../lib/daemonRuntime.ts";
 import { isMac, shortcutKey } from "../lib/shortcutKey.ts";
 import { quitWarning } from "../lib/quitWarning.ts";
-import { isDesktop, onQuitCheck, setQuitWarning } from "../lib/desktop.ts";
+import { isDesktop, onQuitCheck, setQuitWarning, workspaceRendered } from "../lib/desktop.ts";
 import { logWarning } from "../lib/logWarning.ts";
 import { SidebarProvider } from "@repo/ui/components/sidebar";
 import { TooltipProvider } from "@repo/ui/components/tooltip";
@@ -228,6 +228,10 @@ export const App = () => {
 	useEffect(() => {
 		void boot();
 	}, []);
+
+	useEffect(() => {
+		if (connection.status === "ready" && isDesktop()) return measureStartup(workspaceRendered);
+	}, [connection.status]);
 
 	// Closing collapses the panel instead of unmounting it, so terminals, loaded diffs and scroll positions survive.
 	// A frame later, because a panel that just mounted has not told its group its size limits yet, and resizing it

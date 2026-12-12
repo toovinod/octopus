@@ -54,7 +54,8 @@ export function Responsiveness() {
 		<div className="space-y-4 text-sm">
 			<LaunchEnvironment />
 			<p className="text-muted-foreground">
-				Time to the next animation frame, in milliseconds. Thread history includes the daemon read and applying the
+				Timings in milliseconds. Startup runs from native launch through a frame with the workspace list ready. Other
+				actions measure time to the next animation frame. Thread history includes the daemon read and applying the
 				latest page. Rendering may finish later.
 			</p>
 			<table className="w-full text-right text-xs tabular-nums">
