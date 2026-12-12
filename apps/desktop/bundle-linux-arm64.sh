@@ -19,6 +19,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 "$image" --appimage-extract >/dev/null
+# AppImage extraction creates private directories. Restore traversal for installed users.
+find squashfs-root -type d -exec chmod 755 {} +
 install -m755 "$daemon" squashfs-root/usr/bin/octopusd
 plugin=$(find "${XDG_CACHE_HOME:-$HOME/.cache}/tauri" -type f -name 'linuxdeploy-plugin-appimage*' -perm /111 -print -quit)
 test -n "$plugin"
