@@ -81,9 +81,14 @@ export const TaskUpdate = Schema.Struct({
 	snapshot: Schema.Boolean,
 });
 export type TaskUpdate = typeof TaskUpdate.Type;
+export const TaskContextUsage = Schema.Struct({
+	contextTokens: Schema.Int,
+	contextWindow: Schema.NullOr(Schema.Int),
+});
 export const TaskDiagnostics = Schema.Struct({
 	runs: Schema.Array(
 		Schema.Struct({
+			usage: Schema.optional(Schema.NullOr(TaskContextUsage)),
 			taskId: Schema.String,
 			attempt: Schema.Int,
 			status: Schema.String,

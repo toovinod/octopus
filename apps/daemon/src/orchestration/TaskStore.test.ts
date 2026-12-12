@@ -1,9 +1,9 @@
+import { agentSession, sessionEvent, task, taskRun } from "../database/schema.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { runServiceTest } from "../testing/runServiceTest.ts";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
-import { task, taskRun } from "../database/schema.ts";
 import { Effect, Stream, Option } from "effect";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
@@ -69,6 +69,34 @@ test("journal restores missing task and run projections, isolates receipts and c
 			);
 			expect(runs.map((run) => run.result)).toEqual(["failed", "ok"]);
 			expect((yield* store.diagnostics(row.id, 2)).runs.map((r) => r.result)).toEqual(["failed"]);
+			yield* db.query((client) =>
+				client.insert(agentSession).values({
+					id: "first-session",
+					workspaceId: workspace.id,
+					agent: "codex",
+					model: "model",
+					authMode: "subscription",
+					status: "idle",
+					createdAt: row.updatedAt,
+					updatedAt: row.updatedAt,
+				}),
+			);
+			yield* db.query((client) =>
+				client.insert(sessionEvent).values(
+					[100, 0].map((contextTokens, i) => ({
+						id: String(i),
+						sessionId: "first-session",
+						sequence: i + 1,
+						type: "usage.updated",
+						payload: { type: "usage.updated", contextTokens, contextWindow: null },
+						createdAt: row.updatedAt,
+					})),
+				),
+			);
+			expect((yield* store.diagnostics(row.id, null)).runs.map((r) => r.usage)).toEqual([
+				null,
+				{ contextTokens: 0, contextWindow: null },
+			]);
 			const snapshot = Option.getOrThrow(yield* Stream.runHead(store.watch(workspace.id)));
 			expect(snapshot.tasks).toEqual([finished]);
 			expect(snapshot.events.map((e) => e.kind)).toEqual(["queued", "starting", "failed", "queued", "completed"]);

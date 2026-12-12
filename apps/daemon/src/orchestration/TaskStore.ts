@@ -1,13 +1,21 @@
-import { Task, TaskError, type TaskInput, type TaskEvent, type TaskUpdate } from "@repo/contracts/TaskRpcs";
+import {
+	TaskContextUsage,
+	Task,
+	TaskError,
+	type TaskInput,
+	type TaskEvent,
+	type TaskUpdate,
+} from "@repo/contracts/TaskRpcs";
+import { getTableColumns, eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
 import { task, taskEvent, taskRun, taskEffect, taskReceipt } from "../database/schema.ts";
-import { eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
+import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
-import { Effect, Schema, Stream, PubSub } from "effect";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
 
 export const rejectTask = (message: string) => new TaskError({ message });
+const decodeUsage = Schema.decodeUnknownOption(Schema.fromJsonString(TaskContextUsage));
 const decode = Schema.decodeUnknownEffect(Task);
 type Delivery = typeof taskEffect.$inferInsert;
 type Change = { state: Task; kind: string; detail?: string; insert?: boolean };
@@ -157,7 +165,13 @@ export const makeTaskStore = Effect.gen(function* () {
 		yield* get(id);
 		const runs = yield* database.query((db) =>
 			db
-				.select()
+				.select({
+					...getTableColumns(taskRun),
+					// Reverse seek by session and sequence only when inspecting a page of attempts.
+					usage: sql<
+						string | null
+					>`(select payload from sessionEvent where sessionId = "taskRun"."sessionId" and type = 'usage.updated' order by sequence desc limit 1)`,
+				})
 				.from(taskRun)
 				.where(and(eq(taskRun.taskId, id), before === null ? undefined : lt(taskRun.attempt, before)))
 				.orderBy(desc(taskRun.attempt))
@@ -179,7 +193,13 @@ export const makeTaskStore = Effect.gen(function* () {
 				)
 				.groupBy(attempt, kind, status),
 		);
-		return { runs, dispatches };
+		return {
+			runs: runs.map(({ usage, ...run }) => ({
+				...run,
+				usage: usage === null ? null : Option.getOrNull(decodeUsage(usage)),
+			})),
+			dispatches,
+		};
 	});
 	const pendingFor = (taskId: string, attempt: number) =>
 		database.query((db) =>
