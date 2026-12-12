@@ -715,6 +715,28 @@ const settleSession = (sessionId: string, saved: AgentSession | null, undo: Part
 		return { sessions: { ...current.sessions, [sessionId]: saved ?? { ...now, ...undo } } };
 	});
 
+const copying = new Set<string>();
+export async function copyThread(sessionId: string, branch?: { messageId: string; text: string }) {
+	if (copying.has(sessionId)) return;
+	copying.add(sessionId);
+	const selection = currentSelection();
+	try {
+		const session = await attempt(() =>
+			callDaemon((d) => d.forkSession({ sessionId, beforeMessageId: branch?.messageId ?? null })),
+		);
+		if (!session) return;
+		if (branch) keepDraft(session.id, { text: branch.text, images: [] });
+		setState((current) => ({ sessions: { ...current.sessions, [session.id]: session } }));
+		if (selection === currentSelection()) selectSession(session.id);
+		toast(
+			"Copied text only. The new agent receives up to 40 recent messages (48k characters). Files are unchanged.",
+			"info",
+		);
+	} finally {
+		copying.delete(sessionId);
+	}
+}
+
 export const renameSession = async (sessionId: string, title: string) => {
 	const before = state.sessions[sessionId];
 	if (before === undefined) return;

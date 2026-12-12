@@ -6,6 +6,7 @@ import { ThreadStart } from "./ThreadStart.tsx";
 import { OctopusLogo } from "./OctopusLogo.tsx";
 import {
 	closeTab,
+	copyThread,
 	newChat,
 	openDialog,
 	renameSession,
@@ -24,7 +25,7 @@ import {
 } from "@repo/ui/components/dropdown-menu";
 import { Input } from "@repo/ui/components/input";
 import { Kbd } from "@repo/ui/components/kbd";
-import { PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
+import { CopyIcon, PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import { TeamActivity } from "./TeamActivity.tsx";
 import { ChatTimeline } from "./ChatTimeline.tsx";
@@ -197,6 +198,18 @@ const ChatTab = memo(
 					>
 						{sessionTitle(session)}
 					</button>
+				)}
+				{selected && !editing && (
+					<Button
+						variant="ghost"
+						size="icon-xs"
+						aria-label="Duplicate thread"
+						title="Duplicate text history in this workspace"
+						className="size-4 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+						onClick={() => void copyThread(session.id)}
+					>
+						<CopyIcon />
+					</Button>
 				)}
 				<Button
 					variant="ghost"

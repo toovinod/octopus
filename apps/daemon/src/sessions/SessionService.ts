@@ -121,6 +121,7 @@ interface Runtime {
 	ending: boolean;
 	idleSince: bigint;
 	nextSequence: number;
+	priorConversation: string;
 	// Turns sent and not yet completed, including queued ones.
 	outstanding: number;
 	// Queued messages a stop dropped with nobody to hand them back to, for the chat to say they were not sent.
@@ -668,6 +669,33 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const taskTools = yield* Effect.serviceOption(TaskTools);
+		// Copied rows are a contiguous prefix. Rehydrate only before the first new prompt.
+		const priorConversation = Effect.fnUntraced(function* (sessionId: string) {
+			const rows = yield* database.query((db) =>
+				db
+					.select({
+						id: sessionEvent.id,
+						type: sessionEvent.type,
+						text: sql<string>`substr(json_extract(${sessionEvent.payload}, '$.text'),-8000)`,
+					})
+					.from(sessionEvent)
+					.where(
+						and(
+							eq(sessionEvent.sessionId, sessionId),
+							sql`exists(select 1 from sessionEvent as initial where initial.sessionId=${sessionId} and initial.sequence=0 and initial.id like 'copy:%')`,
+							inArray(sessionEvent.type, ["user.message", "message.completed"]),
+						),
+					)
+					.orderBy(desc(sessionEvent.sequence))
+					.limit(40),
+			);
+			if (!rows[0]?.id.startsWith("copy:")) return "";
+			return rows
+				.reverse()
+				.map((row) => JSON.stringify({ role: row.type === "user.message" ? "user" : "assistant", text: row.text }))
+				.join("\n")
+				.slice(-48000);
+		});
 		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
@@ -701,6 +729,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					.pipe(Scope.provide(scope), Effect.mapError(toUnavailable(row.agent)));
 				const nextSequence = yield* nextSequenceOf(row.id);
 				const created: Runtime = {
+					priorConversation: nextSequence ? yield* priorConversation(row.id) : "",
 					sessionId: row.id,
 					workspaceId: row.workspaceId,
 					agent: row.agent,
@@ -810,13 +839,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				// A queued message dropped before its turn is never stored, so nothing will ask for its images.
 				const discard = Effect.forEach(message.images, ({ path }) => removeImage(path), { discard: true });
 				const queue = { beforeTurn, discard };
-				const sent = yield* runtime.handle.sendMessage(message, { ...queue, steer }).pipe(
+				const outgoing = runtime.priorConversation
+					? { ...message, priorConversation: runtime.priorConversation }
+					: message;
+				const sent = yield* runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
 					// The turn can end between the agent saying it runs and the steer reaching it, and Codex then
 					// refuses the steer. The message waits for its own turn instead of failing.
 					Effect.catchTag("AgentProtocolError", (error) =>
 						steer
 							? Effect.logWarning("The agent refused a steer, so the message waits for its own turn", error).pipe(
-									Effect.andThen(runtime.handle.sendMessage(message, queue)),
+									Effect.andThen(runtime.handle.sendMessage(outgoing, queue)),
 								)
 							: Effect.fail(error),
 					),
@@ -834,6 +866,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 								}),
 					),
 				);
+				runtime.priorConversation = "";
 				if (sent === "steered") {
 					runtime.outstanding--;
 					yield* refreshStatus(runtime);
@@ -1056,6 +1089,56 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return session;
 		}, Effect.provide(services));
 
+		const fork = Effect.fn("SessionService.fork")(function* (source: SessionRow, beforeMessageId: string | null) {
+			const now = yield* nowIso;
+			const id = yield* newId;
+			const row: SessionRow = {
+				...source,
+				mode: source.mode === "plan" || source.mode === "readOnly" ? source.mode : "ask",
+				id,
+				createdAt: now,
+				updatedAt: now,
+				status: "idle",
+				nativeSessionId: null,
+				title: `${beforeMessageId === null ? "Copy" : "Fork"} · ${source.title ?? source.agent}`.slice(0, 120),
+			};
+			const failure = yield* database.query((db) =>
+				db.transaction((tx) =>
+					Effect.gen(function* () {
+						const active = yield* tx.$count(
+							workspace,
+							and(eq(workspace.id, row.workspaceId), eq(workspace.status, "active")),
+						);
+						if (!active) return new WorkspaceNotFoundError({ workspaceId: row.workspaceId });
+						let end: number | null = null;
+						if (beforeMessageId !== null) {
+							const [cut] = yield* tx
+								.select({ sequence: sessionEvent.sequence })
+								.from(sessionEvent)
+								.where(
+									and(
+										eq(sessionEvent.sessionId, source.id),
+										eq(sessionEvent.type, "user.message"),
+										sql`json_extract(${sessionEvent.payload},'$.itemId')=${beforeMessageId}`,
+									),
+								)
+								.limit(1);
+							if (!cut) return new SessionNotFoundError({ sessionId: source.id });
+							end = cut.sequence;
+						}
+						yield* tx.insert(agentSession).values(row);
+						yield* tx.run(sql`insert into sessionEvent (id,sessionId,sequence,type,payload,createdAt)
+select 'copy:'||lower(hex(randomblob(16))),${id},row_number() over (order by sequence)-1,type,
+case when type='user.message' then json_set(payload,'$.attachments',json('[]'),'$.itemId','copy:'||lower(hex(randomblob(16)))) else payload end,createdAt
+from sessionEvent where sessionId=${source.id} and type in ('user.message','message.completed') and (${end} is null or sequence<${end})`);
+					}),
+				),
+			);
+			if (failure) return yield* failure;
+			const session = toSession(row);
+			yield* PubSub.publish(sessionChanges, session);
+			return session;
+		}, Effect.provide(services));
 		const list = (workspaceId: string) =>
 			database
 				.query((db) =>
@@ -1463,6 +1546,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			submitLoginCode,
 			removeApiKey,
 			// Both can start work in the workspace, so neither may race an archive of it.
+			fork: (id: string, before: string | null) =>
+				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			rename,

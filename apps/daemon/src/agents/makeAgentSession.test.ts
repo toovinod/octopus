@@ -217,6 +217,23 @@ describe("makeAgentSession queued messages", () => {
 		listCommands: Effect.succeed([]),
 	});
 
+	test("branch history reaches the driver without duplicating text in the transcript", async () => {
+		await Effect.gen(function* () {
+			const session = yield* makeAgentSession(capabilities);
+			const started: string[] = [];
+			const handle = yield* session.start(quietDriver(session, started));
+			yield* handle.sendMessage({ ...userMessage("alternative"), priorConversation: "earlier answer" }, {});
+			const message = yield* handle.events.pipe(
+				Stream.filter((event) => event.type === "user.message"),
+				Stream.runHead,
+				Effect.timeout("2 seconds"),
+			);
+			expect(Option.getOrThrow(message)).toMatchObject({ text: "alternative" });
+			yield* Effect.sleep("20 millis");
+			expect(started[0]).toContain("earlier answer");
+			expect(started[0]).toEndWith("alternative");
+		}).pipe(Effect.scoped, Effect.runPromise);
+	});
 	const discardInto = (discarded: Array<string>, text: string) => ({
 		discard: Effect.sync(() => void discarded.push(text)),
 	});

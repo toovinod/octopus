@@ -408,7 +408,8 @@ function CreateTask({
 	const [team, setTeam] = useState(false);
 	const [parallel, setParallel] = useState("2");
 	const [checkpoint, setCheckpoint] = useState("");
-	const messages = chat?.items.filter((item) => item.kind === "user") ?? [];
+	const messages =
+		chat?.items.filter((item) => item.kind === "user").filter((item) => !item.messageId.startsWith("copy:")) ?? [];
 	const branch = messages.find((item) => JSON.stringify([chat?.sessionId, item.messageId]) === checkpoint);
 	return (
 		<form

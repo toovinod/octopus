@@ -535,6 +535,41 @@ describe("SessionService", () => {
 		]);
 	});
 
+	test("fork copies only preceding text, starts independently and rejects unknown cuts", async () => {
+		const recording: Recording = {
+			kind: "codex",
+			nativeSessionId: "original",
+			turns: [messages("one", 1), messages("two", 1)],
+		};
+		await runWithRecording(recording, (dir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const source = yield* addSession(dir);
+				yield* sessions.sendMessage(source.id, "first", [], false);
+				yield* waitForStored(source.id, 4);
+				yield* sessions.sendMessage(source.id, "second", [], false);
+				yield* waitForStored(source.id, 7);
+				const history = yield* sessions.history(source.id, null, 20);
+				const cut = history[4]?.event;
+				if (cut?.type !== "user.message") throw new Error("missing prompt");
+				const branch = yield* sessions.fork(source.id, cut.itemId);
+				expect(branch.nativeSessionId).toBeNull();
+				const copied = yield* sessions.history(branch.id, null, 20);
+				expect(sequences(copied)).toEqual([0, 1]);
+				expect(copied.map((row) => row.event.type)).toEqual(["user.message", "message.completed"]);
+				const first = copied[0]?.event;
+				if (first?.type !== "user.message") throw new Error("missing prior context");
+				expect(first.itemId.startsWith("copy:")).toBe(true);
+				const duplicate = yield* sessions.fork(source.id, null);
+				expect(yield* sessions.history(duplicate.id, null, 20)).toHaveLength(4);
+				expect(yield* Effect.isFailure(sessions.fork(source.id, "bad"))).toBe(true);
+				expect(yield* sessions.list(source.workspaceId)).toHaveLength(3);
+				yield* sessions.sendMessage(branch.id, "alternative", [], false);
+				yield* waitForStored(branch.id, 6);
+				expect(yield* sessions.history(source.id, null, 20)).toEqual(history);
+			}),
+		);
+	});
 	test("pages stored history backwards, and a subscription after the latest page joins it", async () => {
 		// session.started, the user message and 8 agent events: sequences 0 to 9.
 		const recording: Recording = { kind: "codex", nativeSessionId: "thread-pages", turns: [messages("first", 7)] };

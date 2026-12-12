@@ -12,6 +12,8 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 				sessions.setApiKey(agent, apiKey).pipe(orInternalError("save the API key")),
 			removeAgentApiKey: ({ agent }) => sessions.removeApiKey(agent).pipe(orInternalError("remove the API key")),
 			createSession: (input) => sessions.create(input).pipe(orInternalError("create the chat")),
+			forkSession: ({ sessionId, beforeMessageId }) =>
+				sessions.fork(sessionId, beforeMessageId).pipe(orInternalError("copy the thread")),
 			listActiveSessions: () => sessions.activeSessions.pipe(orInternalError("load active chats")),
 			listSessions: ({ workspaceId }) => sessions.list(workspaceId).pipe(orInternalError("list chats")),
 			renameSession: ({ sessionId, title }) =>

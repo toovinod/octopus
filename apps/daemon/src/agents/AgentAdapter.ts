@@ -121,6 +121,7 @@ export interface UserImage {
 }
 
 export interface UserMessage {
+	readonly priorConversation?: string;
 	readonly id: string;
 	readonly text: string;
 	readonly images: ReadonlyArray<UserImage>;

@@ -77,6 +77,11 @@ export class SessionRpcs extends RpcGroup.make(
 		success: AgentSession,
 		error: Schema.Union([WorkspaceNotFoundError, DaemonInternalError]),
 	}),
+	Rpc.make("forkSession", {
+		payload: { sessionId: Schema.String, beforeMessageId: Schema.NullOr(Schema.String) },
+		success: AgentSession,
+		error: Schema.Union([WorkspaceNotFoundError, SessionNotFoundError, DaemonInternalError]),
+	}),
 	Rpc.make("listActiveSessions", { success: Schema.Array(AgentSession), error: DaemonInternalError }),
 	Rpc.make("listSessions", {
 		payload: { workspaceId: Schema.String },

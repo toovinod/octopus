@@ -1,6 +1,7 @@
 "use client";
 
 import {
+	GitForkIcon,
 	BrainIcon,
 	CheckIcon,
 	ChevronRightIcon,
@@ -24,6 +25,7 @@ import type {
 	ToolCall,
 } from "@repo/contracts/AgentEvent";
 import {
+	copyThread,
 	answerQuestion,
 	openDialog,
 	openWorkspaceFile,
@@ -77,15 +79,28 @@ export const ChatItemView = memo(({ item, sessionId }: { readonly item: ChatItem
 					{item.text === "" ? null : (
 						<div className="max-w-[85%] rounded-xl bg-muted px-3 py-2 whitespace-pre-wrap">{item.text}</div>
 					)}
-					<Button
-						variant="ghost"
-						size="xs"
-						className="text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-						onClick={() => openDialog({ kind: "revert", sessionId, messageId: item.messageId })}
-					>
-						<Undo2Icon />
-						Revert to here
-					</Button>
+					<div className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+						<Button
+							variant="ghost"
+							size="xs"
+							title="Copy earlier text and edit this prompt in a new thread"
+							onClick={() => void copyThread(sessionId, { messageId: item.messageId, text: item.text })}
+						>
+							<GitForkIcon />
+							Fork here
+						</Button>
+						{!item.messageId.startsWith("copy:") && (
+							<Button
+								variant="ghost"
+								size="xs"
+								className="text-muted-foreground "
+								onClick={() => openDialog({ kind: "revert", sessionId, messageId: item.messageId })}
+							>
+								<Undo2Icon />
+								Revert to here
+							</Button>
+						)}
+					</div>
 				</div>
 			);
 		case "assistant":
