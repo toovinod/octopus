@@ -1,4 +1,4 @@
-import { mergeRows, taskGraph } from "./taskGraph.ts";
+import { dependencyLayout, mergeRows, taskGraph } from "./taskGraph.ts";
 import { expect, test } from "bun:test";
 
 test("snapshots discard stale data and replayed updates replace rows once", () => {
@@ -26,4 +26,29 @@ test("parents precede children regardless of arrival order and missing parents s
 		["leaf", 2],
 		["other", 0],
 	]);
+});
+
+test("parallel workers align and fan-in waits for the deepest dependency", () => {
+	const { positions, edges, cyclic } = dependencyLayout([
+		{ id: "review", parentId: "lead", dependsOn: ["a", "b", "b"] },
+		{ id: "a", parentId: "lead", dependsOn: ["lead"] },
+		{ id: "b", parentId: "lead", dependsOn: [] },
+		{ id: "lead", parentId: null, dependsOn: [] },
+	]);
+	expect(positions.get("a")).toEqual({ column: 1, row: 0 });
+	expect(positions.get("b")).toEqual({ column: 1, row: 1 });
+	expect(positions.get("review")?.column).toBe(2);
+	expect(edges).toHaveLength(5);
+	expect(cyclic).toBe(false);
+});
+
+test("cyclic and missing links keep every task inspectable", () => {
+	const graph = dependencyLayout([
+		{ id: "a", parentId: null, dependsOn: ["b"] },
+		{ id: "b", parentId: "a", dependsOn: [] },
+		{ id: "c", parentId: "missing", dependsOn: [] },
+	]);
+	expect(graph.cyclic).toBe(true);
+	expect(graph.positions.size).toBe(3);
+	expect(graph.edges).toHaveLength(2);
 });
