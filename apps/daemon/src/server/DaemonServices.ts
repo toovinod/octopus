@@ -2,7 +2,9 @@ import { TrackedChildProcessSpawner } from "../processes/TrackedChildProcessSpaw
 import { ScriptRunChanges } from "../workspaces/ScriptRunChanges.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
+import { TaskWorktrees } from "../orchestration/TaskWorktrees.ts";
 import { TerminalService } from "../terminals/TerminalService.ts";
+import { Orchestrator } from "../orchestration/Orchestrator.ts";
 import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
@@ -27,7 +29,8 @@ export const AgentServices = Layer.mergeAll(
 // and starting the services recovers sessions and setup scripts cut off by a restart.
 // Every child they spawn goes through the tracked spawner. The ProcessRegistry comes from
 // outside, because the agent adapters record their children in the same one.
-export const DaemonServices = Layer.mergeAll(GitService.layer, FileService.layer).pipe(
+export const DaemonServices = Layer.mergeAll(GitService.layer, FileService.layer, Orchestrator.layer).pipe(
+	Layer.provide(TaskWorktrees.layer),
 	Layer.provideMerge(WorkspaceService.layer),
 	Layer.provideMerge(Layer.merge(SessionService.layer, TerminalService.layer)),
 	Layer.provideMerge(Layer.mergeAll(ProjectService.layer, WorkspaceLock.layer, ScriptRunChanges.layer)),

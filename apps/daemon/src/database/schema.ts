@@ -125,3 +125,16 @@ export const setting = sqliteTable("setting", {
 	key: text().primaryKey(),
 	value: text({ mode: "json" }).notNull(),
 });
+
+export const task = sqliteTable(
+	"task",
+	{
+		id: text().primaryKey(),
+		workspaceId: text()
+			.notNull()
+			.references(() => workspace.id, { onDelete: "cascade" }),
+		status: text().notNull(),
+		state: text({ mode: "json" }).notNull(),
+	},
+	(table) => [index("taskWorkspace").on(table.workspaceId), index("taskStatus").on(table.status)],
+);

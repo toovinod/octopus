@@ -1,11 +1,13 @@
 import { DaemonHealth, HealthRpcs } from "@repo/contracts/DaemonRpcs";
 import packageJson from "../../package.json" with { type: "json" };
 import { WorkspaceRpcHandlers } from "./WorkspaceRpcHandlers.ts";
+import { Orchestrator } from "../orchestration/Orchestrator.ts";
 import { TerminalRpcHandlers } from "./TerminalRpcHandlers.ts";
 import { ProjectRpcHandlers } from "./ProjectRpcHandlers.ts";
 import { SessionRpcHandlers } from "./SessionRpcHandlers.ts";
 import { FileRpcHandlers } from "./FileRpcHandlers.ts";
 import { GitRpcHandlers } from "./GitRpcHandlers.ts";
+import { TaskRpcs } from "@repo/contracts/TaskRpcs";
 import { Effect, Layer } from "effect";
 
 const HealthRpcHandlers = HealthRpcs.toLayer({
@@ -14,6 +16,16 @@ const HealthRpcHandlers = HealthRpcs.toLayer({
 
 export const DaemonRpcHandlers = Layer.mergeAll(
 	HealthRpcHandlers,
+	TaskRpcs.toLayer(
+		Effect.gen(function* () {
+			const tasks = yield* Orchestrator;
+			return TaskRpcs.of({
+				createTask: (input) => tasks.create(input),
+				listTasks: ({ workspaceId }) => tasks.list(workspaceId),
+				controlTask: ({ id, action, text }) => tasks.control(id, action, text),
+			});
+		}),
+	),
 	ProjectRpcHandlers,
 	WorkspaceRpcHandlers,
 	SessionRpcHandlers,
