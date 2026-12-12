@@ -174,6 +174,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (restarting && task.team) yield* tools.register(session.id, (name, args) => invoke(task, name, args));
 				const pending = deliveries.filter((d) => d.kind !== "launch").slice(0, 5);
 				if (pending.length) {
+					// A first turn can finish before launch reconciliation. Make subsequent
+					// session events visible to the watcher before starting the next turn.
+					if (task.status === "starting")
+						yield* store.save(task, { status: "running" }, "running", "Resuming queued delivery");
 					const ids = pending.map((d) => d.id);
 					yield* store.mark(ids, "dispatching");
 					// A dispatching row prevents event or scheduler re-entry until the send settles.
