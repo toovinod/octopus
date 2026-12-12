@@ -28,13 +28,22 @@ import { Kbd } from "@repo/ui/components/kbd";
 import { CopyIcon, PanelLeftIcon, PanelRightIcon, PlusIcon, XIcon } from "lucide-react";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import { TeamActivity } from "./TeamActivity.tsx";
-import { ChatTimeline } from "./ChatTimeline.tsx";
+import dynamic from "next/dynamic";
 import { Hint } from "./Hint.tsx";
 import { StatusDot } from "./StatusDot.tsx";
 import { Button } from "@repo/ui/components/button";
 import { Composer } from "./Composer.tsx";
 import { memo, useCallback, useMemo, useState } from "react";
 import { cn } from "@repo/ui/lib/utils";
+
+// Keep the Markdown parser and timeline virtualizer off the connection screen's startup path.
+const ChatTimeline = dynamic(() => import("./ChatTimeline.tsx").then((module) => module.ChatTimeline), {
+	loading: () => (
+		<div role="status" className="flex-1 p-4 text-sm text-muted-foreground">
+			Loading conversation…
+		</div>
+	),
+});
 
 export const ChatView = ({
 	navigationOpen,
