@@ -17,22 +17,54 @@ const RESIZE_SETTLE_MS = 100;
 
 export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Workspace; readonly visible: boolean }) => {
 	const [terminals, setTerminals] = useState<ReadonlyArray<TerminalInfo>>([]);
+	const [loading, setLoading] = useState(true);
+	const [failure, setFailure] = useState<string | null>(null);
 	const [selected, setSelected] = useState<string | null>(null);
 
 	useEffect(() => {
+		if (!loading) return;
 		let live = true;
 		callDaemon((daemon) => daemon.listTerminals({ workspaceId: workspace.id })).then(
 			(list) => {
 				if (!live) return;
+				setLoading(false);
 				setTerminals(list);
 				setSelected(list[0]?.id ?? null);
 			},
-			(error: unknown) => toast(errorMessage(error)),
+			(error: unknown) => {
+				if (live) {
+					setLoading(false);
+					setFailure(errorMessage(error));
+				}
+			},
 		);
 		return () => {
 			live = false;
 		};
-	}, [workspace.id]);
+	}, [workspace.id, loading]);
+
+	if (loading)
+		return (
+			<p role="status" className="p-4 text-xs text-muted-foreground">
+				Loading terminals…
+			</p>
+		);
+	if (failure !== null)
+		return (
+			<div className="space-y-2 p-4 text-xs">
+				<p role="alert">{failure}</p>
+				<Button
+					size="sm"
+					variant="secondary"
+					onClick={() => {
+						setFailure(null);
+						setLoading(true);
+					}}
+				>
+					Retry
+				</Button>
+			</div>
+		);
 
 	const open = async () => {
 		const opened = await callDaemon((daemon) =>
@@ -63,12 +95,12 @@ export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Work
 
 	return (
 		<div className="flex h-full flex-col">
-			<div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-border px-2">
+			<div className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border px-2">
 				{terminals.map((terminal, index) => (
 					<div
 						key={terminal.id}
 						className={cn(
-							"group flex h-6 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs",
+							"group flex h-6 shrink-0 items-center gap-1 rounded-md pr-0.5 pl-2 text-xs",
 							terminal.id === selected ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
 						)}
 					>
@@ -104,7 +136,7 @@ export const TerminalPanel = ({ workspace, visible }: { readonly workspace: Work
 				</div>
 			) : (
 				terminals.map((terminal) => (
-					<TerminalView key={terminal.id} terminalId={terminal.id} visible={visible && terminal.id === selected} />
+					<VisitedTerminal key={terminal.id} terminalId={terminal.id} visible={visible && terminal.id === selected} />
 				))
 			)}
 		</div>
@@ -122,6 +154,13 @@ const terminalTheme = () => ({
 });
 
 // xterm touches the DOM when it loads, so it is imported in the effect, never during prerendering.
+// Existing shells keep running in the daemon. Attach xterm and its stream only after first selection.
+function VisitedTerminal({ terminalId, visible }: { readonly terminalId: string; readonly visible: boolean }) {
+	const [visited, setVisited] = useState(false);
+	if (visible && !visited) setVisited(true);
+	return visited ? <TerminalView terminalId={terminalId} visible={visible} /> : null;
+}
+
 const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; readonly visible: boolean }) => {
 	const hostRef = useRef<HTMLDivElement>(null);
 	const fitRef = useRef<(() => void) | null>(null);

@@ -1,15 +1,24 @@
 "use client";
 
-import { TaskPanel } from "./TaskPanel.tsx";
 import { NetworkIcon, FileDiffIcon, FolderIcon, GitPullRequestIcon, PlayIcon, TerminalIcon } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
 import { type PanelTab, setPanel, useAppState } from "../lib/store.ts";
-import { PullRequestPanel } from "./PullRequestPanel.tsx";
-import { TerminalPanel } from "./TerminalPanel.tsx";
-import { FileBrowser } from "./FileBrowser.tsx";
-import { RunPanel } from "./RunPanel.tsx";
-import { DiffView } from "./DiffView.tsx";
 import { useState } from "react";
+
+import dynamic from "next/dynamic";
+const loading = () => (
+	<p role="status" className="p-4 text-xs text-muted-foreground">
+		Loading panel…
+	</p>
+);
+const TaskPanel = dynamic(() => import("./TaskPanel.tsx").then((module) => module.TaskPanel), { loading });
+const PullRequestPanel = dynamic(() => import("./PullRequestPanel.tsx").then((module) => module.PullRequestPanel), {
+	loading,
+});
+const TerminalPanel = dynamic(() => import("./TerminalPanel.tsx").then((module) => module.TerminalPanel), { loading });
+const FileBrowser = dynamic(() => import("./FileBrowser.tsx").then((module) => module.FileBrowser), { loading });
+const RunPanel = dynamic(() => import("./RunPanel.tsx").then((module) => module.RunPanel), { loading });
+const DiffView = dynamic(() => import("./DiffView.tsx").then((module) => module.DiffView), { loading });
 
 const TABS: ReadonlyArray<{ readonly value: PanelTab; readonly label: string; readonly icon: React.ReactNode }> = [
 	{ value: "diff", label: "Diff", icon: <FileDiffIcon /> },
@@ -25,13 +34,15 @@ const isPanelTab = (value: string): value is PanelTab => TABS.some((tab) => tab.
 // A tab mounts the first time it is opened, so panels nobody looks at load nothing. It then stays mounted, so
 // switching keeps terminals, scroll positions and loaded diffs.
 export const SidePanel = () => {
-	const tab = useAppState((current) => current.panel.tab);
-	const [opened, setOpened] = useState<ReadonlySet<PanelTab>>(() => new Set([tab]));
-	// Updated during render, so the newly opened tab mounts in this render instead of one render later.
-	if (!opened.has(tab)) setOpened(new Set([...opened, tab]));
 	const workspaceId = useAppState((current) => current.selectedWorkspaceId);
-	const workspace = useAppState((current) => (workspaceId === null ? undefined : current.workspaces[workspaceId]));
-	if (workspace === undefined) return <aside className="h-full bg-background" />;
+	return workspaceId === null ? null : <WorkspaceTabs key={workspaceId} workspaceKey={workspaceId} />;
+};
+
+// A visit belongs to one workspace. Switching projects must not attach every previously visited panel.
+function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
+	const { tab, open } = useAppState((current) => current.panel);
+	const [opened, setOpened] = useState<ReadonlySet<PanelTab>>(() => new Set());
+	if (open && !opened.has(tab)) setOpened(new Set([...opened, tab]));
 	return (
 		<Tabs
 			value={tab}
@@ -50,12 +61,12 @@ export const SidePanel = () => {
 			</TabsList>
 			{TABS.filter((item) => opened.has(item.value)).map((item) => (
 				<TabsContent key={item.value} value={item.value} forceMount className="min-h-0 data-[state=inactive]:hidden">
-					<PanelBody tab={item.value} workspaceKey={workspace.id} />
+					<PanelBody tab={item.value} workspaceKey={workspaceKey} />
 				</TabsContent>
 			))}
 		</Tabs>
 	);
-};
+}
 
 const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly workspaceKey: string }) => {
 	const workspace = useAppState((current) => current.workspaces[workspaceKey]);
