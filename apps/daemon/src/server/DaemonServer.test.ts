@@ -9,6 +9,7 @@ import { DaemonClient } from "@repo/contracts/DaemonClient";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
 import { DaemonServer } from "./DaemonServer.ts";
+import { runGit } from "../git/runGit.ts";
 import { HttpServer } from "effect/http";
 import { join } from "node:path";
 
@@ -207,4 +208,35 @@ describe("DaemonServer", () => {
 		);
 		expect(result).toEqual({ refused: "WorkspaceArchivedError", terminals: [] });
 	}, 15_000);
+});
+
+test("expands a rename and refreshes external changes through the daemon", async () => {
+	const result = await runWithDaemon((baseUrl, tempDir) =>
+		Effect.gen(function* () {
+			const root = yield* makeTestRepository(join(tempDir, "repo"));
+			const fs = yield* FileSystem.FileSystem;
+			const client = yield* DaemonClient;
+			const project = yield* client.addProject({ path: root });
+			const { id: workspaceId } = yield* client.createWorkspace({ kind: "inPlace", projectId: project.id });
+			yield* runGit(root, ["mv", "README.md", "guide.md"]);
+			const summary = yield* client.getWorkspaceDiff({ workspaceId });
+			const expanded = yield* client.getFileDiff({ workspaceId, path: "guide.md" });
+			const search = () => client.searchFiles({ workspaceId, query: "external" });
+			const before = yield* search();
+			yield* fs.writeFileString(join(root, "external.txt"), "first\n");
+			yield* Effect.sleep("1100 millis");
+			const after = yield* search();
+			yield* fs.writeFileString(join(root, "external.txt"), "second\n");
+			const changed = yield* client.getWorkspaceDiff({ workspaceId });
+			return { summary, expanded, before, after, changed };
+		}).pipe(withClient(baseUrl)),
+	);
+	expect(result.expanded).toEqual(result.summary.files[0] ?? null);
+	expect(result.expanded?.oldPath).toBe("README.md");
+	expect(result.before).toEqual([]);
+	expect(result.after).toEqual(["external.txt"]);
+	expect(result.changed.files.find((file) => file.path === "external.txt")?.content).toMatchObject({
+		kind: "text",
+		hunks: [{ lines: [{ text: "second" }] }],
+	});
 });

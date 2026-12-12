@@ -1,13 +1,13 @@
-import { rankFilePaths } from "./rankFilePaths.ts";
+import { indexFilePaths, rankFilePaths } from "./rankFilePaths.ts";
 import { describe, expect, test } from "bun:test";
 
-const paths = [
+const paths = indexFilePaths([
 	"src/components/Composer.tsx",
 	"docs/composing.md",
 	"src/lib/store.ts",
 	"src/compose/index.ts",
 	"README.md",
-];
+]);
 
 describe("rankFilePaths", () => {
 	test("puts file names that start with the query first, then ones that contain it, then paths", () => {

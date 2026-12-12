@@ -1,9 +1,9 @@
 import type { FileContent, FileEntry } from "@repo/contracts/WorkspaceFile";
+import { Cache, Context, Effect, type FileSystem, Layer } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
-import { Context, Effect, type FileSystem, Layer } from "effect";
+import { indexFilePaths, rankFilePaths } from "./rankFilePaths.ts";
 import { readWorkspaceFile } from "./readWorkspaceFile.ts";
 import type { ChildProcessSpawner } from "effect/process";
-import { rankFilePaths } from "./rankFilePaths.ts";
 import { leavesRoot } from "./leavesRoot.ts";
 import { runGit } from "../git/runGit.ts";
 import { normalize } from "node:path";
@@ -56,15 +56,19 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 			return { ...read, path } satisfies FileContent;
 		}, Effect.provide(services));
 
-		// For "@" mentions. Ranked here, so a large repo's file list never goes to the client.
+		// Share one git listing across concurrent requests and a burst of keystrokes.
+		const index = yield* Cache.make({
+			capacity: 8,
+			timeToLive: "1 second",
+			lookup: (root: string) =>
+				runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).pipe(
+					Effect.provide(services),
+					Effect.map((output) => indexFilePaths(output.split("\0").filter((path) => path !== ""))),
+				),
+		});
 		const searchFiles = Effect.fn("FileService.searchFiles")(function* (workspaceId: string, query: string) {
 			const { path: root } = yield* workspaces.get(workspaceId);
-			const output = yield* runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
-			return rankFilePaths(
-				output.split("\0").filter((file) => file !== ""),
-				query,
-				SEARCH_FILES_LIMIT,
-			);
+			return rankFilePaths(yield* Cache.get(index, root), query, SEARCH_FILES_LIMIT);
 		}, Effect.provide(services));
 
 		return { listDirectory, readFile, searchFiles };
