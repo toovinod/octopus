@@ -7,7 +7,7 @@ import type { Workspace } from "@repo/contracts/Workspace";
 import { useEffect, useRef, useState } from "react";
 import { PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@repo/ui/components/button";
-import { toast } from "../lib/store.ts";
+import { toast, useAppState } from "../lib/store.ts";
 import { cn } from "@repo/ui/lib/utils";
 import { useTheme } from "next-themes";
 
@@ -117,8 +117,8 @@ const cssColor = (name: string) => getComputedStyle(document.documentElement).ge
 const terminalTheme = () => ({
 	background: cssColor("--background"),
 	foreground: cssColor("--foreground"),
-	cursor: cssColor("--foreground"),
-	selectionBackground: "rgba(90, 169, 230, 0.3)",
+	cursor: cssColor("--ring"),
+	selectionBackground: `${cssColor("--ring")}4d`,
 });
 
 // xterm touches the DOM when it loads, so it is imported in the effect, never during prerendering.
@@ -127,6 +127,7 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 	const fitRef = useRef<(() => void) | null>(null);
 	const themeRef = useRef<(() => void) | null>(null);
 	const { resolvedTheme } = useTheme();
+	const palette = useAppState((s) => (resolvedTheme === "light" ? s.settings.lightPalette : s.settings.darkPalette));
 
 	useEffect(() => {
 		const host = hostRef.current;
@@ -151,9 +152,15 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 			// Writes and resizes after the shell exited fail harmlessly. The attach stream reports the exit.
 			// Dragging the panel resizes on every frame, so only the size it settles on goes to the daemon.
 			let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+			let resizeFrame = 0;
+			let lastCols = 0,
+				lastRows = 0;
 			const resize = () => {
-				if (host.clientWidth === 0) return;
+				if (disposed || host.clientWidth === 0 || host.clientHeight === 0) return;
 				fit.fit();
+				if (terminal.cols === lastCols && terminal.rows === lastRows) return;
+				lastCols = terminal.cols;
+				lastRows = terminal.rows;
 				clearTimeout(resizeTimer);
 				resizeTimer = setTimeout(() => {
 					void callDaemon((daemon) =>
@@ -161,8 +168,12 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 					).catch(() => undefined);
 				}, RESIZE_SETTLE_MS);
 			};
-			fitRef.current = resize;
-			const observer = new ResizeObserver(resize);
+			const scheduleFit = () => {
+				cancelAnimationFrame(resizeFrame);
+				resizeFrame = requestAnimationFrame(resize);
+			};
+			fitRef.current = scheduleFit;
+			const observer = new ResizeObserver(scheduleFit);
 			observer.observe(host);
 			const screen = { reset: () => terminal.reset(), write: (data: string) => terminal.write(data) };
 			const typed = terminalInput(screen);
@@ -174,6 +185,9 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 				screen,
 			);
 			cleanup = () => {
+				fitRef.current = null;
+				themeRef.current = null;
+				cancelAnimationFrame(resizeFrame);
 				clearTimeout(resizeTimer);
 				stop();
 				input.dispose();
@@ -196,7 +210,7 @@ const TerminalView = ({ terminalId, visible }: { readonly terminalId: string; re
 		// A frame later, once the new theme's class is on the page and its variables apply.
 		const frame = requestAnimationFrame(() => themeRef.current?.());
 		return () => cancelAnimationFrame(frame);
-	}, [resolvedTheme]);
+	}, [resolvedTheme, palette]);
 
 	return <div ref={hostRef} className={cn("min-h-0 flex-1 px-2 py-1", !visible && "hidden")} />;
 };

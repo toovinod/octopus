@@ -1,5 +1,7 @@
 "use client";
 
+import { applyPalette } from "../lib/settings.ts";
+
 import { OctopusLogo } from "./OctopusLogo.tsx";
 import { boot, closeTab, newChat, onWindowFocus, openDialog, setPanel, useAppState } from "../lib/store.ts";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup, usePanelRef } from "@repo/ui/components/resizable";
@@ -25,6 +27,17 @@ import { ChatView } from "./ChatView.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { useEffect, useState } from "react";
 
+function PaletteSync() {
+	const settings = useAppState((s) => s.settings);
+	useEffect(() => {
+		const apply = () => applyPalette(settings);
+		apply();
+		const observer = new MutationObserver(apply);
+		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+		return () => observer.disconnect();
+	}, [settings]);
+	return null;
+}
 const useShortcuts = () =>
 	useEffect(() => {
 		const mac = isMac();
@@ -256,6 +269,7 @@ export const App = () => {
 				<RemoveProjectDialog />
 				<RevertDialog />
 				<WorkspaceSettingsDialog />
+				<PaletteSync />
 				<SettingsDialog />
 				<Toaster position="bottom-right" />
 			</TooltipProvider>

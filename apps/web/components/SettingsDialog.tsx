@@ -21,6 +21,7 @@ import { Switch } from "@repo/ui/components/switch";
 import { Button } from "@repo/ui/components/button";
 import { Input } from "@repo/ui/components/input";
 import { Label } from "@repo/ui/components/label";
+import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
 import { useState } from "react";
 import { cn } from "@repo/ui/lib/utils";
@@ -54,7 +55,7 @@ export const SettingsDialog = () => {
 						<TabsContent value="accounts" className="overflow-y-auto">
 							<Accounts />
 						</TabsContent>
-						<TabsContent value="appearance">
+						<TabsContent value="appearance" className="overflow-y-auto p-1">
 							<Appearance />
 						</TabsContent>
 						<TabsContent value="notifications">
@@ -276,6 +277,7 @@ const Appearance = () => {
 					["dark", "Dark"],
 				]}
 			/>
+			<PalettePicker />
 			<Choice<Settings["fontSize"]>
 				label="Text size"
 				value={settings.fontSize}

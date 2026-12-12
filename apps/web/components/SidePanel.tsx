@@ -70,7 +70,7 @@ const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly wor
 		case "files":
 			return <FileBrowser key={workspace.id} workspace={workspace} />;
 		case "terminal":
-			return <TerminalPanel key={workspace.id} workspace={workspace} visible={active} />;
+			return <TerminalPanel key={workspace.id} workspace={workspace} visible={active && panelOpen} />;
 		case "run":
 			return <RunPanel key={workspace.id} workspace={workspace} />;
 		case "pr":

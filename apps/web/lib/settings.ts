@@ -1,7 +1,10 @@
+import { Palette, palettes, paletteValues } from "./palettes.ts";
 import { Effect, Schema } from "effect";
 
 // Preferences that belong to this window only, kept in localStorage.
 export const Settings = Schema.Struct({
+	darkPalette: Palette,
+	lightPalette: Palette,
 	fontSize: Schema.Literals(["small", "default", "large"]),
 	desktopNotifications: Schema.Boolean,
 	sound: Schema.Boolean,
@@ -13,6 +16,8 @@ export const Settings = Schema.Struct({
 export type Settings = typeof Settings.Type;
 
 export const defaultSettings: Settings = {
+	darkPalette: palettes[0],
+	lightPalette: palettes[1],
 	fontSize: "default",
 	desktopNotifications: true,
 	sound: true,
@@ -51,6 +56,11 @@ export const saveSettings = (settings: Settings) => writeStored(KEY, Schema.enco
 // The root size scales every rem in the UI, so one setting resizes the whole window.
 const ROOT_FONT_SIZES = { small: "14px", default: "15px", large: "16px" } as const;
 
+export const applyPalette = (settings: Settings) => {
+	const root = document.documentElement;
+	const p = root.classList.contains("light") ? settings.lightPalette : settings.darkPalette;
+	for (const [key, value] of Object.entries(paletteValues(p))) root.style.setProperty(key, value);
+};
 export const applyFontSize = (settings: Settings) => {
 	document.documentElement.style.fontSize = ROOT_FONT_SIZES[settings.fontSize];
 };

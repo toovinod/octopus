@@ -3,6 +3,7 @@ import localFont from "next/font/local";
 import type { Metadata } from "next";
 import "@xterm/xterm/css/xterm.css";
 import "@repo/ui/globals.css";
+import "./desktop.css";
 
 const geistSans = localFont({
 	src: "./fonts/GeistVF.woff",
