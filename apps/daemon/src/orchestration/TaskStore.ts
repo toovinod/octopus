@@ -78,6 +78,17 @@ export const makeTaskStore = Effect.gen(function* () {
 								.onConflictDoUpdate({ target: [taskRun.taskId, taskRun.attempt], set: run });
 						}
 						if (["completed", "interrupted", "failed", "cancelled"].includes(status)) {
+							const outstanding = (from: string) =>
+								and(eq(taskEffect.taskId, state.id), eq(taskEffect.attempt, attempt), eq(taskEffect.status, from));
+							// Results stay readable when the lead ends. A wake already in flight may have reached the provider.
+							for (const [from, to] of [
+								["pending", "retained"],
+								["dispatching", "uncertain"],
+							] as const)
+								yield* tx
+									.update(taskEffect)
+									.set({ status: to })
+									.where(and(outstanding(from), eq(taskEffect.kind, "result")));
 							yield* tx
 								.update(taskEffect)
 								.set({ status: "closed" })
@@ -90,7 +101,11 @@ export const makeTaskStore = Effect.gen(function* () {
 								);
 						}
 					}
-					if (deliveries.length) yield* tx.insert(taskEffect).values([...deliveries]);
+					if (deliveries.length)
+						yield* tx
+							.insert(taskEffect)
+							.values([...deliveries])
+							.onConflictDoNothing();
 					if (receipt)
 						yield* tx
 							.insert(taskReceipt)
@@ -233,12 +248,30 @@ export const makeTaskStore = Effect.gen(function* () {
 				)
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
-	const mark = (ids: readonly string[], status: string) =>
+	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
+	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string) =>
+		database
+			.query((db) =>
+				db
+					.update(taskEffect)
+					.set(generation === undefined ? { status } : { status, generation })
+					.where(and(inArray(taskEffect.id, [...ids]), from ? inArray(taskEffect.status, [...from]) : undefined))
+					.returning({ id: taskEffect.id }),
+			)
+			.pipe(Effect.map((rows) => rows.map((row) => row.id)));
+	const inbox = (taskId: string) =>
 		database.query((db) =>
 			db
-				.update(taskEffect)
-				.set({ status })
-				.where(inArray(taskEffect.id, [...ids])),
+				.select()
+				.from(taskEffect)
+				.where(
+					and(
+						eq(taskEffect.taskId, taskId),
+						eq(taskEffect.kind, "result"),
+						inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
+					),
+				)
+				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
 	const watch = (workspaceId: string) =>
 		Stream.unwrap(
@@ -312,6 +345,8 @@ export const makeTaskStore = Effect.gen(function* () {
 		pendingFor,
 		diagnostics,
 		mark,
+		inbox,
+		changes: PubSub.subscribe(changed),
 		origin: (sessionId: string) =>
 			database
 				.query((db) =>

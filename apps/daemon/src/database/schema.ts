@@ -198,8 +198,15 @@ export const taskEffect = sqliteTable(
 		body: text().notNull(),
 		status: text().notNull(),
 		createdAt: text().notNull(),
+		// One delivered result per child completion, so a repeated finish cannot queue it twice.
+		completionId: text(),
+		// The wake that claimed this row. A restart finds that wake in the lead's history or reports it uncertain.
+		generation: text(),
 	},
-	(table) => [index("taskEffectPending").on(table.taskId, table.attempt, table.status)],
+	(table) => [
+		index("taskEffectPending").on(table.taskId, table.attempt, table.status),
+		uniqueIndex("taskEffectCompletion").on(table.taskId, table.completionId),
+	],
 );
 
 export const taskReceipt = sqliteTable("taskReceipt", {
