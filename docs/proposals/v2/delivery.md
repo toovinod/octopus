@@ -88,6 +88,8 @@ Current slice — project labels exercise the durable path over authenticated lo
 
 ### M06 — Durable delivery core
 
+**Current slice local.** The [task store](../../../apps/daemon/src/orchestration/TaskStore.ts) keeps one result row per child attempt and completion ID. Results for a stopped or switched lead are retained and readable. Pending results are claimed as one bounded wake generation. A restart marks a claimed wake sent only when its generation appears in the lead history, and otherwise reports it uncertain for the user to resend or dismiss over `taskInbox` and `resolveDelivery`. `task_wait` follows store changes and reports a child awaiting approval. Real SQLite and replay sessions cover these cases. The live suite passed all three provider directions on this code, with one unexplained 240 second timeout in Codex to Claude that did not recur in four reruns. Questions, explicit acknowledgement RPCs, channel sequences and V10 answer races remain open for M07 and M11.
+
 - [ ] After M02 isolate task delivery in orchestration/TaskStore.ts and session intake in sessions/SessionService.ts. Add Inbox and WakeClaims with channel sequence, recipient receipt, completion ID, pending question and generation rows.
 - RPC adds result read, explicit consume, acknowledgement, question lookup and bounded waits. Lead and child views can share one request. Handle duplicate wake, stale callback and user input arriving during claim.
 - Bind inbox acknowledgments to task and generation. Preserve undelivered results through switch and restart. A18, A20.
