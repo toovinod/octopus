@@ -7,12 +7,15 @@ import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import type { AgentAdapter } from "../agents/AgentAdapter.ts";
+import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
+import { taskEffect } from "../database/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
 import { Effect, Schedule } from "effect";
 import { expect, test } from "bun:test";
+import { inArray } from "drizzle-orm";
 import { join } from "node:path";
 
 test("startup delivers a pending follow-up even if the first turn finished while starting", () =>
@@ -225,4 +228,117 @@ test(
 			),
 		),
 	20000,
+);
+
+const leadTask = (workspaceId: string) =>
+	makeTaskStore.pipe(
+		Effect.flatMap((store) => store.list(workspaceId)),
+		Effect.map((rows) => rows.find((t) => t.conversation)),
+		Effect.flatMap((row) => (row ? Effect.succeed(row) : Effect.die("No lead task"))),
+		Effect.provide(SecureRandom.layerWebCrypto),
+	);
+const leadMessages = (lead: string) =>
+	SessionService.pipe(
+		Effect.flatMap((sessions) => sessions.history(lead, null, 200)),
+		Effect.map((rows) => rows.flatMap(({ event }) => (event.type === "user.message" ? [event.text] : []))),
+	);
+
+test(
+	"three children finishing while the lead is busy produce one wake",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const children = [yield* delegate(invoke, "a"), yield* delegate(invoke, "b"), yield* delegate(invoke, "c")];
+					for (const id of children) yield* finishChild(id);
+					// The lead is still waiting at its own approval, so the results queue until its turn ends.
+					yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+					const wakes = yield* until(leadMessages(lead), (texts) => texts.some((t) => t.includes("delivery ")));
+					const wake = wakes.filter((t) => t.includes("delivery "));
+					expect(wake).toHaveLength(1);
+					for (const id of children) expect(wake[0]).toContain(id);
+					const leadRow = yield* leadTask(workspaceId);
+					const counts = (yield* (yield* Orchestrator).diagnostics(leadRow.id, null)).dispatches;
+					expect(counts.filter((d) => d.kind === "result")).toEqual([
+						{ attempt: 1, kind: "result", status: "sent", count: 3 },
+					]);
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"restart resolves claimed wakes from the lead history without failing the lead",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const leadId = yield* delegationHarness(
+					dir,
+					({ invoke, lead, workspaceId }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const child = yield* delegate(invoke, "a");
+							// The lead's turn ends while the child keeps working, so the lead waits idle.
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "awaitingApproval",
+							);
+							yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+							const row = yield* until(leadTask(workspaceId), (t) => t.status === "running");
+							// Two wakes were claimed when the daemon stopped. Only one reached the lead's session.
+							yield* (yield* SessionService).sendMessage(lead, "Follow-up messages (delivery g-sent).", [], false);
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "idle",
+							);
+							yield* store.save(
+								yield* store.get(row.id),
+								{},
+								"updated",
+								"",
+								(
+									[
+										["claimed-sent", "g-sent"],
+										["claimed-lost", "g-lost"],
+									] as const
+								).map(([id, generation]) => ({
+									id,
+									generation,
+									taskId: row.id,
+									attempt: row.attempt,
+									kind: "result",
+									sender: child,
+									body: id,
+									status: "dispatching",
+									completionId: id,
+									createdAt: row.updatedAt,
+								})),
+							);
+							return row.id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const rows = yield* (yield* LocalDatabase).query((db) =>
+							db
+								.select({ id: taskEffect.id, status: taskEffect.status })
+								.from(taskEffect)
+								.where(inArray(taskEffect.id, ["claimed-sent", "claimed-lost"]))
+								.orderBy(taskEffect.id),
+						);
+						expect(rows).toEqual([
+							{ id: "claimed-lost", status: "uncertain" },
+							{ id: "claimed-sent", status: "sent" },
+						]);
+						const lead = yield* store.get(leadId);
+						expect(lead.result).not.toContain("Unconfirmed dispatch");
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
 );
