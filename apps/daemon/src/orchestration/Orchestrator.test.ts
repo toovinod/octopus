@@ -10,10 +10,10 @@ import type { AgentAdapter } from "../agents/AgentAdapter.ts";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { taskEffect } from "../database/schema.ts";
+import { Effect, Fiber, Schedule } from "effect";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
-import { Effect, Schedule } from "effect";
 import { expect, test } from "bun:test";
 import { inArray } from "drizzle-orm";
 import { join } from "node:path";
@@ -184,8 +184,8 @@ const delegationHarness = <A, E>(
 };
 const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, timeout = "5 seconds" as const) =>
 	read.pipe(Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: done }), Effect.timeout(timeout));
-const delegate = (invoke: TaskInvoke, requestId: string) =>
-	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}` }).pipe(
+const delegate = (invoke: TaskInvoke, requestId: string, extra: { dependsOn?: string[] } = {}) =>
+	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}`, ...extra }).pipe(
 		Effect.map((r) => {
 			if (!r.success) throw Error(r.text);
 			return (JSON.parse(r.text) as { taskId: string }).taskId;
@@ -339,6 +339,49 @@ test(
 					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 				);
 			}),
+		),
+	30000,
+);
+
+test(
+	"wait follows store changes while other delegations proceed",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+					const first = yield* delegate(invoke, "a");
+					// Queued behind the first child, so the wait stays open until the dependency finishes.
+					const second = yield* delegate(invoke, "b", { dependsOn: [first] });
+					const wait = yield* callTask(invoke, "task_wait", { taskId: second, timeoutMs: 20000 }).pipe(
+						Effect.forkChild,
+					);
+					// A third assignment is accepted while the wait is open.
+					yield* delegate(invoke, "c");
+					yield* finishChild(first);
+					yield* until(store.get(second), (t) => t.status === "awaitingApproval");
+					// The wait ends with the commit that changed the child, not on a polling timer.
+					const done = yield* Fiber.join(wait).pipe(Effect.timeout("50 millis"));
+					expect(JSON.parse(done.text)).toMatchObject({ taskId: second, status: "awaitingApproval", needsInput: true });
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"wait returns needsInput for a child awaiting approval",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const child = yield* delegate(invoke, "a");
+					const done = yield* callTask(invoke, "task_wait", { taskId: child, timeoutMs: 20000 }).pipe(
+						Effect.timeout("5 seconds"),
+					);
+					expect(JSON.parse(done.text)).toMatchObject({ taskId: child, status: "awaitingApproval", needsInput: true });
+				}),
+			),
 		),
 	30000,
 );

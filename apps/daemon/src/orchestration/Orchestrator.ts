@@ -1,5 +1,5 @@
 import { HandoffTarget, TaskRole, TaskError, type Task, type TaskInput } from "@repo/contracts/TaskRpcs";
-import { Context, Effect, Layer, Queue, Schema, Semaphore, Stream, Clock, RcMap } from "effect";
+import { Context, Effect, Layer, Queue, Schema, Semaphore, Stream, Clock, RcMap, PubSub } from "effect";
 import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
@@ -861,6 +861,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					);
 				}
 				const until = (yield* Clock.currentTimeMillis) + Math.min(30000, Math.max(0, input.timeoutMs ?? 10000));
+				// Subscribed before the first read, so a change committed between the read and the wait still wakes it.
+				const changes = yield* store.changes;
 				while (true) {
 					const result = yield* lock.withPermit(
 						Effect.gen(function* () {
@@ -1070,6 +1072,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								yield* enqueue(child, input.text ?? "", lead.id, command);
 								return "Queued.";
 							}
+							if (name === "task_wait" && child.status === "awaitingApproval")
+								return JSON.stringify({ ...summary(child), needsInput: true });
 							if (name === "task_wait" && !terminal(child) && (yield* Clock.currentTimeMillis) < until) return null;
 							if (name === "task_result" || name === "task_wait") {
 								// Consumes this child's unclaimed results, including ones kept while the lead was stopped.
@@ -1081,9 +1085,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						}),
 					);
 					if (result !== null) return result;
-					yield* Effect.sleep("250 millis");
+					const remaining = until - (yield* Clock.currentTimeMillis);
+					yield* PubSub.take(changes).pipe(Effect.timeoutOption(Math.max(0, remaining)));
 				}
 			}).pipe(
+				Effect.scoped,
 				Effect.provide(services),
 				Effect.catch((error) => Effect.succeed(JSON.stringify({ error: publicError(error).message }))),
 			);
