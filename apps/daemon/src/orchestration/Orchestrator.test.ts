@@ -431,6 +431,58 @@ test("uncertain deliveries are listed and resolved only once", () =>
 					["p", "pending", null],
 					["u", "pending", null],
 				]);
+				// A stopped lead has no next wake, so a resend would sit pending unseen. Only dismiss settles it.
+				yield* store.save(yield* store.get(lead.id), { status: "interrupted" }, "interrupted", "", [
+					row("w", "uncertain"),
+				]);
+				expect(yield* Effect.flip(tasks.resolveDelivery("w", "resend"))).toMatchObject({
+					message: "The lead cannot receive a resend. Dismiss it or read the result.",
+				});
+				yield* tasks.resolveDelivery("w", "dismiss");
 			}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 		),
 	));
+
+test(
+	"an unfinished child keeps its undelivered results and reports uncertain ones",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const first = yield* delegate(invoke, "a");
+					// Queued behind the first child, so it stays unfinished while the lead reads and waits.
+					const second = yield* delegate(invoke, "b", { dependsOn: [first] });
+					const lead = yield* leadTask(workspaceId);
+					yield* store.save(
+						lead,
+						{},
+						"updated",
+						"",
+						(["retained", "uncertain"] as const).map((status) => ({
+							id: status,
+							taskId: lead.id,
+							attempt: lead.attempt,
+							kind: "result",
+							sender: second,
+							body: status,
+							status,
+							completionId: status,
+							generation: status === "uncertain" ? "g" : null,
+							createdAt: lead.updatedAt,
+						})),
+					);
+					const waited = yield* callTask(invoke, "task_wait", { taskId: second, timeoutMs: 300 });
+					expect(JSON.parse(waited.text)).toMatchObject({ taskId: second, status: "queued" });
+					yield* callTask(invoke, "task_result", { taskId: second });
+					expect((yield* store.inbox(lead.id)).map((d) => [d.id, d.status])).toEqual([
+						["retained", "retained"],
+						["uncertain", "uncertain"],
+					]);
+					const status = yield* callTask(invoke, "task_status", { taskId: second });
+					expect(JSON.parse(status.text)).toMatchObject({ taskId: second, uncertainDeliveries: 1 });
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);

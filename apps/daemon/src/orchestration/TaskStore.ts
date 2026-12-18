@@ -273,6 +273,10 @@ export const makeTaskStore = Effect.gen(function* () {
 				)
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
+	const delivery = (id: string) =>
+		database
+			.query((db) => db.select().from(taskEffect).where(eq(taskEffect.id, id)))
+			.pipe(Effect.map((rows) => rows[0]));
 	const watch = (workspaceId: string) =>
 		Stream.unwrap(
 			Effect.gen(function* () {
@@ -346,6 +350,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		diagnostics,
 		mark,
 		inbox,
+		delivery,
 		changes: PubSub.subscribe(changed),
 		origin: (sessionId: string) =>
 			database

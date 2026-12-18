@@ -1082,13 +1082,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (name === "task_wait" && child.status === "awaitingApproval")
 								return JSON.stringify({ ...summary(child), needsInput: true });
 							if (name === "task_wait" && !terminal(child) && (yield* Clock.currentTimeMillis) < until) return null;
-							if (name === "task_result" || name === "task_wait") {
+							const undelivered = (yield* store.inbox(lead.id)).filter((d) => d.sender === child.id);
+							if ((name === "task_result" || name === "task_wait") && terminal(child)) {
 								// Consumes this child's unclaimed results, including ones kept while the lead was stopped.
-								const ids = (yield* store.inbox(lead.id)).filter((d) => d.sender === child.id).map((d) => d.id);
+								// An unfinished child's earlier results stay for automatic delivery.
+								const ids = undelivered.map((d) => d.id);
 								if (ids.length) yield* store.mark(ids, "observed", ["pending", "retained"]);
 								return JSON.stringify({ ...summary(child), result: child.result.slice(-12000) });
 							}
-							return JSON.stringify(summary(child));
+							const uncertainDeliveries = undelivered.filter((d) => d.status === "uncertain").length;
+							return JSON.stringify(uncertainDeliveries ? { ...summary(child), uncertainDeliveries } : summary(child));
 						}),
 					);
 					if (result !== null) return result;
@@ -1164,6 +1167,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				guard(
 					lock.withPermit(
 						Effect.gen(function* () {
+							const row = yield* store.delivery(id);
+							if (action === "resend" && row?.status === "uncertain") {
+								// A resend waits for the lead's next wake, which a stopped or retried lead never takes.
+								const lead = yield* store.get(row.taskId);
+								if (terminal(lead) || lead.attempt !== row.attempt)
+									return yield* rejectTask("The lead cannot receive a resend. Dismiss it or read the result.");
+							}
 							const changed =
 								action === "resend"
 									? yield* store.mark([id], "pending", ["uncertain"], null)
