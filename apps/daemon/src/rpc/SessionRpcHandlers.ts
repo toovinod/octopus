@@ -1,12 +1,27 @@
+import { RegistryError, ProviderRpcs } from "@repo/contracts/ProviderRegistry";
 import { SessionService } from "../sessions/SessionService.ts";
 import { SessionRpcs } from "@repo/contracts/SessionRpcs";
 import { orInternalError } from "./orInternalError.ts";
 import { Effect, Redacted, Stream } from "effect";
 
-export const SessionRpcHandlers = SessionRpcs.toLayer(
+export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 	Effect.gen(function* () {
 		const sessions = yield* SessionService;
-		return SessionRpcs.of({
+		return SessionRpcs.merge(ProviderRpcs).of({
+			providerCli: sessions.providerCli,
+			addProviderProfile: sessions.registry.add,
+			providerRegistry: sessions.registry.list,
+			changeProvider: sessions.registry.configure,
+			providerCapabilities: (input) =>
+				Effect.gen(function* () {
+					const registry = yield* sessions.registry.list(input);
+					const agents = yield* sessions
+						.profileAgents(registry)
+						.pipe(Effect.mapError(() => new RegistryError({ code: "Storage" })));
+					if ((yield* sessions.registry.list(input)).revision !== registry.revision)
+						return yield* new RegistryError({ code: "RevisionConflict" });
+					return { registry, agents };
+				}),
 			listAgents: () => sessions.listAgents.pipe(orInternalError("list agents")),
 			setAgentApiKey: ({ agent, apiKey }) =>
 				sessions.setApiKey(agent, apiKey).pipe(orInternalError("save the API key")),
@@ -18,6 +33,8 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 			listSessions: ({ workspaceId }) => sessions.list(workspaceId).pipe(orInternalError("list chats")),
 			renameSession: ({ sessionId, title }) =>
 				sessions.rename(sessionId, title).pipe(orInternalError("rename the chat")),
+			changeQueuedMessage: ({ sessionId, messageId, change }) =>
+				sessions.changeQueuedMessage(sessionId, messageId, change).pipe(orInternalError("change queued message")),
 			sendMessage: ({ sessionId, text, images, steer }) =>
 				sessions.sendMessage(sessionId, text, images, steer).pipe(orInternalError("send the message")),
 			previewRevert: ({ sessionId, messageId }) =>
@@ -54,13 +71,16 @@ export const SessionRpcHandlers = SessionRpcs.toLayer(
 				),
 			setAgentAuthMode: ({ agent, mode }) =>
 				sessions.setAuthMode(agent, mode).pipe(orInternalError("save the sign-in choice")),
-			startAgentLogin: ({ agent }) => sessions.startLogin(agent).pipe(orInternalError("start the sign-in")),
-			submitAgentLoginCode: ({ agent, code }) =>
-				sessions.submitLoginCode(agent, Redacted.value(code)).pipe(orInternalError("finish the sign-in")),
-			watchAgentLogins: () => sessions.watchLogins,
-			updateSessionSettings: ({ sessionId, model, effort, mode, agent, expectedAgent }) =>
+			startAgentLogin: ({ agent, providerInstanceId }) =>
+				sessions.startLogin(agent, providerInstanceId).pipe(orInternalError("start the sign-in")),
+			submitAgentLoginCode: ({ agent, code, providerInstanceId }) =>
 				sessions
-					.updateSettings(sessionId, { model, effort, mode }, agent, expectedAgent)
+					.submitLoginCode(agent, Redacted.value(code), providerInstanceId)
+					.pipe(orInternalError("finish the sign-in")),
+			watchAgentLogins: () => sessions.watchLogins,
+			updateSessionSettings: ({ sessionId, model, effort, mode, agent, expectedAgent, providerInstanceId }) =>
+				sessions
+					.updateSettings(sessionId, { model, effort, mode }, agent, expectedAgent, providerInstanceId)
 					.pipe(orInternalError("change the model")),
 			getAttachment: ({ sessionId, attachmentId }) =>
 				sessions.getAttachment(sessionId, attachmentId).pipe(orInternalError("load the image")),

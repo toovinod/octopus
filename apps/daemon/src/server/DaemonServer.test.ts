@@ -90,6 +90,115 @@ describe("DaemonServer", () => {
 		expect(health.version).toBe(packageJson.version);
 	});
 
+	test("negotiates local decisions and deduplicates concurrent writes across the RPC boundary", async () => {
+		await runWithDaemon((baseUrl, tempDir) =>
+			Effect.gen(function* () {
+				const client = yield* DaemonClient;
+				expect((yield* client.health()).orchestrationVersions).toContain(2);
+				expect(yield* Effect.flip(client.orchestrationProtocol({ version: 3 }))).toMatchObject({
+					code: "ProtocolMismatch",
+				});
+				const protocol = yield* client.orchestrationProtocol({ version: 2 });
+				const path = yield* makeTestRepository(join(tempDir, "repo"));
+				const { id } = yield* client.addProject({ path });
+				const scope = { version: 2, environment: protocol.environment, projectId: id };
+				const input = { ...scope, expectedRevision: 0, requestId: "label1", label: "review" };
+				expect(yield* Effect.flip(client.setProjectLabel({ ...input, version: 3 }))).toMatchObject({
+					code: "ProtocolMismatch",
+				});
+				const responses = yield* Effect.all(
+					Array.from({ length: 100 }, () => client.setProjectLabel(input)),
+					{ concurrency: "unbounded" },
+				);
+				expect(new Set(responses.map((r) => r.commandId)).size).toBe(1);
+				expect(new Set(responses.map((r) => r.effectId)).size).toBe(1);
+				const applied = Effect.fn(function* (requestId: string) {
+					while (true) {
+						const result = yield* client.decisionReceipt({ ...scope, requestId });
+						if (result.state !== "accepted") return result;
+						yield* Effect.sleep("5 millis");
+					}
+				});
+				const first = yield* applied("label1").pipe(Effect.timeout("2 seconds"));
+				expect(first.state).toBe("applied");
+				expect(yield* client.decisionProjection(scope)).toEqual({
+					label: "review",
+					revision: 1,
+					watermark: first.cursor,
+					pending: 0,
+					uncertain: 0,
+				});
+				expect(yield* Effect.flip(client.setProjectLabel({ ...input, label: null }))).toMatchObject({
+					code: "KeyConflict",
+				});
+				expect(yield* Effect.flip(client.setProjectLabel({ ...input, requestId: "other" }))).toMatchObject({
+					code: "RevisionConflict",
+				});
+				yield* client.setProjectLabel({ ...input, requestId: "clear", label: null, expectedRevision: 1 });
+				yield* applied("clear").pipe(Effect.timeout("2 seconds"));
+				expect((yield* client.decisionProjection(scope)).label).toBeNull();
+			}).pipe(withClient(baseUrl)),
+		);
+	});
+
+	test("enforces project overrides, stale settings and disabled profiles over authenticated RPC", async () => {
+		await runWithDaemon((baseUrl, dir) =>
+			Effect.gen(function* () {
+				const client = yield* DaemonClient;
+				const project = yield* client.addProject({ path: yield* makeTestRepository(join(dir, "repo")) });
+				const workspace = yield* client.createWorkspace({ kind: "inPlace", projectId: project.id });
+				const machine = { version: 2, projectId: null };
+				const scope = { version: 2, projectId: project.id };
+				const { registry, agents } = yield* client.providerCapabilities(scope);
+				expect(agents.map((a) => a.kind)).toContain("codex");
+				const instanceId = "codex:subscription";
+				const request = {
+					...machine,
+					instanceId,
+					expectedRevision: registry.revision,
+					change: { kind: "availability", rule: "disable" },
+				} as const;
+				const off = yield* client.changeProvider(request);
+				expect(yield* Effect.flip(client.changeProvider(request))).toMatchObject({ code: "RevisionConflict" });
+				const session = {
+					workspaceId: workspace.id,
+					agent: "codex",
+					providerInstanceId: instanceId,
+					model: "replay",
+					effort: null,
+				} as const;
+				expect((yield* Effect.flip(client.createSession(session)))._tag).toBe("AgentUnavailableError");
+				const enabled = yield* client.changeProvider({
+					...scope,
+					instanceId,
+					expectedRevision: off.revision,
+					change: { kind: "availability", rule: "enable" },
+				});
+				const preferred = yield* client.changeProvider({
+					...scope,
+					instanceId,
+					expectedRevision: enabled.revision,
+					change: { kind: "preference", preferred: true },
+				});
+				expect(preferred.instances.find((p) => p.preferred)?.id).toBe(instanceId);
+				expect((yield* client.providerRegistry(machine)).instances.find((p) => p.id === instanceId)?.enabled).toBe(
+					false,
+				);
+				const chat = yield* client.createSession(session);
+				yield* client.changeProvider({
+					...scope,
+					instanceId,
+					expectedRevision: preferred.revision,
+					change: { kind: "availability", rule: "inherit" },
+				});
+				expect(
+					(yield* Effect.flip(client.sendMessage({ sessionId: chat.id, text: "hold", images: [], steer: false })))._tag,
+				).toBe("AgentUnavailableError");
+				expect((yield* client.providerRegistry(scope)).instances.some((p) => p.preferred)).toBe(false);
+			}).pipe(withClient(baseUrl)),
+		);
+	});
+
 	test("adds a project and an in-place workspace over RPC", async () => {
 		const result = await runWithDaemon((baseUrl, tempDir) =>
 			Effect.gen(function* () {

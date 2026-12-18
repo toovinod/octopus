@@ -33,6 +33,8 @@ export class DatabaseIntegrityError extends Schema.TaggedError<DatabaseIntegrity
 	}
 }
 
+export class IncompatibleDatabase extends Schema.TaggedError<IncompatibleDatabase>()("IncompatibleDatabase", {}) {}
+
 export const DATABASE_FILE_NAME = "octopus.db";
 
 export const PRIVATE_DIRECTORY_MODE = 0o700;
@@ -65,11 +67,14 @@ export const runMigrations = Effect.fn("runMigrations")(function* (migrations: A
 	});
 	const [journal] =
 		yield* client`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'`;
-	const [applied] =
-		journal === undefined
-			? []
-			: yield* client<{ readonly count: number }>`SELECT count(*) AS count FROM __drizzle_migrations`;
-	const pending = (applied?.count ?? 0) < migrations.length;
+	if (!journal) {
+		const [existing] =
+			yield* client`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1`;
+		if (existing) return yield* new IncompatibleDatabase({});
+	}
+	const applied = journal ? yield* client<{ hash: string }>`SELECT hash FROM __drizzle_migrations ORDER BY id` : [];
+	if (applied.some((row, index) => row.hash !== migrations[index]?.hash)) return yield* new IncompatibleDatabase({});
+	const pending = applied.length < migrations.length;
 	yield* client`PRAGMA foreign_keys = OFF`;
 	if (pending) {
 		// drizzle's own transaction nests inside this one as a savepoint.
@@ -98,6 +103,7 @@ export class LocalDatabase extends Context.Service<
 	LocalDatabase,
 	{
 		// Domain checks return values from `run` and fail outside it, so `run` only fails with driver errors.
+		readonly sql: SqliteClient.SqliteClient;
 		readonly query: <A>(
 			run: (db: LocalDrizzle) => Effect.Effect<A, DriverError>,
 		) => Effect.Effect<A, LocalDatabaseError>;
@@ -130,6 +136,7 @@ export class LocalDatabase extends Context.Service<
 			);
 
 			return LocalDatabase.of({
+				sql: client,
 				query: (run) =>
 					run(db).pipe(
 						Effect.mapError(

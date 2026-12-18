@@ -59,6 +59,8 @@ export const agentSession = sqliteTable(
 		model: text().notNull(),
 		nativeSessionId: text(),
 		authMode: text({ enum: AgentAuthMode.literals }).notNull(),
+		providerInstanceId: text(),
+		providerAuthEpoch: integer(),
 		status: text({ enum: AgentSessionStatus.literals }).notNull(),
 		effort: text(),
 		// Null on sessions made before modes existed: they keep the agent's default mode.
@@ -209,3 +211,71 @@ export const taskReceipt = sqliteTable("taskReceipt", {
 	response: text(),
 	createdAt: text().notNull(),
 });
+
+// One execution environment per local data root. A new daemon fences the previous writer.
+export const decisionOwner = sqliteTable("decision_owner", {
+	slot: integer().primaryKey(),
+	environment: text().notNull(),
+	epoch: integer().notNull(),
+});
+
+export const decisionEvent = sqliteTable(
+	"decision_event",
+	{
+		cursor: integer().primaryKey({ autoIncrement: true }),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		revision: integer().notNull(),
+		commandId: text().notNull().unique(),
+		actor: text().notNull(),
+		operation: text().notNull(),
+		requestId: text().notNull(),
+		digest: text().notNull(),
+		label: text(),
+		createdAt: integer().notNull(),
+	},
+	(t) => [
+		uniqueIndex("decisionRevision").on(t.projectId, t.revision),
+		uniqueIndex("decisionKey").on(t.actor, t.operation, t.requestId),
+	],
+);
+
+export const decisionSnapshot = sqliteTable("decision_snapshot", {
+	projectId: text()
+		.primaryKey()
+		.references(() => project.id, { onDelete: "cascade" }),
+	revision: integer().notNull(),
+	cursor: integer().notNull(),
+	label: text(),
+});
+
+export const decisionEffect = sqliteTable(
+	"decision_effect",
+	{
+		id: text().primaryKey(),
+		cursor: integer()
+			.notNull()
+			.unique()
+			.references(() => decisionEvent.cursor, { onDelete: "cascade" }),
+		state: text({ enum: ["pending", "claimed", "sending", "uncertain", "applied"] }).notNull(),
+		generation: integer().notNull().default(0),
+		owner: integer(),
+		due: integer().notNull(),
+	},
+	(t) => [index("decisionDue").on(t.state, t.due)],
+);
+
+export const launchReceipt = sqliteTable(
+	"launch_receipt",
+	{
+		origin: text().notNull(),
+		operation: text().notNull(),
+		digest: text().notNull(),
+		bindingRef: text().notNull(),
+		policyRevision: integer().notNull(),
+		attemptId: text().notNull(),
+		state: text({ enum: ["held", "accepted", "rejected", "stopped"] }).notNull(),
+	},
+	(t) => [uniqueIndex("launchScope").on(t.origin, t.operation)],
+);

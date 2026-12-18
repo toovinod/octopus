@@ -116,17 +116,27 @@ export const makeTaskStore = Effect.gen(function* () {
 	const respond = (id: string, response: string) =>
 		database.query((db) => db.update(taskReceipt).set({ response }).where(eq(taskReceipt.id, id)));
 	const create = Effect.fn("TaskStore.create")(function* (
-		input: TaskInput & { sourceTaskId?: string; delegatedBySessionId?: string },
+		input: TaskInput &
+			Pick<
+				Task,
+				| "sourceTaskId"
+				| "delegatedBySessionId"
+				| "effort"
+				| "billing"
+				| "providerInstanceId"
+				| "providerAuthEpoch"
+				| "sharedRead"
+			>,
 		executionWorkspaceId: string | null = null,
 		messages: readonly string[] = [],
 		command?: Omit<Receipt, "response">,
+		conversationSession?: string,
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
 			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
 		if (input.team && (!input.team.model.trim() || input.team.model.length > 256 || input.checkpoint))
 			return yield* rejectTask("Choose a worker model and branch from HEAD for team tasks.");
 		if (input.checkpoint && !input.isolated) return yield* rejectTask("Branching needs an isolated workspace.");
-		if (input.dependsOn.length > 32) return yield* rejectTask("Choose at most 32 dependencies.");
 		for (const id of new Set([...input.dependsOn, ...(input.parentId ? [input.parentId] : [])])) {
 			if ((yield* get(id)).workspaceId !== input.workspaceId)
 				return yield* rejectTask("Tasks must belong to the same workspace.");
@@ -140,10 +150,13 @@ export const makeTaskStore = Effect.gen(function* () {
 			result: "",
 			messages,
 			attempt: 0,
+			...(conversationSession
+				? { conversation: true, sessionId: conversationSession, attempt: 1, status: "running" as const }
+				: {}),
 			updatedAt: yield* nowIso,
 		};
 		yield* commit(
-			[{ state, insert: true, kind: "queued", detail: state.prompt.slice(0, 120) }],
+			[{ state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
 			[],
 			command ? { ...command, response: state.id } : undefined,
 		);

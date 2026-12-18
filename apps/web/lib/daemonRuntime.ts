@@ -107,3 +107,16 @@ export const followDaemon = <A, E>(open: (daemon: Daemon) => Stream.Stream<A, E>
 };
 
 export { errorMessage, errorTag } from "./errorMessage.ts";
+
+// Capability discovery is opt-in. An older daemon cannot be sent a V2 command.
+export const discoverDecisions = (daemon: Daemon) =>
+	Effect.gen(function* () {
+		const health = yield* daemon.health();
+		if (!health.orchestrationVersions?.includes(2)) return undefined;
+		const protocol = yield* daemon.orchestrationProtocol({ version: 2 });
+		return ["project.label", "decision.receipt", "decision.projection"].every((feature) =>
+			protocol.features.includes(feature),
+		)
+			? protocol
+			: undefined;
+	});

@@ -15,9 +15,10 @@ It listens on port 4799, makes a fresh token on every start and prints the comma
 NEXT_PUBLIC_OCTOPUS_DAEMON_URL="ws://127.0.0.1:4799/rpc?token=<printed token>" bun run --cwd apps/web dev
 ```
 
-Open the app at `http://localhost:3000`: the daemon refuses pages from any other origin.
-Set `OCTOPUS_DAEMON_DEV_ORIGIN` to serve it from somewhere else.
+Open the app at `http://localhost:3000`. [DaemonConfig](../daemon/src/config/DaemonConfig.ts) also permits the matching loopback alias and the shell origins.
+Set `OCTOPUS_DAEMON_DEV_ORIGIN` on the dev daemon when using a different trusted development origin. Never share the printed URL or build a production bundle with it.
+See [verification limits](../../docs/internals/testing.md) before using replay as evidence for streaming or provider behavior.
 Stop the daemon with Ctrl+C.
 
-UI components come from shadcn/ui in `packages/ui`.
+Follow [the design and Tailwind rules](../../DESIGN.md) before changing the UI. Reuse controls from `packages/ui`.
 Add one with `bunx --bun shadcn@latest add <name>` from `packages/ui`, then replace its `from "cn"` import with `@repo/ui/lib/utils`.

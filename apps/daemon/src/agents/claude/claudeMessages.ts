@@ -133,6 +133,7 @@ export const FileInput = Schema.Union([
 ]);
 
 export const ClaudeAuthStatus = Schema.Struct({
+	subscriptionType: Schema.optionalKey(Schema.NullOr(Schema.String)),
 	loggedIn: Schema.Boolean,
 	authMethod: Schema.optionalKey(Schema.String),
 	email: Schema.optionalKey(Schema.NullOr(Schema.String)),

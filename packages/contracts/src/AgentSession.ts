@@ -21,6 +21,7 @@ export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	agent: AgentKind,
 	model: Schema.String,
 	nativeSessionId: Schema.NullOr(Schema.String),
+	providerInstanceId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 	authMode: AgentAuthMode,
 	mode: AgentMode,
 	// Effort names differ per agent and model, so they come from AgentModel.efforts.
@@ -63,7 +64,11 @@ export const AgentCapabilities = Schema.Struct({
 export type AgentCapabilities = typeof AgentCapabilities.Type;
 
 export const AgentAvailability = Schema.Union([
-	Schema.Struct({ status: Schema.Literal("ready"), account: Schema.NullOr(Schema.String) }),
+	Schema.Struct({
+		status: Schema.Literal("ready"),
+		plan: Schema.optionalKey(Schema.String),
+		account: Schema.NullOr(Schema.String),
+	}),
 	Schema.Struct({ status: Schema.Literal("needsApiKey") }),
 	Schema.Struct({ status: Schema.Literal("loggedOut") }),
 	Schema.Struct({ status: Schema.Literal("notInstalled") }),
@@ -76,7 +81,16 @@ export type AgentAvailability = typeof AgentAvailability.Type;
 export const AgentLoginResult = Schema.Struct({ agent: AgentKind, success: Schema.Boolean });
 export type AgentLoginResult = typeof AgentLoginResult.Type;
 
+export const UsageWindow = Schema.Struct({
+	window: Schema.String,
+	usedPercent: Schema.NullOr(Schema.Number),
+	resetsAt: Schema.NullOr(Schema.String),
+	status: Schema.Literals(["allowed", "warning", "rejected"]),
+});
+export type UsageWindow = typeof UsageWindow.Type;
 export class AgentInfo extends Schema.Class<AgentInfo>("AgentInfo")({
+	providerInstanceId: Schema.optionalKey(Schema.String),
+	usageWindows: Schema.optionalKey(Schema.Array(UsageWindow)),
 	kind: AgentKind,
 	availability: AgentAvailability,
 	capabilities: AgentCapabilities,

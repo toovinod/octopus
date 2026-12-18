@@ -1,10 +1,14 @@
+import { AgentKind, type AgentSession } from "@repo/contracts/AgentSession";
 import { Context, Effect, Layer, Option, Schema } from "effect";
 
 export type TaskInvoke = (name: string, args: unknown) => Effect.Effect<string>;
 
+type ChatTools = (session: AgentSession) => TaskInvoke;
 export class TaskTools extends Context.Service<
 	TaskTools,
 	{
+		bindChats(factory: ChatTools): void;
+		chat(session: AgentSession): TaskInvoke | undefined;
 		register(sessionId: string, invoke: TaskInvoke): Effect.Effect<void>;
 		remove(sessionId: string): Effect.Effect<void>;
 		lookup(sessionId: string): Effect.Effect<TaskInvoke | undefined>;
@@ -13,8 +17,13 @@ export class TaskTools extends Context.Service<
 	static readonly layer = Layer.effect(
 		TaskTools,
 		Effect.sync(() => {
+			let chats: ChatTools | undefined;
 			const leads = new Map<string, TaskInvoke>();
 			return TaskTools.of({
+				bindChats: (factory) => {
+					chats = factory;
+				},
+				chat: (session) => chats?.(session),
 				register: (id, invoke) =>
 					Effect.sync(() => {
 						leads.set(id, invoke);
@@ -29,15 +38,31 @@ export class TaskTools extends Context.Service<
 	);
 }
 
+export const localTargetFields = {
+	providerInstanceId: Schema.optionalKey(Schema.String),
+	environmentId: Schema.optionalKey(Schema.String),
+	permission: Schema.optionalKey(Schema.Literals(["readOnly", "plan", "ask"])),
+};
 const taskId = Schema.String;
 const requestId = Schema.String;
 const definitions = [
 	[
+		"provider_capabilities",
+		"List project-enabled local instances, authentication status, models and compatible reasoning efforts before choosing a target.",
+		Schema.Struct({}),
+	],
+	[
 		"delegate_task",
-		"Start a child task. Reuse requestId only for retries.",
+		"Delegate from this conversation. Use a distinct requestId per assignment and reuse only for retries. Inherit the provider unless explicitly directed. Use environmentId local and the exact providerInstanceId from provider_capabilities. Never change billing or account without user direction. Changing providers requires an explicit model. Set coordinate only when explicitly instructing this child to delegate. Shared access is for read-only Codex research or review of the current checkout. Implementations use isolated committed sources.",
 		Schema.Struct({
 			requestId,
+			...localTargetFields,
 			prompt: Schema.String,
+			agent: Schema.optionalKey(AgentKind),
+			model: Schema.optionalKey(Schema.String),
+			effort: Schema.optionalKey(Schema.String),
+			isolation: Schema.optionalKey(Schema.Literals(["shared", "isolated"])),
+			coordinate: Schema.optionalKey(Schema.Boolean),
 			role: Schema.Literals(["implementation", "review", "research"]),
 			dependsOn: Schema.optionalKey(Schema.Array(taskId)),
 			sourceTaskId: Schema.optionalKey(taskId),

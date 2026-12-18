@@ -23,15 +23,26 @@ export const useTeam = () => useContext(Team);
 export function TeamProvider({ children }: { children: ReactNode }) {
 	const sessionId = useAppState((s) => s.selectedSessionId);
 	const workspace = useAppState((s) => s.selectedWorkspaceId);
+	const sessionStatus = useAppState((s) => (sessionId ? s.sessions[sessionId]?.status : undefined));
 	const watching = useAppState((s) => s.panel.open && s.panel.tab === "tasks");
 	const [lookup, setLookup] = useState<{ id: string; origin: Origin | null } | null>(null);
 	const [state, setState] = useState(empty);
 	const [revision, retry] = useState(0);
 	const ready = useAppState((s) => s.connection.status === "ready");
 	const origin = lookup?.id === sessionId ? lookup.origin : null;
-	const workspaceId = origin?.workspaceId ?? (watching ? workspace : null);
+	// A chat can acquire its first task after the initial origin lookup.
+	const tracking = watching || sessionStatus === "running" || sessionStatus === "awaitingApproval";
+	const workspaceId = origin?.workspaceId ?? (tracking ? workspace : null);
+	const root =
+		tracking && state.workspaceId === workspace
+			? state.feed?.tasks.find((t) => t.conversation && t.sessionId === sessionId)
+			: undefined;
 	useEffect(() => {
 		if (!ready || !sessionId || origin) return;
+		if (root) {
+			setLookup({ id: sessionId, origin: { workspaceId: root.workspaceId, taskId: root.id, attempt: root.attempt } });
+			return;
+		}
 		let disposed = false;
 		void callDaemon((d) => d.taskOrigin({ sessionId })).then(
 			(result) => {
@@ -44,7 +55,7 @@ export function TeamProvider({ children }: { children: ReactNode }) {
 		return () => {
 			disposed = true;
 		};
-	}, [ready, sessionId, origin]);
+	}, [ready, sessionId, origin, root]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly reopens the stream.
 	useEffect(() => {
 		setState(empty);

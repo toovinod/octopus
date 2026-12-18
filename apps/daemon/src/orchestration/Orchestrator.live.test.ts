@@ -14,7 +14,7 @@ import { join } from "node:path";
 // Explicit opt-in only. Uses the installed CLI and consumes subscription quota.
 const model = Bun.env.OCTOPUS_LIVE_CODEX_MODEL;
 if (model)
-	test("real Codex lead wakes after ending its turn and receives the isolated worker result", async () => {
+	test("real Codex lead wakes after ending its turn and receives the shared reader result", async () => {
 		await Effect.gen(function* () {
 			const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
 			const services = DaemonServices.pipe(
@@ -39,7 +39,6 @@ if (model)
 					model,
 					isolated: false,
 					checkpoint: null,
-					team: { agent: "codex", model, maxChildren: 1, maxParallel: 1 },
 					prompt:
 						"Use delegate_task exactly once to ask a research worker to reply precisely PINE482. Immediately end your first turn with ONLY the word PENDING without waiting, checking status, or using other tools. When the daemon sends the child result as a follow-up, reply ONLY with the worker code followed by DONE.",
 				} as const;
@@ -57,7 +56,7 @@ if (model)
 				expect(rows).toHaveLength(2);
 				const parent = rows.find((r) => r.id === lead.id);
 				const child = rows.find((r) => r.parentId === lead.id);
-				expect(child?.executionWorkspaceId).not.toBe(workspace.id);
+				expect(child?.executionWorkspaceId).toBe(workspace.id);
 				expect(child?.result.trim()).toBe("PINE482");
 				expect(parent?.result.replace(/\s/g, "")).toBe("PINE482DONE");
 				if (!parent?.sessionId) throw Error("Missing lead session");

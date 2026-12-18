@@ -71,7 +71,9 @@ describe("CodexAdapter", () => {
 			result: { success: false, contentItems: [{ type: "inputText", text: "Tool unavailable." }] },
 		});
 		const lead = await run({ ...newSession, taskInvoke: (name) => Effect.succeed(`${name} reply`) });
-		expect(lead.dynamicTools).toHaveLength(7);
+		expect(lead.dynamicTools).toContainEqual(
+			expect.objectContaining({ type: "function", name: "provider_capabilities" }),
+		);
 		expect(lead.dynamicTools).toContainEqual(expect.objectContaining({ type: "function", name: "task_list" }));
 		expect(lead.result).toEqual({ success: true, contentItems: [{ type: "inputText", text: "task_list reply" }] });
 	});

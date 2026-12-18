@@ -17,10 +17,10 @@ Follow the Local Development section of the [README](README.md).
 | Command                             | What it does                                                                                            |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `bun run dev`                       | Runs the web UI, the API and the desktop app with its daemon. The API applies pending migrations first. |
-| `bun test`                          | Runs all tests.                                                                                         |
-| `bun run lint`                      | Checks formatting and lint rules with Biome. `bun run format` fixes them.                               |
-| `bun run check-types`               | Type-checks every package.                                                                              |
-| `bun run build`                     | Builds every app.                                                                                       |
+| `bun test`                          | Runs Bun tests. Live, Postgres and Rust coverage have separate prerequisites.                           |
+| `bun run lint`                      | Checks Biome, import order and package boundaries. Formatting cannot fix boundary violations.           |
+| `bun run check-types`               | Runs workspace check-types scripts where defined.                                                       |
+| `bun run build`                     | Runs configured build tasks through Turbo.                                                              |
 | `bun run db:up` / `bun run db:down` | Starts or stops the local Postgres and Redis.                                                           |
 | `bun run db:migrate`                | Applies pending cloud database migrations.                                                              |
 
@@ -44,10 +44,12 @@ Editors that use the workspace TypeScript through `tsserver` show false "Cannot 
 
 ## Making a change
 
+Start with the [engineering guide](docs/README.md). For every visual change, show the proposed design and get approval before coding as described in [DESIGN.md](DESIGN.md).
+
 1. Branch from `main`.
 2. Keep the change to one concern. A refactor and a feature are two pull requests.
-3. Add or update tests. A bug fix starts with a test that fails without the fix.
-4. Run the gates. All of them must pass:
+3. Reproduce the problem and verify the changed implementation. Follow [the testing guide](docs/internals/testing.md) before keeping a regression test.
+4. Run the gates below before submission. All must pass. For documentation changes also follow the [documentation checks](docs/README.md). Report unavailable checks explicitly.
 
 ```bash
 bun run lint
@@ -65,7 +67,7 @@ bun test
 bun run build
 ```
 
-The pre-commit hook runs Biome and the type check. Never skip it with `--no-verify`.
+The pre-commit hook checks staged files with Biome, import order and types. Never skip it with `--no-verify`.
 
 ## Database changes
 

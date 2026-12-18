@@ -33,8 +33,6 @@ export const TaskInput = Schema.Struct({
 		Schema.Struct({
 			agent: AgentKind,
 			model: Schema.String,
-			maxChildren: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 12 }))),
-			maxParallel: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 }))),
 		}),
 	),
 	isolated: Schema.Boolean,
@@ -43,6 +41,12 @@ export const TaskInput = Schema.Struct({
 export type TaskInput = typeof TaskInput.Type;
 export const Task = Schema.Struct({
 	...TaskInput.fields,
+	providerInstanceId: Schema.optionalKey(Schema.String),
+	providerAuthEpoch: Schema.optionalKey(Schema.Int),
+	billing: Schema.optionalKey(Schema.Literals(["subscription", "apiKey"])),
+	conversation: Schema.optionalKey(Schema.Boolean),
+	effort: Schema.optionalKey(Schema.String),
+	sharedRead: Schema.optionalKey(Schema.Boolean),
 	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),

@@ -5,7 +5,15 @@ export class CredentialStoreError extends Schema.TaggedError<CredentialStoreErro
 	cause: Schema.Defect(),
 }) {}
 
-// One OS keychain entry per agent, named after the agent kind.
+// Preserve the original keychain names for the built-in API profiles.
+export type CredentialSlot = AgentKind | `${AgentKind}:apiKey:${string}`;
+export const credentialSlot = (agent: AgentKind, instanceId: string): CredentialSlot | undefined => {
+	if (instanceId === `${agent}:apiKey`) return agent;
+	const prefix = `${agent}:apiKey:`;
+	if (!instanceId.startsWith(prefix) || !/^[a-zA-Z0-9_-]{1,100}$/.test(instanceId.slice(prefix.length)))
+		return undefined;
+	return `${agent}:apiKey:${instanceId.slice(prefix.length)}`;
+};
 const KEYCHAIN_SERVICE = "app.octopus.agent";
 
 export type KeychainSecrets = Pick<typeof Bun.secrets, "get" | "set" | "delete">;
@@ -18,8 +26,8 @@ type ApiKey = Option.Option<Redacted.Redacted<string>>;
 export const makeCredentialStore = Effect.fnUntraced(function* (secrets: KeychainSecrets) {
 	const keychain = <A>(run: () => Promise<A>) =>
 		Effect.tryPromise({ try: run, catch: (cause) => new CredentialStoreError({ cause }) });
-	const known = yield* SynchronizedRef.make(new Map<AgentKind, Result.Result<ApiKey, CredentialStoreError>>());
-	const remember = (agent: AgentKind, apiKey: ApiKey) =>
+	const known = yield* SynchronizedRef.make(new Map<CredentialSlot, Result.Result<ApiKey, CredentialStoreError>>());
+	const remember = (agent: CredentialSlot, apiKey: ApiKey) =>
 		SynchronizedRef.update(known, (current) => new Map(current).set(agent, Result.succeed(apiKey)));
 
 	return CredentialStore.of({
@@ -49,9 +57,9 @@ export const makeCredentialStore = Effect.fnUntraced(function* (secrets: Keychai
 export class CredentialStore extends Context.Service<
 	CredentialStore,
 	{
-		get(agent: AgentKind): Effect.Effect<ApiKey, CredentialStoreError>;
-		set(agent: AgentKind, apiKey: Redacted.Redacted<string>): Effect.Effect<void, CredentialStoreError>;
-		remove(agent: AgentKind): Effect.Effect<void, CredentialStoreError>;
+		get(agent: CredentialSlot): Effect.Effect<ApiKey, CredentialStoreError>;
+		set(agent: CredentialSlot, apiKey: Redacted.Redacted<string>): Effect.Effect<void, CredentialStoreError>;
+		remove(agent: CredentialSlot): Effect.Effect<void, CredentialStoreError>;
 	}
 >()("octopus/daemon/agents/CredentialStore") {
 	static readonly layer = Layer.effect(CredentialStore, makeCredentialStore(Bun.secrets));

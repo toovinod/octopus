@@ -1,13 +1,15 @@
 import { agentSession, project, sessionAttachment, sessionEvent, workspace } from "./schema.ts";
 import { DATABASE_FILE_NAME, LocalDatabase, runMigrations } from "./LocalDatabase.ts";
+import { openDecisions } from "../orchestration/DecisionStore.ts";
 import { testDaemonConfig } from "../testing/testDaemonConfig.ts";
 import { embeddedMigrations } from "./embeddedMigrations.ts";
+import { LaunchKey } from "@repo/contracts/OrchestrationV2";
+import { Effect, FileSystem, Layer, Schema } from "effect";
 import type { MigrationMeta } from "drizzle-orm/migrator";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
 import { BunServices } from "@effect/platform-bun";
-import { Effect, FileSystem, Layer } from "effect";
 import { describe, expect, test } from "bun:test";
-import { count, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { join } from "node:path";
 
 const withDatabase = <A, E>(program: Effect.Effect<A, E, LocalDatabase>, dataDir: string) =>
@@ -37,6 +39,68 @@ const onFile = <A, E>(dataDir: string, program: Effect.Effect<A, E, SqliteClient
 	});
 
 describe("LocalDatabase", () => {
+	test("recovers a lost acknowledgement, fences stale claims and rebuilds the projection", async () => {
+		await run((dataDir) =>
+			Effect.gen(function* () {
+				const { command, accepted, claim, launch } = yield* withDatabase(
+					Effect.gen(function* () {
+						const db = yield* LocalDatabase;
+						yield* db.sql`INSERT INTO project(id,name,path,defaultBranch,createdAt) VALUES('p','repo','/repo','main','')`;
+						const store = yield* openDecisions;
+						const { environment } = yield* store.protocol(2);
+						const command = {
+							version: 2,
+							environment,
+							projectId: "p",
+							requestId: "key",
+							expectedRevision: 0,
+							label: "first",
+						};
+						const launch = Schema.decodeUnknownSync(LaunchKey)({
+							origin: environment,
+							operation: "launch",
+							attemptId: "one",
+							bindingRef: "binding",
+							digest: "0".repeat(64),
+							policyRevision: 1,
+						});
+						expect(yield* store.holdLaunch(launch)).toBe("held");
+						const accepted = yield* store.accept(command);
+						expect(accepted.state).toBe("accepted");
+						const claim = yield* store.claim;
+						if (!claim) throw new Error("Missing claim");
+						return { command, accepted, claim, launch };
+					}),
+					dataDir,
+				);
+				yield* withDatabase(
+					Effect.gen(function* () {
+						const old = yield* openDecisions;
+						expect(yield* old.holdLaunch(launch)).toBe("held");
+						expect((yield* Effect.flip(old.holdLaunch({ ...launch, policyRevision: 2 }))).code).toBe("KeyConflict");
+						expect(yield* old.accept(command)).toEqual({ ...accepted, state: "applied" });
+						expect((yield* Effect.flip(old.apply(claim))).code).toBe("Fenced");
+						const db = yield* LocalDatabase;
+						yield* db.sql`UPDATE decision_snapshot SET label='corrupt'`;
+						const next = yield* openDecisions;
+						expect((yield* next.projection(command)).label).toBe("first");
+						expect((yield* Effect.flip(old.accept({ ...command, requestId: "stale", expectedRevision: 1 }))).code).toBe(
+							"Fenced",
+						);
+						const uncertain = { ...command, requestId: "second", expectedRevision: 1, label: null };
+						yield* next.accept(uncertain);
+						yield* db.sql`UPDATE decision_effect SET state='sending' WHERE state='pending'`;
+						const restarted = yield* openDecisions;
+						expect((yield* restarted.read(uncertain)).state).toBe("uncertain");
+						expect((yield* restarted.projection(command)).uncertain).toBe(1);
+						expect(yield* restarted.claim).toBeUndefined();
+					}),
+					dataDir,
+				);
+			}),
+		);
+	});
+
 	test("migrates a new file with WAL, NORMAL sync, foreign keys and a 5 second busy timeout", async () => {
 		const pragmas = await run((dataDir) =>
 			withDatabase(
@@ -169,16 +233,17 @@ describe("LocalDatabase", () => {
 				yield* runMigrations([...embeddedMigrations(), rebuild]).pipe(
 					Effect.provide(SqliteClient.layer({ filename: join(dataDir, DATABASE_FILE_NAME) })),
 				);
-				return yield* withDatabase(
-					LocalDatabase.use((database) =>
-						database.query((db) =>
-							Effect.all([
-								db.select({ rows: count() }).from(agentSession),
-								db.select({ rows: count() }).from(sessionEvent),
-							]),
-						),
-					),
+				return yield* onFile(
 					dataDir,
+					Effect.gen(function* () {
+						const client = yield* SqliteClient.SqliteClient;
+						const incompatible = yield* Effect.flip(runMigrations(embeddedMigrations()));
+						expect(incompatible._tag).toBe("IncompatibleDatabase");
+						return yield* Effect.all([
+							client`SELECT count(*) AS rows FROM agentSession`,
+							client`SELECT count(*) AS rows FROM sessionEvent`,
+						]);
+					}),
 				);
 			}),
 		);

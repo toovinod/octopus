@@ -13,12 +13,17 @@ import {
 } from "@repo/contracts/AgentSession";
 import type { AgentEvent, ApprovalDecision, QuestionAnswers, PlanAnswer } from "@repo/contracts/AgentEvent";
 import { type Effect, type Option, Schema, type Scope, type Stream } from "effect";
+import { UsageWindow } from "@repo/contracts/AgentSession";
 import type { TaskInvoke } from "./TaskTools.ts";
+import { Context } from "effect";
 
+export const LoginProfile = Context.Reference<{ id: string; dir: string } | undefined>("octopus/LoginProfile", {
+	defaultValue: () => undefined,
+});
 export const StartSessionInput = Schema.Struct({
 	cwd: Schema.String,
 	model: Schema.String,
-	// Effort names differ per agent. Adapters ignore one their agent does not know.
+	// SessionService validates the model and effort against the bound catalog.
 	effort: Schema.NullOr(Schema.String),
 	mode: AgentMode,
 	resumeId: Schema.optionalKey(Schema.String),
@@ -28,7 +33,7 @@ export const StartSessionInput = Schema.Struct({
 	// Subscription mode uses the CLI's own login. An API key is passed to the child process
 	// as an environment variable and nowhere else.
 	auth: Schema.Union([
-		Schema.Struct({ mode: Schema.Literal("subscription") }),
+		Schema.Struct({ mode: Schema.Literal("subscription"), profileDir: Schema.optionalKey(Schema.String) }),
 		Schema.Struct({
 			mode: Schema.Literal("apiKey"),
 			apiKey: Schema.Redacted(Schema.String),
@@ -41,6 +46,8 @@ export type AgentAuth = StartSessionInput["auth"];
 export const AgentAuthStatus = Schema.Union([
 	Schema.Struct({
 		status: Schema.Literal("loggedIn"),
+		usageWindows: Schema.optionalKey(Schema.Array(UsageWindow)),
+		plan: Schema.optionalKey(Schema.String),
 		account: Schema.NullOr(Schema.String),
 	}),
 	Schema.Struct({ status: Schema.Literal("loggedOut") }),
@@ -139,9 +146,14 @@ export interface AgentSessionHandle {
 		options?: {
 			readonly steer?: boolean;
 			readonly beforeTurn?: Effect.Effect<void>;
+			readonly authorize?: Effect.Effect<void, AgentProcessError>;
 			readonly discard?: Effect.Effect<void>;
 		},
 	): Effect.Effect<"steered" | "queued", SendMessageError>;
+	changeQueuedMessage(
+		id: string,
+		change: { kind: "edit"; text: string } | { kind: "delete" | "steer" },
+	): Effect.Effect<"edited" | "deleted" | "steered" | "missing" | "unavailable" | "uncertain", AgentError>;
 	respondToApproval(requestId: string, decision: ApprovalDecision): Effect.Effect<void, ApprovalError>;
 	// Returns the message the caller must send next, for an agent that waits for one after its plan.
 	respondToPlan(requestId: string, answer: PlanAnswer): Effect.Effect<Option.Option<string>, PlanError>;

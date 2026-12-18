@@ -217,6 +217,33 @@ describe("makeAgentSession queued messages", () => {
 		listCommands: Effect.succeed([]),
 	});
 
+	test("edit, steer and delete target distinct queued IDs even with identical text", async () => {
+		await Effect.gen(function* () {
+			const session = yield* makeAgentSession({ ...capabilities, steerWhileRunning: true });
+			const started: string[] = [];
+			const steered: string[] = [];
+			const ready = yield* Deferred.make<void>();
+			const handle = yield* session.start({
+				...quietDriver(session, started),
+				startTurn: () => Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+				steerTurn: (message) =>
+					Effect.sync(() => {
+						steered.push(message.text);
+						return true;
+					}),
+			});
+			yield* handle.sendMessage(userMessage("start"), {});
+			yield* Deferred.await(ready);
+			for (const id of ["a", "b", "c"]) yield* handle.sendMessage({ ...userMessage("same"), id }, {});
+			expect(yield* handle.changeQueuedMessage("b", { kind: "edit", text: "edited" })).toBe("edited");
+			expect(yield* handle.changeQueuedMessage("b", { kind: "steer" })).toBe("steered");
+			expect(yield* handle.changeQueuedMessage("b", { kind: "steer" })).toBe("missing");
+			expect(yield* handle.changeQueuedMessage("a", { kind: "delete" })).toBe("deleted");
+			expect(steered).toEqual(["edited"]);
+			expect((yield* handle.dropQueued).map((m) => m.id)).toEqual(["c"]);
+		}).pipe(Effect.scoped, Effect.runPromise);
+	});
+
 	test("branch history reaches the driver without duplicating text in the transcript", async () => {
 		await Effect.gen(function* () {
 			const session = yield* makeAgentSession(capabilities);

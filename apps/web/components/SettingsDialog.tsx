@@ -1,5 +1,8 @@
 "use client";
 
+import { callDaemon } from "../lib/daemonRuntime.ts";
+import type { CliStatus } from "@repo/contracts/ProviderRegistry";
+import type { ChangeProvider, RegistryView } from "@repo/contracts/ProviderRegistry";
 import { providers } from "../lib/providers.ts";
 import {
 	openDialog,
@@ -24,7 +27,7 @@ import { Input } from "@repo/ui/components/input";
 import { Label } from "@repo/ui/components/label";
 import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
-import { useState } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
 import { Responsiveness } from "./Responsiveness.tsx";
@@ -136,6 +139,19 @@ function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
 		<div className="flex flex-col gap-5 rounded-xl border p-5">
 			{tab === "chat" ? (
 				<>
+					<Choice<Settings["followUpBehavior"]>
+						label="Follow-up behavior"
+						value={s.followUpBehavior}
+						options={[
+							["queue", "Queue"],
+							["steer", "Steer"],
+						]}
+						onChange={(followUpBehavior) => updateSettings({ followUpBehavior })}
+					/>
+					<p className="text-xs text-muted-foreground">
+						{s.sendShortcut === "enter" ? "⌘ / Ctrl + Enter" : "⌘ / Ctrl + Alt + Enter"} sends the other way while
+						working.
+					</p>
 					<Choice<Settings["sendShortcut"]>
 						label="Send message"
 						value={s.sendShortcut}
@@ -198,27 +214,275 @@ function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
 }
 
 const Accounts = () => {
-	const agents = useAppState((current) => current.agents);
+	const projects = useAppState((current) => current.projects);
+	const [scope, setScope] = useState("");
+	const [reload, setReload] = useState(0);
+	const projectId = projects[scope]?.id ?? null;
 	return (
 		<div className="flex flex-col gap-3">
-			{agents.length === 0 ? (
-				<div className="flex items-center gap-2 text-xs text-muted-foreground">
-					Checking your agents.
-					<Button variant="secondary" size="sm" onClick={() => void refreshAgents()}>
-						Retry
-					</Button>
-				</div>
-			) : (
-				agents.map((agent) => <AgentAccount key={agent.kind} agent={agent} />)
-			)}
+			<label className="flex items-center justify-between gap-2 text-sm">
+				Scope
+				<select
+					className="max-w-64 truncate rounded-sm border bg-background px-2 py-1"
+					value={projectId ?? ""}
+					onChange={(e) => setScope(e.target.value)}
+				>
+					<option value="">This machine</option>
+					{Object.values(projects).map((p) => (
+						<option key={p.id} value={p.id}>
+							{p.name}
+						</option>
+					))}
+				</select>
+			</label>
+			<ProviderRows
+				key={JSON.stringify([projectId, reload])}
+				projectId={projectId}
+				retry={() => {
+					setReload((n) => n + 1);
+					void refreshAgents();
+				}}
+			/>
 		</div>
 	);
 };
 
+function ProviderRows({ projectId, retry }: { projectId: string | null; retry: () => void }) {
+	const refreshed = useAppState((current) => current.agents);
+	const [agents, setAgents] = useState<readonly AgentInfo[]>([]);
+	const [selected, select] = useState<Record<string, string>>({});
+	const [adding, setAdding] = useState(false);
+	const [kind, setKind] = useState<AgentInfo["kind"]>("codex");
+	const [name, setName] = useState("");
+	const [refresh, reload] = useState(0);
+	const [view, setView] = useState<RegistryView | null>(null);
+	const [busy, setBusy] = useState<string | null>(null);
+	const [failed, setFailed] = useState<string | null>(null);
+
+	useEffect(() => {
+		let current = true;
+		if (!refreshed.length && refresh === 0) return;
+		void callDaemon((d) => d.providerCapabilities({ version: 2, projectId })).then(
+			(result) => {
+				if (current) {
+					setView(result.registry);
+					setAgents(result.agents);
+					setFailed(null);
+				}
+			},
+			() => {
+				if (current) setFailed("load");
+			},
+		);
+		return () => {
+			current = false;
+		};
+	}, [projectId, refreshed, refresh]);
+	const save = async (instanceId: string, change: ChangeProvider["change"]) => {
+		if (!view || busy) return;
+		setBusy(instanceId);
+		setFailed(null);
+		try {
+			setView(
+				await callDaemon((d) =>
+					d.changeProvider({ version: 2, projectId, expectedRevision: view.revision, instanceId, change }),
+				),
+			);
+		} catch {
+			setFailed(instanceId);
+		} finally {
+			setBusy(null);
+		}
+	};
+	if (!view || !agents.length)
+		return (
+			<div className="flex items-center gap-2 text-xs text-muted-foreground">
+				{failed ? "Could not load providers." : "Checking your agents."}
+				<Button variant="secondary" size="sm" onClick={retry}>
+					Retry
+				</Button>
+			</div>
+		);
+	return (
+		<>
+			{projectId === null &&
+				(adding ? (
+					<form
+						className="flex flex-wrap items-center gap-2 text-sm"
+						onSubmit={async (event) => {
+							event.preventDefault();
+							if (!name.trim() || busy) return;
+							setBusy("add");
+							try {
+								const next = await callDaemon((d) =>
+									d.addProviderProfile({ agent: kind, displayName: name.trim(), expectedRevision: view.revision }),
+								);
+								const added = next.instances.at(-1);
+								if (added) select((current) => ({ ...current, [kind]: added.id }));
+								setName("");
+								setAdding(false);
+								reload((n) => n + 1);
+							} catch {
+								toast("Could not create profile. Refresh and use a unique name.");
+							} finally {
+								setBusy(null);
+							}
+						}}
+					>
+						<select
+							aria-label="Provider"
+							className="rounded-sm border bg-background p-1"
+							value={kind}
+							onChange={(e) => setKind(e.target.value === "claude" ? "claude" : "codex")}
+						>
+							<option value="codex">Codex</option>
+							<option value="claude">Claude</option>
+						</select>
+						<input
+							aria-label="Account name"
+							className="min-w-0 flex-1 rounded-sm border px-2 py-1"
+							placeholder="Work"
+							maxLength={64}
+							value={name}
+							onChange={(e) => setName(e.target.value)}
+						/>
+						<Button type="submit" size="sm" disabled={!name.trim() || !!busy}>
+							Create profile
+						</Button>
+						<Button type="button" size="sm" variant="ghost" onClick={() => setAdding(false)}>
+							Cancel
+						</Button>
+					</form>
+				) : (
+					<Button className="self-end rounded-sm" size="sm" variant="secondary" onClick={() => setAdding(true)}>
+						+ Add account
+					</Button>
+				))}
+			{failed === "load" && <span role="alert">Could not refresh provider status.</span>}
+			{agents
+				.filter((a) => !a.providerInstanceId)
+				.map((base) => {
+					const choices = agents.filter((a) => a.kind === base.kind);
+					const agent = choices.find((a) => a.providerInstanceId === selected[base.kind]) ?? base;
+					const profile = view.instances.find(
+						(p) => p.id === (agent.providerInstanceId ?? `${agent.kind}:${agent.authMode}`),
+					);
+					if (!profile) return null;
+					const disabled = busy !== null || profile.blocked === "administrator";
+					const controls = (
+						<div key={profile.id} className="ml-auto flex flex-wrap items-center justify-end gap-2 text-xs">
+							{choices.length > 1 && (
+								<select
+									aria-label={providers[base.kind].name + " account"}
+									className="max-w-40 truncate rounded-sm border bg-background p-1"
+									value={agent.providerInstanceId ?? ""}
+									onChange={(e) => select({ ...selected, [base.kind]: e.target.value })}
+								>
+									{choices.map((a) => (
+										<option key={a.providerInstanceId ?? "default"} value={a.providerInstanceId ?? ""}>
+											{a.providerInstanceId
+												? view.instances.find((p) => p.id === a.providerInstanceId)?.displayName
+												: "Provider default"}
+										</option>
+									))}
+								</select>
+							)}
+							{busy === profile.id && <span role="status">Saving…</span>}
+							{failed === profile.id && (
+								<span role="alert">
+									Could not save.{" "}
+									<Button variant="ghost" size="sm" onClick={retry}>
+										Retry
+									</Button>
+								</span>
+							)}
+							{profile.blocked === "administrator" && <span>Disabled by administrator</span>}
+							{projectId === null ? (
+								<label htmlFor={profile.id} className="flex items-center gap-2">
+									Enabled
+									<Switch
+										id={profile.id}
+										aria-label={profile.displayName + " enabled"}
+										checked={profile.globalEnabled}
+										disabled={disabled}
+										onCheckedChange={(on) =>
+											void save(profile.id, { kind: "availability", rule: on ? "enable" : "disable" })
+										}
+									/>
+								</label>
+							) : (
+								<>
+									<select
+										className="rounded-sm border bg-background px-2 py-1"
+										value={profile.rule}
+										aria-label={profile.displayName + " project access"}
+										disabled={disabled}
+										onChange={(event) => {
+											const rule = event.target.value;
+											if (rule === "inherit" || rule === "enable" || rule === "disable")
+												void save(profile.id, { kind: "availability", rule });
+										}}
+									>
+										<option value="inherit">Inherit ({profile.globalEnabled ? "on" : "off"})</option>
+										<option value="enable">Enable</option>
+										<option value="disable">Disable</option>
+									</select>
+									<label className="flex items-center gap-1">
+										<input
+											type="checkbox"
+											aria-label={profile.displayName + " preferred"}
+											checked={profile.preferred}
+											disabled={disabled || !profile.enabled}
+											onChange={(event) =>
+												void save(profile.id, { kind: "preference", preferred: event.target.checked })
+											}
+										/>
+										Preferred
+									</label>
+								</>
+							)}
+						</div>
+					);
+					return projectId === null ? (
+						<div key={profile.id} className="flex flex-col gap-1">
+							<AgentAccount agent={agent} controls={controls} />
+							<div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground">
+								{agent.usageWindows?.length
+									? agent.usageWindows.map((win) => (
+											<span key={win.window}>
+												{win.window} · {win.usedPercent === null ? win.status : `${Math.round(win.usedPercent)}% used`}
+												{win.resetsAt ? ` · resets ${new Date(win.resetsAt).toLocaleString()}` : ""}
+											</span>
+										))
+									: "Usage unavailable"}
+								<Button size="xs" variant="ghost" className="ml-auto" onClick={() => reload((n) => n + 1)}>
+									Refresh
+								</Button>
+							</div>
+						</div>
+					) : (
+						<section key={profile.id} className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
+							<span>{providers[agent.kind].name}</span>
+							<span className="text-xs text-muted-foreground">
+								{agent.authMode === "subscription" ? "Subscription" : "API key"}
+							</span>
+							{controls}
+						</section>
+					);
+				})}
+		</>
+	);
+}
+
 const availabilityText = (availability: AgentAvailability) => {
 	switch (availability.status) {
 		case "ready":
-			return availability.account === null ? "Ready" : `Signed in as ${availability.account}`;
+			return [
+				availability.account === null ? "Ready" : `Signed in as ${availability.account}`,
+				availability.plan?.replaceAll("_", " ").replace(/\b[a-z]/g, (c) => c.toUpperCase()),
+			]
+				.filter(Boolean)
+				.join(" · ");
 		case "needsApiKey":
 			return "Needs an API key";
 		case "loggedOut":
@@ -232,7 +496,7 @@ const availabilityText = (availability: AgentAvailability) => {
 	}
 };
 
-const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
+const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls: ReactNode }) => {
 	const [apiKey, setApiKey] = useState("");
 	const [login, setLogin] = useState<string | null>(null);
 	const [code, setCode] = useState("");
@@ -245,12 +509,14 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 				<span className={cn("text-xs", ready ? "text-success" : "text-attention")}>
 					{ready && agent.authMode === "apiKey" ? "Key saved" : availabilityText(agent.availability)}
 				</span>
+				{controls}
 				{agent.availability.status === "unknown" ? (
 					<Button variant="ghost" size="sm" className="ml-auto" onClick={() => void refreshAgents()}>
 						Check again
 					</Button>
 				) : null}
 			</div>
+			<CliUpdates agent={agent.kind} />
 			{agent.authModes.length > 1 ? (
 				<Tabs
 					value={agent.authMode}
@@ -275,7 +541,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 						size="sm"
 						className="self-start"
 						onClick={async () => {
-							const started = await startAgentLogin(agent.kind);
+							const started = await startAgentLogin(agent.kind, agent.providerInstanceId);
 							if (started === null) return;
 							setLogin(started.authUrl);
 							// claude opens the browser itself. Codex leaves it to us.
@@ -306,7 +572,7 @@ const AgentAccount = ({ agent }: { readonly agent: AgentInfo }) => {
 							className="flex gap-1.5"
 							onSubmit={async (event) => {
 								event.preventDefault();
-								if (await submitAgentLoginCode(agent.kind, code.trim())) setCode("");
+								if (await submitAgentLoginCode(agent.kind, code.trim(), agent.providerInstanceId)) setCode("");
 							}}
 						>
 							<Input
@@ -452,3 +718,88 @@ const Notifications = () => {
 		</div>
 	);
 };
+
+function CliUpdates({ agent }: { agent: AgentInfo["kind"] }) {
+	const [status, setStatus] = useState<CliStatus | null>(null);
+	const [pending, setPending] = useState<"check" | "update" | null>("check");
+
+	useEffect(() => {
+		if (pending !== "check") return;
+		let active = true;
+		void callDaemon((d) => d.providerCli({ agent, updateFrom: null }))
+			.then(
+				(result) => {
+					if (active) setStatus(result);
+				},
+				() => {
+					if (active) setStatus(null);
+				},
+			)
+			.finally(() => {
+				if (active) setPending(null);
+			});
+		return () => {
+			active = false;
+		};
+	}, [agent, pending]);
+	const update = async () => {
+		if (!status?.installed || pending) return;
+		setPending("update");
+		try {
+			const result = await callDaemon((d) => d.providerCli({ agent, updateFrom: status.installed }));
+			setStatus(result);
+			if (result.state === "current") await refreshAgents();
+		} catch {
+			setStatus({ ...status, state: "failed" });
+		} finally {
+			setPending(null);
+		}
+	};
+	const available = status?.state === "available";
+	const label =
+		pending === "update"
+			? "Updating…"
+			: pending
+				? "Checking…"
+				: available
+					? `→ ${status.latest}${status.method === "manual" ? " · Update with your installer" : ""}`
+					: status?.state === "current"
+						? "Up to date"
+						: status?.state === "missing"
+							? "Not installed"
+							: status?.state === "busy"
+								? "CLI in use. Close provider sessions before updating."
+								: status?.state === "failed"
+									? "Update could not be verified."
+									: "Could not check for updates.";
+	return (
+		<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+			<span role="status">
+				CLI {status?.installed} {label}
+			</span>
+			{available && status.method !== "manual" ? (
+				<Button
+					className="ml-auto rounded-sm"
+					variant="secondary"
+					size="xs"
+					disabled={!!pending}
+					onClick={() => void update()}
+				>
+					Update
+				</Button>
+			) : (
+				<Button
+					className="ml-auto rounded-sm"
+					variant="ghost"
+					size="xs"
+					disabled={!!pending}
+					onClick={() => {
+						setPending("check");
+					}}
+				>
+					Check again
+				</Button>
+			)}
+		</div>
+	);
+}

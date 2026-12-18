@@ -264,8 +264,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 								<div className="grid gap-1">
 									{current.team && (
 										<p>
-											Worker model · {current.team.agent} / {current.team.model} ·{" "}
-											{current.team.maxChildren ?? "default"} total · {current.team.maxParallel ?? "default"} parallel
+											Worker model · {current.team.agent} / {current.team.model}
 										</p>
 									)}
 									{current.sourceTaskId && <div>Source {link(current.sourceTaskId)}</div>}
@@ -409,9 +408,9 @@ function CreateTask({
 	const chat = useAppState((s) =>
 		s.selectedWorkspaceId === workspaceId && s.chat?.sessionId === s.selectedSessionId ? s.chat : null,
 	);
-	const [maxChildren, setMaxChildren] = useState("3");
+
 	const [team, setTeam] = useState(false);
-	const [parallel, setParallel] = useState("2");
+
 	const [checkpoint, setCheckpoint] = useState("");
 	const messages =
 		chat?.items.filter((item) => item.kind === "user").filter((item) => !item.messageId.startsWith("copy:")) ?? [];
@@ -436,8 +435,6 @@ function CreateTask({
 					...(team
 						? {
 								team: {
-									maxChildren: Number(maxChildren),
-									maxParallel: Number(data.get("parallel")),
 									agent: worker,
 									model: String(data.get("workermodel")).trim(),
 								},
@@ -456,42 +453,14 @@ function CreateTask({
 			{!team && <Role />}
 			<label className="flex gap-2">
 				<input type="checkbox" checked={team} disabled={!!checkpoint} onChange={(e) => setTeam(e.target.checked)} />
-				Let the lead plan and delegate
+				Set worker defaults
 			</label>
 			{team && (
 				<div className="space-y-2 rounded border p-2">
 					<p>
-						The lead can start isolated workers as needed. Each worker uses your selected account. Review changes before
-						integrating.
+						Workers use your selected provider and model unless otherwise requested. Review changes before integrating.
 					</p>
 					<Provider prefix="worker" />
-					<div className="grid grid-cols-2 gap-2">
-						<label>
-							Worker limit
-							<input
-								className={field}
-								type="number"
-								required
-								min={1}
-								max={12}
-								value={maxChildren}
-								onChange={(e) => setMaxChildren(e.target.value)}
-							/>
-						</label>
-						<label>
-							In parallel
-							<input
-								className={field}
-								type="number"
-								name="parallel"
-								required
-								min={1}
-								max={Math.min(4, Number(maxChildren) || 4)}
-								value={parallel ? Math.min(Number(parallel), Number(maxChildren) || 1) : ""}
-								onChange={(e) => setParallel(e.target.value)}
-							/>
-						</label>
-					</div>
 				</div>
 			)}
 			<label className="block">

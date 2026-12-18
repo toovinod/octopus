@@ -78,6 +78,7 @@ import {
 	sessionAttachment,
 	sessionEvent,
 	setting,
+	task,
 	taskRun,
 	workspace,
 } from "../database/schema.ts";
@@ -85,17 +86,23 @@ import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../dat
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
 import { sql, notExists, isNull, and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "@repo/contracts/Workspace";
+import { makeInstanceRegistry, profileId } from "../agents/InstanceRegistry.ts";
+import { providerMaintenance } from "../agents/ProviderMaintenance.ts";
+import type { RegistryView } from "@repo/contracts/ProviderRegistry";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
+import type { UsageWindow } from "@repo/contracts/AgentSession";
 import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
+import { credentialSlot } from "../agents/CredentialStore.ts";
 import { AgentProbeSettings } from "./AgentProbeSettings.ts";
 import { unsentNotice } from "../agents/makeAgentSession.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import { SessionEvent } from "@repo/contracts/SessionEvent";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
+import { LoginProfile } from "../agents/AgentAdapter.ts";
 import { TaskTools } from "../agents/TaskTools.ts";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
@@ -113,12 +120,26 @@ const IDLE_SWEEP_INTERVAL = "30 seconds";
 
 type SessionRow = typeof agentSession.$inferSelect;
 type SessionPatch = Partial<
-	Pick<SessionRow, "agent" | "status" | "nativeSessionId" | "authMode" | "title" | "model" | "effort" | "mode">
+	Pick<
+		SessionRow,
+		| "agent"
+		| "status"
+		| "nativeSessionId"
+		| "providerInstanceId"
+		| "providerAuthEpoch"
+		| "authMode"
+		| "title"
+		| "model"
+		| "effort"
+		| "mode"
+	>
 >;
 type RestingStatus = Extract<AgentSessionStatus, "idle" | "interrupted" | "failed">;
 
 // The live agent process of one session and what the daemon tracks about its turns.
+
 interface Runtime {
+	readonly instanceKey: string;
 	readonly sessionId: string;
 	readonly workspaceId: string;
 	readonly agent: AgentKind;
@@ -244,7 +265,7 @@ const toAvailability = (error: AgentError): AgentAvailability => {
 const fromAuthStatus = (auth: AgentAuthStatus): AgentAvailability => {
 	switch (auth.status) {
 		case "loggedIn":
-			return { status: "ready", account: auth.account };
+			return { status: "ready", account: auth.account, ...(auth.plan ? { plan: auth.plan } : {}) };
 		case "loggedOut":
 			return { status: "loggedOut" };
 		case "unknown":
@@ -262,6 +283,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 	make: Effect.gen(function* () {
 		const database = yield* LocalDatabase;
 		const credentials = yield* CredentialStore;
+		const registry = yield* makeInstanceRegistry;
 		const workspaceLock = yield* WorkspaceLock;
 		const projects = yield* ProjectService;
 		const claude = yield* ClaudeAdapter;
@@ -279,6 +301,21 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		// so each delta is either in the snapshot or reaches the subscriber, never both or neither.
 		const liveLock = yield* Semaphore.make(1);
 		const sessionChanges = yield* PubSub.unbounded<AgentSession>();
+		const maintenance = yield* providerMaintenance;
+		const windows = new Map<string, Map<string, UsageWindow>>();
+		const named = (id: string) => id.includes(":subscription:");
+		const directory = (id: string) => join(dataDir, "provider-profiles", id.split(":").at(-1) ?? "");
+		const privateHome = Effect.fnUntraced(function* (id: string) {
+			if (!/^(codex|claude):subscription:[a-f0-9-]{36}$/.test(id)) return yield* Effect.fail("invalid");
+			const dir = directory(id);
+			yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+			if (
+				(yield* fs.realPath(dir)) !== join(yield* fs.realPath(dataDir), "provider-profiles", id.split(":").at(-1) ?? "")
+			)
+				return yield* Effect.fail("invalid");
+			yield* fs.chmod(dir, 0o700);
+			return dir;
+		});
 		const runtimes = new Map<string, Runtime>();
 		const processLocks = yield* RcMap.make({ lookup: (_sessionId: string) => Semaphore.make(1) });
 		// A send and a stop must agree on which process owns the session, even as other sessions start or stop.
@@ -292,19 +329,30 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const consumers = yield* Scope.fork(yield* Effect.scope);
 		// Model lists come from the agents and rarely change, so each is fetched once per sign-in.
 		// The account decides which models an agent offers, so a new key or auth mode fetches it again.
-		const modelCache = new Map<AgentKind, AgentModels>();
-		const forgetModels = (agent: AgentKind) => void modelCache.delete(agent);
+		const modelCache = new Map<string, AgentModels>();
+		const generations = new Map<AgentKind, number>();
+		const forgetModels = (agent: AgentKind) => {
+			generations.set(agent, (generations.get(agent) ?? 0) + 1);
+			for (const key of modelCache.keys()) if (key.startsWith(`${agent}:`)) modelCache.delete(key);
+		};
 		// A finished sign-in changes the account, and with it the models the agent offers. Clients hear about it
 		// here instead of asking again.
 		// Only recent results matter, so a client that stops reading cannot make the backlog grow.
 		const agentLogins = yield* PubSub.sliding<AgentLoginResult>(16);
-		const loginsOf = (agent: AgentKind, results: Stream.Stream<{ readonly success: boolean }>) =>
-			Stream.map(results, ({ success }): AgentLoginResult => ({ agent, success }));
+		const loginsOf = (
+			agent: AgentKind,
+			results: Stream.Stream<{ readonly success: boolean; readonly instanceId?: string }>,
+		) => Stream.map(results, ({ success, instanceId }) => ({ agent, success, instanceId }));
 		yield* Stream.merge(loginsOf("claude", claude.loginResults), loginsOf("codex", codex.loginResults)).pipe(
 			Stream.runForEach((result) =>
 				Effect.gen(function* () {
-					if (result.success) forgetModels(result.agent);
-					yield* PubSub.publish(agentLogins, result);
+					if (result.success) {
+						forgetModels(result.agent);
+						yield* registry
+							.rotate(result.agent, "subscription", result.instanceId)
+							.pipe(Effect.catch(() => Effect.logWarning("Could not advance provider sign-in epoch")));
+					}
+					yield* PubSub.publish(agentLogins, { agent: result.agent, success: result.success });
 				}),
 			),
 			Effect.forkScoped,
@@ -466,6 +514,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Stored events are written before they are published, so a subscriber never misses one.
 		const record = Effect.fnUntraced(function* (runtime: Runtime, event: AgentEvent) {
+			if (event.type === "rateLimit.updated") {
+				const seen = windows.get(runtime.instanceKey) ?? new Map<string, UsageWindow>();
+				seen.set(event.window, event);
+				windows.set(runtime.instanceKey, seen);
+			}
 			const { sessionId } = runtime;
 			const createdAt = yield* nowIso;
 			if (isLiveOnly(event)) {
@@ -605,12 +658,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			);
 
 		// Old installations inferred the mode from the keychain. Preserve their last mode without opening it.
-		const authModeOf = Effect.fnUntraced(function* (agent: AgentKind, sessionMode?: AgentAuthMode) {
+		const authModeOf = Effect.fnUntraced(function* (agent: AgentKind) {
 			const chosen = decodeAuthMode(yield* readSetting(authModeSetting(agent)));
 			if (Option.isSome(chosen)) return chosen.value;
 			if (!adapters[agent].authModes.includes("subscription")) return "apiKey";
-			// Resuming a legacy session must not inherit a different session's billing mode.
-			if (sessionMode !== undefined) return sessionMode;
+
 			if ((yield* readSetting(keySetting(agent))) === "yes") return "apiKey";
 			const [last] = yield* database.query((db) =>
 				db
@@ -631,16 +683,28 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			forgetModels(agent);
 		});
 
-		const startLogin = Effect.fn("SessionService.startLogin")(function* (agent: AgentKind) {
-			return { authUrl: yield* agent === "claude" ? claude.startLogin : codex.startLogin };
+		const startLogin = Effect.fn("SessionService.startLogin")(function* (agent: AgentKind, id?: string) {
+			const login = agent === "claude" ? claude.startLogin : codex.startLogin;
+			if (!id || id === profileId(agent, "subscription")) return { authUrl: yield* login };
+			const error = new AuthModeNotAllowedError({ agent, mode: "subscription" });
+			const view = yield* registry.list({ version: 2, projectId: null }).pipe(Effect.mapError(() => error));
+			if (!view.instances.some((p) => p.id === id && p.agent === agent && named(id))) return yield* error;
+			const dir = yield* privateHome(id).pipe(Effect.mapError(() => error));
+			return { authUrl: yield* login.pipe(Effect.provideService(LoginProfile, { id, dir })) };
 		});
 
 		// Codex's sign-in returns to its own callback server, so only Claude ever waits for a pasted code.
-		const submitLoginCode = Effect.fn("SessionService.submitLoginCode")(function* (agent: AgentKind, code: string) {
+		const submitLoginCode = Effect.fn("SessionService.submitLoginCode")(function* (
+			agent: AgentKind,
+			code: string,
+			id?: string,
+		) {
 			if (agent === "codex") {
 				return yield* new LoginNotPendingError({ agent });
 			}
-			yield* claude.submitLoginCode(code);
+			yield* claude
+				.submitLoginCode(code)
+				.pipe(Effect.provideService(LoginProfile, id && named(id) ? { id, dir: directory(id) } : undefined));
 		});
 
 		const deniedKeys = new Set<AgentKind>();
@@ -651,14 +715,32 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			yield* saveSetting(keySetting(agent), present ? "yes" : "no");
 		});
 
-		const authFor = Effect.fnUntraced(function* ({ agent, authMode }: SessionRow) {
-			if ((yield* authModeOf(agent, authMode)) === "subscription") {
+		const authFor = Effect.fnUntraced(function* ({ agent, authMode, providerInstanceId }: SessionRow) {
+			if (authMode === "subscription") {
+				if (providerInstanceId && named(providerInstanceId)) {
+					const profileDir = yield* privateHome(providerInstanceId).pipe(
+						Effect.mapError(
+							() =>
+								new AgentUnavailableError({
+									agent,
+									availability: { status: "unknown", message: "Private provider directory unavailable." },
+								}),
+						),
+					);
+					return { mode: "subscription" as const, profileDir };
+				}
 				return { mode: "subscription" } satisfies StartSessionInput["auth"];
 			}
 			const presence = yield* readSetting(keySetting(agent));
 			if (presence === "no")
 				return yield* new AgentUnavailableError({ agent, availability: { status: "needsApiKey" } });
-			const apiKey = yield* credentials.get(agent).pipe(
+			const slot = credentialSlot(agent, providerInstanceId ?? profileId(agent, authMode));
+			if (!slot)
+				return yield* new AgentUnavailableError({
+					agent,
+					availability: { status: "unknown", message: "Invalid provider instance." },
+				});
+			const apiKey = yield* credentials.get(slot).pipe(
 				Effect.catchTag("CredentialStoreError", () => {
 					deniedKeys.add(agent);
 					return Effect.fail(
@@ -695,6 +777,22 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const taskTools = yield* Effect.serviceOption(TaskTools);
+		const taskBinding = (id: string) =>
+			database
+				.query((db) =>
+					db
+						.select({
+							conversation: sql<number>`coalesce(json_extract(${task.state}, '$.conversation'),0)`,
+							billing: sql<string | null>`json_extract(${task.state}, '$.billing')`,
+							sharedRead: sql<number>`coalesce(json_extract(${task.state}, '$.sharedRead'),0)`,
+							status: task.status,
+						})
+						.from(taskRun)
+						.innerJoin(task, eq(task.id, taskRun.taskId))
+						.where(eq(taskRun.sessionId, id))
+						.limit(1),
+				)
+				.pipe(Effect.map((rows) => rows[0]));
 		// Forks and provider changes start without a native conversation.
 		const priorConversation = Effect.fnUntraced(function* (sessionId: string) {
 			const rows = yield* database.query((db) =>
@@ -720,13 +818,129 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				.join("\n")
 				.slice(-48000);
 		});
+		const checkProfile = Effect.fnUntraced(function* (
+			workspaceId: string,
+			agent: AgentKind,
+			billing: AgentAuthMode,
+			requested?: string,
+		) {
+			const unavailable = new AgentUnavailableError({
+				agent,
+				availability: { status: "unknown", message: "Provider instance unavailable or disabled for this project." },
+			});
+			const [root] = yield* database.query((db) =>
+				db.select({ projectId: workspace.projectId }).from(workspace).where(eq(workspace.id, workspaceId)),
+			);
+			if (!root) return yield* unavailable;
+			const profiles = yield* registry
+				.list({ version: 2, projectId: root.projectId })
+				.pipe(Effect.mapError(() => unavailable));
+			const profile = profiles.instances.find(
+				(p) => p.id === (requested ?? profileId(agent, billing)) && p.agent === agent && p.billing === billing,
+			);
+			if (
+				!profile?.enabled ||
+				(requested !== undefined && requested !== profile.id) ||
+				!adapters[agent].authModes.includes(billing)
+			)
+				return yield* unavailable;
+			return profile;
+		});
+		const verifyBinding = Effect.fnUntraced(function* (row: SessionRow) {
+			const profile = yield* checkProfile(
+				row.workspaceId,
+				row.agent,
+				row.authMode,
+				row.providerInstanceId ?? undefined,
+			);
+			if (row.providerAuthEpoch !== null && profile.authEpoch !== row.providerAuthEpoch)
+				return yield* new AgentUnavailableError({
+					agent: row.agent,
+					availability: {
+						status: "unknown",
+						message: "Provider credentials changed. Start a new conversation to use the current sign-in.",
+					},
+				});
+			return profile;
+		});
+		const validateSelection = Effect.fnUntraced(function* (
+			row: Pick<SessionRow, "agent" | "model" | "effort" | "providerInstanceId" | "authMode">,
+			runtimeAuth?: AgentAuth,
+		) {
+			const id = row.providerInstanceId ?? profileId(row.agent, row.authMode);
+			const auth: AgentAuth = {
+				mode: "subscription",
+				...(named(id)
+					? {
+							profileDir: yield* privateHome(id).pipe(
+								Effect.mapError(
+									() =>
+										new AgentUnavailableError({
+											agent: row.agent,
+											availability: { status: "unknown", message: "Private profile unavailable." },
+										}),
+								),
+							),
+						}
+					: {}),
+			};
+			const { timeout } = yield* AgentProbeSettings;
+			const { models } = yield* modelsOf(row.agent, runtimeAuth ?? auth, id).pipe(
+				Effect.timeoutOrElse({
+					duration: timeout,
+					orElse: () => Effect.fail(new AgentProcessError({ message: "Model discovery timed out.", cause: null })),
+				}),
+				Effect.mapError(toUnavailable(row.agent)),
+			);
+			const selected = models.find((m) => m.id === row.model);
+			if (!selected || (row.effort !== null && !selected.efforts.includes(row.effort)))
+				return yield* new AgentUnavailableError({
+					agent: row.agent,
+					availability: {
+						status: "unknown",
+						message: selected ? "Unsupported reasoning effort for this model." : "Model unavailable on this account.",
+					},
+				});
+		});
+
 		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
 			if (target.status === "archived") {
 				return yield* new WorkspaceArchivedError({ workspaceId: row.workspaceId });
 			}
+			const binding = yield* verifyBinding(row);
 			const auth = yield* authFor(row);
+			if (auth.mode === "subscription") {
+				const { timeout } = yield* AgentProbeSettings;
+				const status = yield* adapters[row.agent].checkAuth(auth).pipe(
+					Effect.timeoutOrElse({
+						duration: timeout,
+						orElse: () =>
+							Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
+					}),
+					Effect.mapError(toUnavailable(row.agent)),
+				);
+				if (status.status !== "loggedIn")
+					return yield* new AgentUnavailableError({ agent: row.agent, availability: fromAuthStatus(status) });
+				if (
+					status.account &&
+					!(yield* registry
+						.observe(binding.id, binding.authEpoch, status.account)
+						.pipe(Effect.orElseSucceed(() => false)))
+				) {
+					forgetModels(row.agent);
+					return yield* new AgentUnavailableError({
+						agent: row.agent,
+						availability: {
+							status: "unknown",
+							message: "Provider account changed. Check Settings and start a new conversation.",
+						},
+					});
+				}
+			}
+			yield* validateSelection(row, auth);
+			yield* verifyBinding(row);
 			let mode = row.mode ?? defaultMode(row.agent);
 			// The project may have lost its trust since full access was chosen.
 			if (mode === "fullAccess" && !target.trusted) {
@@ -738,7 +952,18 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const scope = yield* Scope.make();
 			// Nothing else owns the process until the runtime is registered, so a failure before that stops it.
 			const runtime = yield* Effect.gen(function* () {
-				const taskInvoke = Option.isSome(taskTools) ? yield* taskTools.value.lookup(row.id) : undefined;
+				const bound = yield* taskBinding(row.id);
+				if (bound?.billing && bound.billing !== auth.mode)
+					return yield* new AgentProcessError({
+						message: "The delegated billing mode changed. Check the original account before retrying.",
+						cause: null,
+					});
+				const taskInvoke = Option.isSome(taskTools)
+					? ((yield* taskTools.value.lookup(row.id)) ??
+						(target.trusted && (!bound || bound.conversation) ? taskTools.value.chat(toSession(row)) : undefined))
+					: undefined;
+				if (bound?.sharedRead && mode !== "readOnly")
+					return yield* new AgentProcessError({ message: "Shared readers require read-only access.", cause: null });
 				const handle = yield* adapters[row.agent]
 					.startSession({
 						cwd: target.path,
@@ -753,7 +978,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					.pipe(Scope.provide(scope), Effect.mapError(toUnavailable(row.agent)));
 				const nextSequence = yield* nextSequenceOf(row.id);
 				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
+
 				const created: Runtime = {
+					instanceKey: `${row.providerInstanceId ?? profileId(row.agent, row.authMode)}@${row.providerAuthEpoch ?? 0}`,
 					priorConversation: history,
 					pendingResume: history ? { nativeSessionId: null } : undefined,
 					sessionId: row.id,
@@ -772,9 +999,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					resting: isBusy(row.status) ? "idle" : row.status,
 					status: row.status,
 				};
-				if (row.authMode !== auth.mode) {
-					yield* updateSession(row.id, { authMode: auth.mode });
-				}
+
 				return created;
 			}).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
 			runtimes.set(row.id, runtime);
@@ -792,13 +1017,30 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				// Its last events and status must be saved before the replacement reads them.
 				yield* Deferred.await(existing.done);
 			}
-			return yield* startRuntime(yield* getRow(sessionId));
+			const row = yield* getRow(sessionId);
+			if (maintenance.updating.has(row.agent))
+				return yield* new AgentUnavailableError({
+					agent: row.agent,
+					availability: { status: "unknown", message: "CLI update in progress. Try again when it finishes." },
+				});
+			const key = row.agent + ":" + row.id;
+			maintenance.starting.add(key);
+			return yield* startRuntime(row).pipe(
+				Effect.ensuring(
+					Effect.sync(() => {
+						maintenance.starting.delete(key);
+					}),
+				),
+			);
 		});
 
 		const checkImagesSupported = Effect.fnUntraced(function* (sessionId: string) {
 			const row = yield* getRow(sessionId);
+			yield* verifyBinding(row);
 			const auth = yield* authFor(row);
-			const { models } = yield* modelsOf(row.agent, auth).pipe(Effect.mapError(toUnavailable(row.agent)));
+			const { models } = yield* modelsOf(row.agent, auth, row.providerInstanceId ?? undefined).pipe(
+				Effect.mapError(toUnavailable(row.agent)),
+			);
 			const model = models.find((candidate) => candidate.id === row.model);
 			// An unlisted model is left to the agent, which knows its own models best.
 			if (model?.supportsImages === false) {
@@ -847,6 +1089,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		const sendMessage = Effect.fn("SessionService.sendMessage")(
 			function* (sessionId: string, text: string, images: ReadonlyArray<ImageData>, steer: boolean) {
+				const boundRow = yield* getRow(sessionId);
+				yield* verifyBinding(boundRow);
 				if (images.length > 0) yield* checkImagesSupported(sessionId);
 				const current = yield* ensureRuntime(sessionId);
 				const message = {
@@ -864,7 +1108,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
 				// A queued message dropped before its turn is never stored, so nothing will ask for its images.
 				const discard = Effect.forEach(message.images, ({ path }) => removeImage(path), { discard: true });
-				const queue = { beforeTurn, discard };
+				const authorize = verifyBinding(boundRow).pipe(
+					Effect.asVoid,
+					Effect.mapError(
+						() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+					),
+				);
+				const queue = { beforeTurn, discard, authorize };
 				const outgoing = runtime.priorConversation
 					? { ...message, priorConversation: runtime.priorConversation }
 					: message;
@@ -897,6 +1147,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					runtime.outstanding--;
 					yield* refreshStatus(runtime);
 				}
+				return message.id;
 			},
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
@@ -1082,11 +1333,15 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const create = Effect.fn("SessionService.create")(function* (
 			input: {
 				readonly workspaceId: string;
+				readonly providerInstanceId?: string;
 				readonly agent: AgentKind;
 				readonly model: string;
 				readonly effort: string | null;
 			},
 			beforePublish?: (id: string) => Effect.Effect<void>,
+			pinnedAuth?: AgentAuthMode,
+			initialMode?: AgentMode,
+			expectedAuthEpoch?: number,
 		) {
 			const found = yield* database.query((db) =>
 				db.$count(workspace, and(eq(workspace.id, input.workspaceId), eq(workspace.status, "active"))),
@@ -1094,19 +1349,34 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (found === 0) {
 				return yield* new WorkspaceNotFoundError({ workspaceId: input.workspaceId });
 			}
-			const authMode = yield* authModeOf(input.agent);
+			const { providerInstanceId, ...fields } = input;
+			const authMode =
+				pinnedAuth ??
+				(providerInstanceId && named(providerInstanceId) ? "subscription" : yield* authModeOf(input.agent));
+			const profile = yield* checkProfile(input.workspaceId, input.agent, authMode, providerInstanceId);
+			if (expectedAuthEpoch !== undefined && expectedAuthEpoch !== profile.authEpoch)
+				return yield* new AgentUnavailableError({
+					agent: input.agent,
+					availability: {
+						status: "unknown",
+						message: "Provider credentials changed while the task was queued. Select the account again.",
+					},
+				});
 			const now = yield* nowIso;
 			const row: SessionRow = {
 				id: yield* newId,
-				...input,
+				...fields,
+				providerInstanceId: profile.id,
+				providerAuthEpoch: profile.authEpoch,
 				nativeSessionId: null,
 				authMode,
-				mode: defaultMode(input.agent),
+				mode: initialMode ?? defaultMode(input.agent),
 				status: "idle",
 				title: null,
 				createdAt: now,
 				updatedAt: now,
 			};
+			if (providerInstanceId && !pinnedAuth) yield* validateSelection(row);
 			if (beforePublish) yield* beforePublish(row.id);
 			yield* database
 				.query((db) => db.insert(agentSession).values(row))
@@ -1210,14 +1480,26 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 
 		// Under the process lock, so a process starting meanwhile cannot miss the change.
 		const updateSettings = Effect.fn("SessionService.updateSettings")(
-			function* (sessionId: string, settings: SessionSettings, agent?: AgentKind, expectedAgent?: AgentKind) {
+			function* (
+				sessionId: string,
+				settings: SessionSettings,
+				agent?: AgentKind,
+				expectedAgent?: AgentKind,
+				instance?: string,
+			) {
 				const row = yield* getRow(sessionId);
 				if (expectedAgent !== undefined && row.agent !== expectedAgent) {
 					return yield* new ProviderChangeError({
 						message: "The provider changed. Reopen the model picker and try again.",
 					});
 				}
-				if (agent !== undefined && agent !== row.agent) {
+				const binding = yield* taskBinding(sessionId);
+				if (binding?.sharedRead && settings.mode !== "readOnly")
+					return yield* new ProviderChangeError({ message: "Shared readers require read-only access." });
+				if (
+					agent !== undefined &&
+					(agent !== row.agent || (instance !== undefined && instance !== row.providerInstanceId))
+				) {
 					const current = runtimes.get(sessionId);
 					if (isBusy(row.status) || (current && (isBusy(current.status) || current.outstanding > 0))) {
 						return yield* new ProviderChangeError({
@@ -1225,25 +1507,40 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 						});
 					}
 					if (
-						(yield* database.query((db) => db.$count(taskRun, eq(taskRun.sessionId, sessionId)))) ||
+						(binding &&
+							(!binding.conversation || ["running", "starting", "awaitingApproval"].includes(binding.status))) ||
 						(Option.isSome(taskTools) && (yield* taskTools.value.lookup(sessionId)))
 					) {
 						return yield* new ProviderChangeError({ message: "Task sessions must keep their assigned provider." });
 					}
 					const mode = row.mode === "plan" || row.mode === "readOnly" ? "plan" : "ask";
 					yield* checkModeAllowed({ ...row, agent }, mode);
-					const authMode = yield* authModeOf(agent);
+					const authMode = instance && named(instance) ? "subscription" : yield* authModeOf(agent);
+					const profile = yield* checkProfile(row.workspaceId, agent, authMode, instance).pipe(
+						Effect.catchTag("AgentUnavailableError", () =>
+							Effect.fail(new ProviderChangeError({ message: "Provider disabled or unavailable." })),
+						),
+					);
+					yield* validateSelection({ ...settings, agent, authMode, providerInstanceId: profile.id }).pipe(
+						Effect.mapError((e) => new ProviderChangeError({ message: e.message })),
+					);
 					if (current) yield* stopRuntime(current);
 					const changed = yield* updateSession(sessionId, {
 						...settings,
 						agent,
 						mode,
 						authMode,
+						providerInstanceId: profile.id,
+						providerAuthEpoch: profile.authEpoch,
 						nativeSessionId: null,
 					});
 					if (!changed) return yield* new SessionNotFoundError({ sessionId });
 					return changed;
 				}
+				if (row.model !== settings.model || row.effort !== settings.effort)
+					yield* validateSelection({ ...row, ...settings }).pipe(
+						Effect.mapError((e) => new ProviderChangeError({ message: e.message })),
+					);
 				yield* checkModeAllowed(row, settings.mode);
 				// Applied before it is stored, so a change the agent refuses never shows as the session's settings.
 				const runtime = runtimes.get(sessionId);
@@ -1468,19 +1765,25 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			}),
 		);
 
-		// Cached per agent. A change of auth mode or key forgets the agent's models, so they never mix.
-		const modelsOf = (kind: AgentKind, auth: AgentAuth) => {
+		// Never populate the current cache from a probe that finished after a login change.
+		const modelsOf = (kind: AgentKind, auth: AgentAuth, instance = profileId(kind, auth.mode)) => {
 			if (auth.mode === "apiKey") return adapters[kind].listModels(auth);
-			const cached = modelCache.get(kind);
+			const generation = generations.get(kind) ?? 0;
+			const key = `${instance}:${generation}`;
+			const cached = modelCache.get(key);
 			if (cached !== undefined) return Effect.succeed(cached);
-			return adapters[kind]
-				.listModels(auth)
-				.pipe(Effect.tap((models) => Effect.sync(() => modelCache.set(kind, models))));
+			return adapters[kind].listModels(auth).pipe(
+				Effect.tap((models) =>
+					Effect.sync(() => {
+						if ((generations.get(kind) ?? 0) === generation) modelCache.set(key, models);
+					}),
+				),
+			);
 		};
 
-		const agentInfo = Effect.fnUntraced(function* (kind: AgentKind) {
+		const agentInfo = Effect.fnUntraced(function* (kind: AgentKind, profile?: RegistryView["instances"][number]) {
 			const adapter = adapters[kind];
-			const authMode = yield* authModeOf(kind);
+			const authMode = profile?.billing ?? (yield* authModeOf(kind));
 			const hasApiKey = authMode === "apiKey" && (yield* readSetting(keySetting(kind))) === "yes";
 			const { timeout } = yield* AgentProbeSettings;
 			const withDeadline = <A, E, R>(probe: Effect.Effect<A, E, R>) =>
@@ -1495,9 +1798,39 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				);
 			// Also run in API key mode: it is what finds a missing or mismatched CLI.
 			// Discovery uses the CLI without injecting a secret. Its login never establishes API key readiness.
-			const probeAuth = { mode: "subscription" } as const;
+			const id = profile?.id ?? profileId(kind, authMode);
+			const view =
+				profile ??
+				(yield* registry
+					.list({ version: 2, projectId: null })
+					.pipe(Effect.orElseSucceed(() => undefined)))?.instances.find((p) => p.id === id);
+			const profileDir = named(id) ? yield* privateHome(id).pipe(Effect.option) : undefined;
+			if (!view || (profileDir && Option.isNone(profileDir)))
+				return new AgentInfo({
+					kind,
+					providerInstanceId: id,
+					availability: { status: "unknown", message: "Private profile unavailable." },
+					capabilities: adapter.capabilities,
+					authModes: ["subscription"],
+					authMode,
+					models: [],
+					defaultModel: "",
+				});
+			const probeAuth = { mode: "subscription", ...(profileDir ? { profileDir: profileDir.value } : {}) } as const;
 			const auth = yield* Effect.result(withDeadline(adapter.checkAuth(probeAuth)));
-			const listed = yield* Effect.result(withDeadline(modelsOf(kind, probeAuth)));
+			if (
+				authMode === "subscription" &&
+				view &&
+				Result.isSuccess(auth) &&
+				auth.success.status === "loggedIn" &&
+				auth.success.account
+			) {
+				const unchanged = yield* registry
+					.observe(id, view.authEpoch, auth.success.account)
+					.pipe(Effect.orElseSucceed(() => false));
+				if (!unchanged) forgetModels(kind);
+			}
+			const listed = yield* Effect.result(withDeadline(modelsOf(kind, probeAuth, id)));
 			if (Result.isFailure(listed)) {
 				yield* Effect.logWarning("Could not list agent models, showing none", listed.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),
@@ -1518,24 +1851,42 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 							: Result.isFailure(auth)
 								? toAvailability(auth.failure)
 								: fromAuthStatus(auth.success);
+			const usage =
+				Result.isSuccess(auth) && auth.success.status === "loggedIn" ? auth.success.usageWindows : undefined;
 			return new AgentInfo({
 				kind,
+				...(profile ? { providerInstanceId: id } : {}),
+				...(authMode === "subscription" && availability.status === "ready"
+					? { usageWindows: usage ?? [...(windows.get(`${id}@${view?.authEpoch ?? 0}`)?.values() ?? [])] }
+					: {}),
 				availability,
 				capabilities: adapter.capabilities,
-				authModes: adapter.authModes,
+				authModes: named(id) ? ["subscription"] : adapter.authModes,
 				authMode,
 				...(Result.isSuccess(listed) ? listed.success : { models: [], defaultModel: "" }),
 			});
 		});
 
-		const listAgents = Effect.forEach(AgentKind.literals, agentInfo, {
+		const listAgents = Effect.forEach(AgentKind.literals, (kind) => agentInfo(kind), {
 			concurrency: "unbounded",
 		}).pipe(Effect.withSpan("SessionService.listAgents"));
 
 		const setApiKey = (agent: AgentKind, apiKey: Redacted.Redacted<string>) =>
-			credentials.set(agent, apiKey).pipe(Effect.andThen(rememberKey(agent, true)));
+			credentials
+				.set(agent, apiKey)
+				.pipe(
+					Effect.andThen(rememberKey(agent, true)),
+					Effect.andThen(registry.rotate(agent, "apiKey")),
+					Effect.asVoid,
+				);
 		const removeApiKey = (agent: AgentKind) =>
-			credentials.remove(agent).pipe(Effect.andThen(rememberKey(agent, false)));
+			credentials
+				.remove(agent)
+				.pipe(
+					Effect.andThen(rememberKey(agent, false)),
+					Effect.andThen(registry.rotate(agent, "apiKey")),
+					Effect.asVoid,
+				);
 
 		// The requests a restart left open are cancelled and the turn it cut off ends, as when a process ends.
 		const closeCutOffHistory = Effect.fnUntraced(function* (sessionId: string) {
@@ -1602,6 +1953,28 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 		yield* projects.trustRevoked.pipe(Stream.runForEach(stopProject), Effect.forkScoped);
 
 		return {
+			providerCli: ({ agent, updateFrom }: { agent: AgentKind; updateFrom: string | null }) =>
+				maintenance
+					.check(agent, updateFrom, () => [...runtimes.values()].some((runtime) => runtime.agent === agent))
+					.pipe(
+						Effect.tap(() =>
+							Effect.sync(() => {
+								if (updateFrom) forgetModels(agent);
+							}),
+						),
+					),
+			profileAgents: (view: RegistryView) =>
+				Effect.gen(function* () {
+					const active = yield* listAgents;
+					const extra = yield* Effect.forEach(
+						view.instances.filter((p) => named(p.id)),
+						(p) => agentInfo(p.agent, p),
+						{ concurrency: "unbounded" },
+					);
+					return [...active, ...extra];
+				}),
+
+			registry,
 			listAgents,
 			setApiKey,
 			setAuthMode,
@@ -1611,10 +1984,36 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			// Both can start work in the workspace, so neither may race an archive of it.
 			fork: (id: string, before: string | null) =>
 				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
+			authModeOf,
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
+			findSession: (workspaceId: string, id: string) =>
+				getRow(id).pipe(
+					Effect.map((row) => (row.workspaceId === workspaceId ? toSession(row) : undefined)),
+					Effect.catchTag("SessionNotFoundError", () => Effect.succeed(undefined)),
+				),
 			rename,
 			updateSettings,
+			changeQueuedMessage: (
+				sessionId: string,
+				id: string,
+				change: Parameters<AgentSessionHandle["changeQueuedMessage"]>[1],
+			) =>
+				withProcessLock(
+					sessionId,
+					Effect.gen(function* () {
+						const runtime = runtimes.get(sessionId);
+						if (!runtime || runtime.ending) return "missing" as const;
+						const result = yield* runtime.handle
+							.changeQueuedMessage(id, change)
+							.pipe(Effect.mapError(toUnavailable(runtime.agent)));
+						if (result === "steered" || result === "deleted" || result === "uncertain") {
+							runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+							yield* refreshStatus(runtime);
+						}
+						return result;
+					}).pipe(Effect.uninterruptible),
+				),
 			sendMessage: (...args: Parameters<typeof sendMessage>) =>
 				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, sendMessage(...args))),
 			// It can start the agent, so like sendMessage it may not race an archive.
