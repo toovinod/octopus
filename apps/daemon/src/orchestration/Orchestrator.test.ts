@@ -385,3 +385,52 @@ test(
 		),
 	30000,
 );
+
+test("uncertain deliveries are listed and resolved only once", () =>
+	runInTempDir((dir) =>
+		withServices(join(dir, "data"))(
+			Effect.gen(function* () {
+				const projects = yield* ProjectService;
+				const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+				const workspace = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				const store = yield* makeTaskStore;
+				const tasks = yield* Orchestrator;
+				const lead = yield* store.create({
+					workspaceId: workspace.id,
+					agent: "codex",
+					model: "replay",
+					isolated: false,
+					parentId: null,
+					dependsOn: [],
+					checkpoint: null,
+					prompt: "lead",
+				});
+				const row = (id: string, status: string) => ({
+					id,
+					taskId: lead.id,
+					attempt: 0,
+					kind: "result",
+					sender: "child",
+					body: id,
+					status,
+					completionId: id,
+					generation: status === "uncertain" ? "g" : null,
+					createdAt: lead.updatedAt,
+				});
+				yield* store.save(lead, {}, "updated", "", [row("u", "uncertain"), row("v", "uncertain"), row("p", "pending")]);
+				expect((yield* tasks.inbox(lead.id)).map((d) => [d.id, d.status])).toEqual([
+					["p", "pending"],
+					["u", "uncertain"],
+					["v", "uncertain"],
+				]);
+				yield* tasks.resolveDelivery("u", "resend");
+				yield* tasks.resolveDelivery("v", "dismiss");
+				expect(yield* Effect.isFailure(tasks.resolveDelivery("p", "dismiss"))).toBe(true);
+				expect(yield* Effect.isFailure(tasks.resolveDelivery("u", "resend"))).toBe(true);
+				expect((yield* tasks.inbox(lead.id)).map((d) => [d.id, d.status, d.generation])).toEqual([
+					["p", "pending", null],
+					["u", "pending", null],
+				]);
+			}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+		),
+	));

@@ -235,6 +235,19 @@ describe("DaemonServer", () => {
 		expect(error.message).toContain("is not a git repository");
 	});
 
+	test("lists a task inbox and refuses to resolve an unknown delivery over RPC", async () => {
+		const [inbox, resolve] = await runWithDaemon((baseUrl) =>
+			Effect.gen(function* () {
+				const client = yield* DaemonClient;
+				const inbox = yield* Effect.flip(client.taskInbox({ taskId: "missing" }));
+				const resolve = yield* Effect.flip(client.resolveDelivery({ id: "missing", action: "dismiss" }));
+				return [inbox, resolve] as const;
+			}).pipe(withClient(baseUrl)),
+		);
+		expect(inbox._tag).toBe("TaskError");
+		expect(resolve).toMatchObject({ _tag: "TaskError", message: "Only uncertain deliveries can be resolved." });
+	});
+
 	test("refuses an empty API key over RPC", async () => {
 		const [empty, saved] = await runWithDaemon((baseUrl) =>
 			Effect.gen(function* () {

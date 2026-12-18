@@ -249,7 +249,7 @@ export const makeTaskStore = Effect.gen(function* () {
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
 	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
-	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string) =>
+	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string | null) =>
 		database
 			.query((db) =>
 				db

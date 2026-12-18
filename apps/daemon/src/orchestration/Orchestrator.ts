@@ -1,4 +1,11 @@
-import { HandoffTarget, TaskRole, TaskError, type Task, type TaskInput } from "@repo/contracts/TaskRpcs";
+import {
+	HandoffTarget,
+	TaskRole,
+	TaskError,
+	type Task,
+	type TaskInput,
+	type TaskDelivery,
+} from "@repo/contracts/TaskRpcs";
 import { Context, Effect, Layer, Queue, Schema, Semaphore, Stream, Clock, RcMap, PubSub } from "effect";
 import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
@@ -1136,6 +1143,36 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			list: (id: string) => guard(store.list(id)),
 			diagnostics: (id: string, before: number | null) => guard(store.diagnostics(id, before)),
 			origin: (sessionId: string) => guard(store.origin(sessionId)),
+			inbox: (taskId: string) =>
+				guard(
+					store.get(taskId).pipe(
+						Effect.andThen(store.inbox(taskId)),
+						Effect.map((rows) =>
+							rows.map(({ id, sender, completionId, status, generation, createdAt }) => ({
+								id,
+								sender,
+								completionId,
+								status: status as TaskDelivery["status"],
+								generation,
+								createdAt,
+							})),
+						),
+					),
+				),
+			// Only the user settles an uncertain wake: resend queues it for the next wake, dismiss drops it.
+			resolveDelivery: (id: string, action: "resend" | "dismiss") =>
+				guard(
+					lock.withPermit(
+						Effect.gen(function* () {
+							const changed =
+								action === "resend"
+									? yield* store.mark([id], "pending", ["uncertain"], null)
+									: yield* store.mark([id], "dismissed", ["uncertain"]);
+							if (!changed.length) return yield* rejectTask("Only uncertain deliveries can be resolved.");
+							yield* notify;
+						}),
+					),
+				),
 			watch: (id: string) => store.watch(id).pipe(Stream.mapError((error) => rejectTask(publicError(error).message))),
 			control: (id: string, action: string, text: string, requestId?: string) =>
 				guard(

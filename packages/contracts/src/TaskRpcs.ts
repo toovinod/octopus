@@ -109,11 +109,31 @@ export const TaskDiagnostics = Schema.Struct({
 	),
 });
 export type TaskDiagnostics = typeof TaskDiagnostics.Type;
+// A child result addressed to a lead that has not consumed it yet.
+export const TaskDelivery = Schema.Struct({
+	id: Schema.String,
+	sender: Schema.NullOr(Schema.String),
+	completionId: Schema.NullOr(Schema.String),
+	status: Schema.Literals(["pending", "dispatching", "retained", "uncertain"]),
+	generation: Schema.NullOr(Schema.String),
+	createdAt: Schema.String,
+});
+export type TaskDelivery = typeof TaskDelivery.Type;
 export class TaskRpcs extends RpcGroup.make(
 	Rpc.make("createTask", { payload: TaskInput, success: Task, error: TaskError }),
 	Rpc.make("taskDiagnostics", {
 		payload: { id: Schema.String, before: Schema.NullOr(Schema.Int) },
 		success: TaskDiagnostics,
+		error: TaskError,
+	}),
+	Rpc.make("taskInbox", {
+		payload: { taskId: Schema.String },
+		success: Schema.Array(TaskDelivery),
+		error: TaskError,
+	}),
+	Rpc.make("resolveDelivery", {
+		payload: { id: Schema.String, action: Schema.Literals(["resend", "dismiss"]) },
+		success: Schema.Void,
 		error: TaskError,
 	}),
 	Rpc.make("taskOrigin", {
