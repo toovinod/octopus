@@ -108,7 +108,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			yield* notify;
 			return task;
 		});
-		const finish = Effect.fnUntraced(function* (task: Task, status: Task["status"], result: string) {
+		const finish = Effect.fnUntraced(function* (
+			task: Task,
+			status: Task["status"],
+			result: string,
+			completion: string = status,
+		) {
 			const updatedAt = yield* nowIso;
 			const parent = task.parentId ? yield* store.get(task.parentId) : undefined;
 			const body = JSON.stringify({
@@ -118,6 +123,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				attempt: task.attempt,
 				result: result.slice(-7000),
 			});
+			// Every lead-delegated result is kept. Only a live lead that still owns the child is woken for it.
 			const deliver = parent && !terminal(parent) && parent.sessionId && task.delegatedBySessionId === parent.sessionId;
 			yield* store.commit(
 				[
@@ -132,7 +138,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							]
 						: []),
 				],
-				parent && deliver
+				parent && task.delegatedBySessionId
 					? [
 							{
 								id: yield* store.id,
@@ -141,7 +147,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								kind: "result",
 								sender: task.id,
 								body,
-								status: "pending",
+								status: deliver ? "pending" : "retained",
+								completionId: `${task.id}:${task.attempt}:${completion}`,
 								createdAt: updatedAt,
 							},
 						]
@@ -220,14 +227,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			let cursor: number | null = null;
 			let reply: string | undefined;
 			let last: { result: import("@repo/contracts/AgentEvent").TurnResult } | undefined;
+			let lastSequence: number | null = null;
 			pages: while (true) {
 				const page: readonly SessionEvent[] = yield* sessions.history(session.id, cursor, 100);
 				cursor = page[0]?.sequence ?? null;
-				for (const { event } of [...page].reverse()) {
+				for (const { event, sequence } of [...page].reverse()) {
 					if (event.type === "user.message") break pages;
 					if (event.type === "turn.completed") {
 						if (last) break pages;
 						last = event;
+						lastSequence = sequence;
 					}
 					if (event.type === "message.completed" && last) {
 						reply = event.text;
@@ -237,7 +246,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (page.length < 100 || cursor === null) break;
 			}
 			if (last?.result.status === "completed" && session.status === "idle")
-				return yield* finish(task, "completed", reply ?? "");
+				return yield* finish(task, "completed", reply ?? "", String(lastSequence));
 			yield* finish(
 				task,
 				session.status === "failed" ? "failed" : "interrupted",
@@ -1031,10 +1040,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							}
 							if (name === "task_wait" && !terminal(child) && (yield* Clock.currentTimeMillis) < until) return null;
 							if (name === "task_result" || name === "task_wait") {
-								const ids = (yield* store.pendingFor(lead.id, lead.attempt))
-									.filter((d) => d.sender === child.id && d.status === "pending")
-									.map((d) => d.id);
-								if (ids.length) yield* store.mark(ids, "observed");
+								// Consumes this child's unclaimed results, including ones kept while the lead was stopped.
+								const ids = (yield* store.inbox(lead.id)).filter((d) => d.sender === child.id).map((d) => d.id);
+								if (ids.length) yield* store.mark(ids, "observed", ["pending", "retained"]);
 								return JSON.stringify({ ...summary(child), result: child.result.slice(-12000) });
 							}
 							return JSON.stringify(summary(child));

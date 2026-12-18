@@ -1,8 +1,13 @@
+import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
+import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
+import type { AgentAdapter } from "../agents/AgentAdapter.ts";
+import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
@@ -125,4 +130,99 @@ test(
 			),
 		),
 	10000,
+);
+
+// A lead chat whose first turn waits for approval while it delegates, then answers each follow-up in one turn.
+// Children replay the same recording, so each waits at its approval until the test answers it.
+const reply = (text: string): AgentEvent[] => [
+	{ type: "message.completed", itemId: `reply-${text}`, text },
+	{ type: "turn.completed", turnId: `turn-${text}`, result: { status: "completed" } },
+];
+const delegationHarness = <A, E>(
+	dir: string,
+	body: (h: {
+		lead: string;
+		workspaceId: string;
+		invoke: TaskInvoke;
+		tools: (TaskInvoke | undefined)[];
+	}) => Effect.Effect<A, E, import("../testing/runServiceTest.ts").Services>,
+	data = join(dir, "data"),
+) => {
+	const tools: (TaskInvoke | undefined)[] = [];
+	const base = makeReplayAdapter({
+		...commandWithApproval,
+		turns: [commandWithApproval.turns[0] ?? [], ...Array.from({ length: 8 }, (_, i) => reply(`ack ${i}`))],
+	});
+	const codex: AgentAdapter = {
+		...base,
+		capabilities: { ...base.capabilities, modes: [...base.capabilities.modes, "readOnly"] },
+		startSession(input) {
+			tools.push(input.taskInvoke);
+			return base.startSession(input);
+		},
+	};
+	return withServices(
+		data,
+		testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+	)(
+		Effect.gen(function* () {
+			const projects = yield* ProjectService;
+			const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+			yield* projects.setTrust(project.id, true);
+			const ws = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+			const sessions = yield* SessionService;
+			const lead = yield* sessions.create({ workspaceId: ws.id, agent: "codex", model: "replay", effort: null });
+			yield* sessions.sendMessage(lead.id, "delegate", [], false);
+			const invoke = tools[0];
+			if (!invoke) return yield* Effect.die("Lead has no task tools");
+			return yield* body({ lead: lead.id, workspaceId: ws.id, invoke, tools });
+		}),
+	);
+};
+const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, timeout = "5 seconds" as const) =>
+	read.pipe(Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: done }), Effect.timeout(timeout));
+const delegate = (invoke: TaskInvoke, requestId: string) =>
+	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}` }).pipe(
+		Effect.map((r) => {
+			if (!r.success) throw Error(r.text);
+			return (JSON.parse(r.text) as { taskId: string }).taskId;
+		}),
+	);
+// Answers the child's recorded approval so its only turn completes with the recorded reply.
+const finishChild = (taskId: string) =>
+	Effect.gen(function* () {
+		const tasks = yield* Orchestrator;
+		const store = yield* makeTaskStore;
+		const child = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval" && !!t.sessionId);
+		if (!child.sessionId) return yield* Effect.die("Child has no session");
+		yield* (yield* SessionService).respondToApproval(child.sessionId, "0", "allowOnce");
+		return yield* until(
+			tasks.list(child.workspaceId).pipe(Effect.map((rows) => rows.find((r) => r.id === taskId))),
+			(t) => t?.status === "completed",
+		);
+	}).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+test(
+	"results for a stopped lead are retained and readable",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const childId = yield* delegate(invoke, "one");
+					const lead = (yield* store.list(workspaceId)).find((t) => t.conversation);
+					if (!lead) return yield* Effect.die("No lead task");
+					// The lead ends while its child still runs, as after an interrupted lead turn.
+					yield* store.save(lead, { status: "interrupted" });
+					yield* finishChild(childId);
+					const rows = yield* store.inbox(lead.id);
+					expect(rows.map((r) => [r.sender, r.status])).toEqual([[childId, "retained"]]);
+					expect(rows[0]?.completionId).toStartWith(`${childId}:1:`);
+					const read = yield* callTask(invoke, "task_result", { taskId: childId });
+					expect(read.success).toBe(true);
+					expect(yield* store.inbox(lead.id)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	20000,
 );
