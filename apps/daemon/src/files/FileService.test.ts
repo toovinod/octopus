@@ -31,7 +31,7 @@ const createWorkspace = Effect.fn("createWorkspace")(function* (tempDir: string)
 });
 
 describe("FileService", () => {
-	test("folder project reports when its file list is cut", async () => {
+	test("folder project reports a cut search index and still lists every file", async () => {
 		await runServiceTest((tempDir) =>
 			Effect.gen(function* () {
 				const fs = yield* FileSystem.FileSystem;
@@ -41,11 +41,31 @@ describe("FileService", () => {
 				const project = yield* (yield* ProjectService).add(path, false, true);
 				const { id } = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
 				for (let i = 0; i <= 20000; i++) writeFileSync(join(path, String(i)), "");
-				expect((yield* files.listDirectory(id, "")).length).toBe(20000);
+				expect((yield* files.listDirectory(id, "")).length).toBe(20001);
 				expect(yield* files.getFileIndexStatus(id)).toEqual({ truncated: true });
 			}),
 		);
 	}, 30000);
+	test("folder project keeps working around a folder it cannot read", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const files = yield* FileService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(join(path, "locked"), { recursive: true });
+				yield* fs.writeFileString(join(path, "a.txt"), "a");
+				const project = yield* (yield* ProjectService).add(path, false, true);
+				const { id } = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				yield* fs.chmod(join(path, "locked"), 0o000);
+				yield* Effect.gen(function* () {
+					expect((yield* files.listDirectory(id, "")).map((entry) => entry.name)).toEqual(["locked", "a.txt"]);
+					expect(yield* files.searchFiles(id, "")).toEqual(["a.txt"]);
+					// Opening the locked folder itself says so instead of looking empty.
+					expect(yield* Effect.flip(files.listDirectory(id, "locked"))).toMatchObject({ _tag: "FileReadError" });
+				}).pipe(Effect.ensuring(Effect.orDie(fs.chmod(join(path, "locked"), 0o700))));
+			}),
+		);
+	});
 	test("folder project lists, searches and reads without following links", async () => {
 		await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

@@ -2,9 +2,9 @@ import { type FileContent, type FileEntry, FileReadError } from "@repo/contracts
 import { Cache, Context, Effect, type FileSystem, Layer } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { indexFilePaths, rankFilePaths } from "./rankFilePaths.ts";
+import { opendir, readdir, realpath } from "node:fs/promises";
 import { readWorkspaceFile } from "./readWorkspaceFile.ts";
 import type { ChildProcessSpawner } from "effect/process";
-import { opendir, realpath } from "node:fs/promises";
 import { leavesRoot } from "./leavesRoot.ts";
 import { join, normalize } from "node:path";
 import { runGit } from "../git/runGit.ts";
@@ -17,35 +17,58 @@ export const SEARCH_FILES_LIMIT = 50;
 
 const FOLDER_FILE_LIMIT = 20_000;
 
+const isHidden = (name: string) => name === ".git" || name === "node_modules";
+
+// Nearest folders first, so a cut index keeps the files closest to the root.
 const walkFolder = (root: string) =>
 	Effect.tryPromise({
 		try: async (signal) => {
 			const paths: string[] = [];
-			const directories: string[] = [];
-			const pending = [""];
+			const directories = [""];
 			const base = await realpath(root);
-			while (pending.length) {
-				const directory = pending.pop() ?? "";
+			for (const directory of directories) {
 				const absolute = join(base, directory);
-				// A directory can become a symlink after its parent was read.
-				if ((await realpath(absolute)) !== absolute) continue;
-				for await (const entry of await opendir(absolute)) {
-					signal.throwIfAborted();
-					if (entry.name === ".git" || entry.name === "node_modules") continue;
-					const path = directory === "" ? entry.name : `${directory}/${entry.name}`;
-					if (entry.isDirectory()) {
-						pending.push(path);
-						directories.push(`${path}/`);
-					} else if (entry.isFile()) {
-						if (paths.length === FOLDER_FILE_LIMIT) return { paths, directories, truncated: true };
-						paths.push(path);
+				try {
+					// A directory can become a symlink after its parent was read.
+					if ((await realpath(absolute)) !== absolute) continue;
+					for await (const entry of await opendir(absolute)) {
+						signal.throwIfAborted();
+						if (isHidden(entry.name)) continue;
+						const path = join(directory, entry.name);
+						if (entry.isDirectory()) directories.push(path);
+						else if (entry.isFile()) {
+							if (paths.length === FOLDER_FILE_LIMIT) return { paths, truncated: true };
+							paths.push(path);
+						}
 					}
+				} catch (error) {
+					// One folder that is gone or private must not hide the rest.
+					if (directory === "" || signal.aborted) throw error;
 				}
 			}
-			return { paths, directories, truncated: false };
+			return { paths, truncated: false };
 		},
 		catch: () => new FileReadError({ path: root }),
 	});
+
+// Read directly rather than from the index, which can be cut. A folder that is gone or is a link has no children.
+const readFolder = (root: string, directory: string) =>
+	Effect.tryPromise({
+		try: async () => {
+			const absolute = join(await realpath(root), directory);
+			if ((await realpath(absolute)) !== absolute) return [];
+			return (await readdir(absolute, { withFileTypes: true }))
+				.filter((entry) => !isHidden(entry.name) && (entry.isDirectory() || entry.isFile()))
+				.map((entry) => join(directory, entry.name) + (entry.isDirectory() ? "/" : ""));
+		},
+		catch: (error) => error,
+	}).pipe(
+		Effect.catch((error) =>
+			error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")
+				? Effect.succeed([])
+				: Effect.fail(new FileReadError({ path: directory || root })),
+		),
+	);
 
 // Direct children from workspace-relative paths.
 const childrenOf = (directory: string, files: ReadonlyArray<string>): ReadonlyArray<FileEntry> => {
@@ -73,13 +96,7 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 			capacity: 8,
 			timeToLive: "1 second",
 			lookup: (root: string) =>
-				walkFolder(root).pipe(
-					Effect.map(({ paths, directories, truncated }) => ({
-						entries: [...directories, ...paths],
-						index: indexFilePaths(paths),
-						truncated,
-					})),
-				),
+				walkFolder(root).pipe(Effect.map(({ paths, truncated }) => ({ index: indexFilePaths(paths), truncated }))),
 		});
 		const getFileIndexStatus = Effect.fn("FileService.getFileIndexStatus")(function* (workspaceId: string) {
 			const { current, projectKind } = yield* workspaces.getWithProjectKind(workspaceId);
@@ -96,11 +113,7 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 				return [];
 			}
 			if (projectKind === "folder") {
-				const { entries } = yield* Cache.get(folders, root);
-				return childrenOf(
-					directory,
-					directory === "" ? entries : entries.filter((path) => path.startsWith(`${directory}/`)),
-				);
+				return childrenOf(directory, yield* readFolder(root, directory));
 			}
 			const scope = directory === "" ? [] : ["--", `:(literal)${directory}/`];
 			const output = yield* runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", ...scope]);
