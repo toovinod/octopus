@@ -81,14 +81,14 @@ export const makeTaskStore = Effect.gen(function* () {
 							const outstanding = (from: string) =>
 								and(eq(taskEffect.taskId, state.id), eq(taskEffect.attempt, attempt), eq(taskEffect.status, from));
 							// Results stay readable when the lead ends. A wake already in flight may have reached the provider.
-							for (const [from, to] of [
-								["pending", "retained"],
-								["dispatching", "uncertain"],
+							for (const [from, to, kinds] of [
+								["pending", "retained", ["result"]],
+								["dispatching", "uncertain", ["result", "message"]],
 							] as const)
 								yield* tx
 									.update(taskEffect)
 									.set({ status: to })
-									.where(and(outstanding(from), eq(taskEffect.kind, "result")));
+									.where(and(outstanding(from), inArray(taskEffect.kind, [...kinds])));
 							yield* tx
 								.update(taskEffect)
 								.set({ status: "closed" })
@@ -259,18 +259,24 @@ export const makeTaskStore = Effect.gen(function* () {
 					.returning({ id: taskEffect.id }),
 			)
 			.pipe(Effect.map((rows) => rows.map((row) => row.id)));
-	const inbox = (taskId: string) =>
+	const outstandingFor = (taskId: string) =>
+		and(
+			eq(taskEffect.taskId, taskId),
+			inArray(taskEffect.kind, ["result", "message"]),
+			inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
+		);
+	const inbox = (taskId: string) => {
+		const { body: _body, ...columns } = getTableColumns(taskEffect);
+		return database.query((db) =>
+			db.select(columns).from(taskEffect).where(outstandingFor(taskId)).orderBy(taskEffect.createdAt, taskEffect.id),
+		);
+	};
+	const undelivered = (taskId: string, sender: string) =>
 		database.query((db) =>
 			db
 				.select()
 				.from(taskEffect)
-				.where(
-					and(
-						eq(taskEffect.taskId, taskId),
-						inArray(taskEffect.kind, ["result", "message"]),
-						inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
-					),
-				)
+				.where(and(outstandingFor(taskId), eq(taskEffect.sender, sender)))
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
 	const delivery = (id: string) =>
@@ -350,6 +356,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		diagnostics,
 		mark,
 		inbox,
+		undelivered,
 		delivery,
 		changes: PubSub.subscribe(changed),
 		origin: (sessionId: string) =>
