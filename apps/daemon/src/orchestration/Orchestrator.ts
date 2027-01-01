@@ -346,7 +346,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							),
 						)
 					: task.workspaceId);
-			const startCommit = task.isolated ? yield* trees.startCommit(executionWorkspaceId) : undefined;
+			const startCommit = task.isolated
+				? yield* trees.startCommit(executionWorkspaceId, !task.executionWorkspaceId)
+				: undefined;
 			const ready = yield* lock.withPermit(
 				Effect.gen(function* () {
 					const current = yield* store.get(task.id);
@@ -1228,8 +1230,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								yield* notify;
 								return delegated(child);
 							}
+							// The task holding a checkout can be one the user started, so this looks beyond the lead's own.
+							const everyone = rows.some((t) => t.status === "queued") ? yield* store.list(current.workspaceId) : [];
 							const reason = (t: Task) => {
-								const waiting = waitingFor(t, [...rows, current]);
+								const waiting = waitingFor(t, everyone);
 								return waiting
 									? { waitingFor: { reason: waiting.kind, taskIds: waiting.tasks.map((other) => other.id) } }
 									: {};

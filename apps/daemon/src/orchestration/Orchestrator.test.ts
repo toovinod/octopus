@@ -1003,6 +1003,29 @@ test(
 						status: "queued",
 						waitingFor: { reason: "tasks", taskIds: [first] },
 					});
+					// A task the user started, which the lead does not own, can hold the checkout a child needs.
+					const mine = yield* tasks.create({
+						workspaceId,
+						agent: "codex",
+						model: "replay",
+						prompt: "mine",
+						isolated: true,
+						parentId: null,
+						dependsOn: [],
+						checkpoint: null,
+					});
+					const holder = yield* until(store.get(mine.id), (row) => row.status === "awaitingApproval");
+					yield* store.save(yield* store.get(second), {
+						dependsOn: [],
+						// A writer, as shared readers never wait for a checkout.
+						sharedRead: false,
+						executionWorkspaceId: holder.executionWorkspaceId,
+					});
+					const again = JSON.parse((yield* callTask(invoke, "task_list", {})).text) as { taskId: string }[];
+					expect(again.find((row) => row.taskId === second)).toMatchObject({
+						waitingFor: { reason: "workspace", taskIds: [mine.id] },
+					});
+					yield* finishChild(mine.id);
 					// Both share the lead's checkout, and one also names the lead as its dependency.
 					const parent = yield* leadTask(workspaceId);
 					const shared = { agent: "codex", model: "replay", prompt: "shared", isolated: false } as const;

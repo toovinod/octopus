@@ -232,9 +232,11 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				...(files.length > 40 ? ["..."] : []),
 			].join("\n");
 		}, Effect.provide(services));
-		const startCommit = Effect.fn("TaskWorktrees.startCommit")(function* (workspaceId: string) {
-			const workspace = yield* inspect(workspaceId);
-			yield* owned(workspace);
+		const startCommit = Effect.fn("TaskWorktrees.startCommit")(function* (workspaceId: string, prepared: boolean) {
+			// `prepare` has just made the same checks. A retry goes straight to its old checkout, so it needs them here.
+			const workspace = prepared
+				? yield* workspaces.get(workspaceId)
+				: yield* inspect(workspaceId).pipe(Effect.tap(owned));
 			return yield* runGit(workspace.path, ["rev-parse", "--verify", ownerRef(workspace.branch)]);
 		}, Effect.provide(services));
 		const revisions = Effect.fn("TaskWorktrees.revisions")(function* (sourceId: string, targetId: string) {

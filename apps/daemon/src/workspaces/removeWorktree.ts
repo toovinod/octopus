@@ -1,8 +1,8 @@
 import { addBranchWorktree, refExists, resolveBranchRef } from "./createWorktree.ts";
 import { WorktreeCreateError, WorktreeRemoveError } from "@repo/contracts/Workspace";
 import { KeepThroughShutdown } from "../processes/ProcessRegistry.ts";
+import { inWorktreeLine, runWorktreeGit } from "./runWorktreeGit.ts";
 import { Array as Arr, Effect, FileSystem } from "effect";
-import { runWorktreeGit } from "./runWorktreeGit.ts";
 import { runGit } from "../git/runGit.ts";
 import { join } from "node:path";
 
@@ -98,7 +98,11 @@ export const dropArchiveHeadBranch = Effect.fn("dropArchiveHeadBranch")(function
 	yield* runWorktreeGit(repositoryPath, ["branch", "-D", archiveHeadBranch(workspaceId)]);
 });
 
-const keepDetachedCommits = Effect.fn("keepDetachedCommits")(function* (worktreePath: string, workspaceId: string) {
+const keepDetachedCommits = Effect.fn("keepDetachedCommits")(function* (
+	repositoryPath: string,
+	worktreePath: string,
+	workspaceId: string,
+) {
 	const onBranch = yield* runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"]).pipe(
 		Effect.as(true),
 		Effect.catchTag("GitCommandError", () => Effect.succeed(false)),
@@ -115,7 +119,7 @@ const keepDetachedCommits = Effect.fn("keepDetachedCommits")(function* (worktree
 	]);
 	if (Number(unreachable) === 0) return;
 	const branch = archiveHeadBranch(workspaceId);
-	yield* runGit(worktreePath, ["branch", "--force", branch, "HEAD"]);
+	yield* inWorktreeLine(repositoryPath, runGit(worktreePath, ["branch", "--force", branch, "HEAD"]));
 	yield* Effect.logWarning("Kept the commits of a detached HEAD on a branch before archiving").pipe(
 		Effect.annotateLogs({ worktreePath, branch }),
 	);
@@ -133,7 +137,7 @@ export const removeWorktree = Effect.fn("removeWorktree")(
 		readonly stashChanges: boolean;
 	}) {
 		const { repositoryPath, worktreePath, workspaceId, stashChanges } = options;
-		yield* keepDetachedCommits(worktreePath, workspaceId);
+		yield* keepDetachedCommits(repositoryPath, worktreePath, workspaceId);
 		if (stashChanges) {
 			const before = yield* stashTip(worktreePath);
 			yield* runGit(worktreePath, [

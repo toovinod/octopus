@@ -92,7 +92,7 @@ test("integration is bound to the commits that were checked and reviewed", () =>
 		Effect.gen(function* () {
 			const { tasks, target, workspaces, write, fs } = yield* fixture(dir);
 			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
-			expect(yield* tasks.startCommit(child.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
+			expect(yield* tasks.startCommit(child.id, false)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
 			const commit = Effect.fnUntraced(function* (text: string) {
 				yield* write(child.path, text);
 				yield* runGit(child.path, ["commit", "-am", text]);
