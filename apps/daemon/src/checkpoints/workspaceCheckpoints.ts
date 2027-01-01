@@ -1,6 +1,6 @@
+import { Effect, FileSystem, Option } from "effect";
 import { isAbsolute, join } from "node:path";
 import { newId } from "../database/newId.ts";
-import { Effect, FileSystem } from "effect";
 import { runGit } from "../git/runGit.ts";
 
 // A checkpoint is a git tree of the workspace's files, not a commit: it needs no author and never touches
@@ -24,14 +24,24 @@ export const gitPath = (worktree: string, name: string) =>
 		Effect.map((path) => (isAbsolute(path) ? path : join(worktree, path))),
 	);
 
+// Git rereads files as new as the index. A fresh timestamp on the copy would hide an edit of the same size made in
+// the same second as the last index write.
+export const copyIndex = Effect.fn("copyIndex")(function* (worktree: string, to: string) {
+	const fs = yield* FileSystem.FileSystem;
+	const index = yield* gitPath(worktree, "index");
+	if (!(yield* fs.exists(index))) return;
+	const { mtime } = yield* fs.stat(index);
+	yield* fs.copyFile(index, to);
+	if (Option.isSome(mtime)) yield* fs.utimes(to, mtime.value, mtime.value);
+});
+
 // Every file git would track, ignored ones left out. It hashes from a copy of the real index, so only
 // files that changed since git last looked are read again.
 const snapshotTree = Effect.fn("snapshotTree")(function* (worktree: string) {
 	const fs = yield* FileSystem.FileSystem;
-	const index = yield* gitPath(worktree, "index");
 	const temporary = yield* gitPath(worktree, `octopus-index-${yield* newId}`);
 	return yield* Effect.gen(function* () {
-		if (yield* fs.exists(index)) yield* fs.copyFile(index, temporary);
+		yield* copyIndex(worktree, temporary);
 		const env = { GIT_INDEX_FILE: temporary };
 		yield* runGit(worktree, ["add", "--all"], env);
 		return yield* runGit(worktree, ["write-tree"], env);

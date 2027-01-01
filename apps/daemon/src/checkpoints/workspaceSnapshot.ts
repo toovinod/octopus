@@ -1,4 +1,4 @@
-import { gitPath, splitNul } from "./workspaceCheckpoints.ts";
+import { copyIndex, gitPath, splitNul } from "./workspaceCheckpoints.ts";
 import { Effect, FileSystem, Option, Schema } from "effect";
 import { SnapshotOmitted } from "@repo/contracts/TaskRpcs";
 import { join, relative, resolve } from "node:path";
@@ -95,17 +95,10 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 	const existing = yield* savedSnapshot(worktree, ref);
 	if (existing) return existing;
 	const fs = yield* FileSystem.FileSystem;
-	const index = yield* gitPath(worktree, "index");
 	const temporary = yield* gitPath(worktree, `octopus-index-${yield* newId}`);
 	const env = { GIT_INDEX_FILE: temporary };
 	const { head, tree, omitted } = yield* Effect.gen(function* () {
-		if (yield* fs.exists(index)) {
-			const { mtime } = yield* fs.stat(index);
-			yield* fs.copyFile(index, temporary);
-			// Git rereads files as new as the index. A fresh timestamp would hide an edit of the same size made in the
-			// same second as the last commit.
-			if (Option.isSome(mtime)) yield* fs.utimes(temporary, mtime.value, mtime.value);
-		}
+		yield* copyIndex(worktree, temporary);
 		const capture = Effect.gen(function* () {
 			yield* runGit(worktree, ["add", "--update"], env);
 			const added = include.length ? yield* pathsToAdd(worktree, include, env) : [];
