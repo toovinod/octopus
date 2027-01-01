@@ -207,6 +207,7 @@ export class TaskRpcs extends RpcGroup.make(
 				"cancel",
 				"retry",
 				"message",
+				"redirect",
 				"integrate",
 				"conflicts",
 				"handoff",

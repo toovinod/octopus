@@ -41,6 +41,7 @@ const canIntegrate = (task: Task) =>
 	task.status === "completed" && task.isolated && !!task.executionWorkspaceId && !task.checkpoint && !task.snapshot;
 const status = (task: Task) => (task.status === "awaitingApproval" ? "Needs approval" : task.status);
 type Action =
+	| "redirect"
 	| "resolve"
 	| "archive"
 	| "cancel"
@@ -606,6 +607,8 @@ function Controls({
 			? checked.review
 			: null;
 	const active = isActive(task);
+	// A running agent can take the message during its turn, or after it.
+	const choosesWhen = mode === "message" && task.status === "running";
 	async function openIntegrate() {
 		if (mode === "integrate") return setMode(null);
 		const value = await checkIntegration();
@@ -706,7 +709,7 @@ function Controls({
 												...(stale ? { acceptStaleReview: true } : {}),
 											})
 										: draft.trim();
-						if (await control(mode, text)) setMode(null);
+						if (await control(choosesWhen ? "redirect" : mode, text)) setMode(null);
 					}}
 				>
 					{mode === "resolve" ? (
@@ -824,7 +827,8 @@ function Controls({
 					>
 						{
 							{
-								message: "Send message",
+								message: choosesWhen ? "Send now" : "Send message",
+								redirect: "Send now",
 								handoff: "Confirm handoff",
 								delegate: "Create child",
 								integrate: stale ? "Integrate anyway" : "Confirm integration",
@@ -837,6 +841,18 @@ function Controls({
 							}[mode]
 						}
 					</button>
+					{choosesWhen && (
+						<button
+							type="button"
+							className={`${button} ml-1`}
+							disabled={!draft.trim()}
+							onClick={async () => {
+								if (await control("message", draft.trim())) setMode(null);
+							}}
+						>
+							Send after this turn
+						</button>
+					)}
 					<button type="button" className="ml-2" onClick={() => setMode(null)}>
 						Dismiss
 					</button>
