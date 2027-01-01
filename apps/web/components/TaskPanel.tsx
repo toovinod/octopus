@@ -607,8 +607,10 @@ function Controls({
 			? checked.review
 			: null;
 	const active = isActive(task);
-	// A running agent can take the message during its turn, or after it.
-	const choosesWhen = mode === "message" && task.status === "running";
+	// A running agent can take the message during its turn, or after it. Fixed when the form opens, so the buttons keep
+	// their meaning if the task ends while the user types.
+	const [openedRunning, setOpenedRunning] = useState(false);
+	const choosesWhen = mode === "message" && openedRunning;
 	async function openIntegrate() {
 		if (mode === "integrate") return setMode(null);
 		const value = await checkIntegration();
@@ -624,6 +626,7 @@ function Controls({
 	}
 	function toggle(action: Action) {
 		setMode(mode === action ? null : action);
+		setOpenedRunning(task.status === "running");
 		setDraft("");
 	}
 	return (

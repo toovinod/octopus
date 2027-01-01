@@ -51,6 +51,12 @@ export const makeTaskStore = Effect.gen(function* () {
 		yield* database.query((db) =>
 			db.transaction((tx) =>
 				Effect.gen(function* () {
+					// First, so a result for a lead that ends in this same commit is retained with the others.
+					if (deliveries.length)
+						yield* tx
+							.insert(taskEffect)
+							.values([...deliveries])
+							.onConflictDoNothing();
 					for (const { state, kind, detail = "", insert } of changes) {
 						const { workspaceId, attempt, status, updatedAt, sessionId, result } = state;
 						if (insert) yield* tx.insert(task).values({ id: state.id, workspaceId, status, state });
@@ -102,11 +108,6 @@ export const makeTaskStore = Effect.gen(function* () {
 								);
 						}
 					}
-					if (deliveries.length)
-						yield* tx
-							.insert(taskEffect)
-							.values([...deliveries])
-							.onConflictDoNothing();
 					if (receipt)
 						yield* tx
 							.insert(taskReceipt)
@@ -284,6 +285,18 @@ export const makeTaskStore = Effect.gen(function* () {
 			db.select(columns).from(taskEffect).where(outstandingFor(taskId)).orderBy(taskEffect.createdAt, taskEffect.id),
 		);
 	};
+	const uncertainRedirects = (taskId: string, attempt: number) =>
+		database.query((db) =>
+			db.$count(
+				taskEffect,
+				and(
+					eq(taskEffect.taskId, taskId),
+					eq(taskEffect.attempt, attempt),
+					eq(taskEffect.kind, "redirect"),
+					eq(taskEffect.status, "uncertain"),
+				),
+			),
+		);
 	const undelivered = (taskId: string, sender: string) =>
 		database.query((db) =>
 			db
@@ -370,6 +383,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		mark,
 		inbox,
 		undelivered,
+		uncertainRedirects,
 		delivery,
 		changes: PubSub.subscribe(changed),
 		origin: (sessionId: string) =>

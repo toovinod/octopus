@@ -8,7 +8,20 @@ import {
 	type TaskInput,
 	type TaskDelivery,
 } from "@repo/contracts/TaskRpcs";
-import { Context, Effect, Fiber, Layer, Queue, Schema, Semaphore, Stream, Clock, RcMap, PubSub } from "effect";
+import {
+	Context,
+	Effect,
+	Fiber,
+	Layer,
+	Queue,
+	Schedule,
+	Schema,
+	Semaphore,
+	Stream,
+	Clock,
+	RcMap,
+	PubSub,
+} from "effect";
 import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
 import { snapshotRef } from "../checkpoints/workspaceCheckpoints.ts";
@@ -92,6 +105,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		const maintenance = new Set<string>();
 		// Tasks whose kept redirects are being sent, so one task never gets two senders at once.
 		const redirecting = new Set<string>();
+		// Redirects the agent refused. They wait for their own turn, as asking again during this one gives the same answer.
+		const refused = new Set<string>();
 		const wake = yield* Queue.sliding<void>(1);
 		const notify = Queue.offer(wake, undefined);
 		const create = Effect.fn("Orchestrator.create")(function* (input: TaskInput) {
@@ -134,19 +149,22 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			yield* notify;
 			return task;
 		});
-		const finish = Effect.fnUntraced(function* (
+		// What ending a task writes: its own state, a note on its parent and the result for its lead. `latest` holds
+		// states that the same commit already changes.
+		const ending = Effect.fnUntraced(function* (
 			task: Task,
 			status: Task["status"],
 			result: string,
 			completion: string = status,
+			latest: ReadonlyMap<string, Task> = new Map(),
 		) {
 			const updatedAt = yield* nowIso;
-			const parent = task.parentId ? yield* store.get(task.parentId) : undefined;
+			const parent = task.parentId ? (latest.get(task.parentId) ?? (yield* store.get(task.parentId))) : undefined;
 			const body = resultBody({ ...task, status, result });
 			// Every lead-delegated result is kept. Only a live lead that still owns the child is woken for it.
 			const deliver = parent && !terminal(parent) && parent.sessionId && task.delegatedBySessionId === parent.sessionId;
-			yield* store.commit(
-				[
+			return {
+				changes: [
 					{
 						state: {
 							...task,
@@ -167,22 +185,32 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							]
 						: []),
 				],
-				parent && task.delegatedBySessionId
-					? [
-							{
-								id: yield* store.id,
-								taskId: parent.id,
-								attempt: parent.attempt,
-								kind: "result",
-								sender: task.id,
-								body,
-								status: deliver ? "pending" : "retained",
-								completionId: `${task.id}:${task.attempt}:${completion}`,
-								createdAt: updatedAt,
-							},
-						]
-					: [],
-			);
+				deliveries:
+					parent && task.delegatedBySessionId
+						? [
+								{
+									id: yield* store.id,
+									taskId: parent.id,
+									attempt: parent.attempt,
+									kind: "result",
+									sender: task.id,
+									body,
+									status: deliver ? "pending" : "retained",
+									completionId: `${task.id}:${task.attempt}:${completion}`,
+									createdAt: updatedAt,
+								},
+							]
+						: [],
+			};
+		});
+		const finish = Effect.fnUntraced(function* (
+			task: Task,
+			status: Task["status"],
+			result: string,
+			completion: string = status,
+		) {
+			const { changes, deliveries } = yield* ending(task, status, result, completion);
+			yield* store.commit(changes, deliveries);
 			if (task.sessionId) yield* tools.remove(task.sessionId);
 			yield* notify;
 		});
@@ -207,7 +235,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								const row = (yield* store.pendingFor(id, task.attempt)).find(
 									(d) => d.kind === "redirect" && d.status === "pending",
 								);
-								if (!row) return;
+								if (!row || refused.has(row.id)) return;
 								const generation = yield* store.id;
 								yield* store.mark([row.id], "dispatching", ["pending"], generation);
 								return { ...row, generation };
@@ -232,10 +260,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							outcome === "steered"
 								? // A task that ended meanwhile marked it uncertain, but the agent did take it.
 									store.mark([claimed.id], "steered", ["dispatching", "uncertain"])
-								: store.mark([claimed.id], outcome === "uncertain" ? "uncertain" : "pending", ["dispatching"]),
+								: outcome === "uncertain"
+									? store.mark([claimed.id], "uncertain", ["dispatching"])
+									: store
+											.mark([claimed.id], "pending", ["dispatching"])
+											// The agent did not take it, so a task that ended meanwhile never got it.
+											.pipe(Effect.andThen(store.mark([claimed.id], "closed", ["uncertain"]))),
 						);
 						// Reconciliation skips a task while a send is open, so its turn may have ended unnoticed.
 						yield* notify;
+						if (outcome === "refused") refused.add(claimed.id);
 						if (outcome === "unavailable") return true;
 					}
 				}),
@@ -245,7 +279,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		// again while the turn runs.
 		const steerKept = Effect.fnUntraced(function* (task: Task) {
 			const { id, sessionId } = task;
-			if (!sessionId || !(yield* store.pendingFor(id, task.attempt)).some((d) => d.kind === "redirect")) return;
+			const kept = (yield* store.pendingFor(id, task.attempt)).find((d) => d.kind === "redirect");
+			if (!sessionId || !kept || refused.has(kept.id)) return;
 			redirecting.add(id);
 			yield* steer(id, sessionId).pipe(
 				Effect.flatMap((waiting) => (waiting ? Effect.sleep("1 second") : Effect.void)),
@@ -385,7 +420,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (page.length < 100 || cursor === null) break;
 			}
 			if (last?.result.status === "completed" && session.status === "idle")
-				return yield* finish(task, "completed", reply ?? "", String(lastSequence));
+				return yield* finish(
+					task,
+					"completed",
+					// The reply may answer the work as it was before the redirect, so it never passes as a clean result.
+					(yield* store.uncertainRedirects(task.id, task.attempt))
+						? `${reply ?? ""}\n\n[Octopus: a redirect may not have reached this agent. Check whether the result follows it.]`
+						: (reply ?? ""),
+					String(lastSequence),
+				);
 			yield* finish(
 				task,
 				session.status === "failed" ? "failed" : "interrupted",
@@ -700,7 +743,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (task.status === "running" && task.sessionId)
 				yield* steer(task.id, task.sessionId).pipe(Effect.forkIn(scope), Effect.flatMap(Fiber.join));
 			const status = (yield* store.delivery(deliveryId))?.status;
-			return status === "steered" || status === "uncertain" ? status : "queued";
+			if (status === "closed") return "notSent";
+			if (status === "dismissed") return "uncertain";
+			return status === "steered" || status === "uncertain" || status === "sent" ? status : "queued";
 		});
 		// Completed reviews of this task's branch, oldest first. A branch that resolves conflicts of reviewed work also
 		// carries that work's reviews, which its new commits make stale.
@@ -752,6 +797,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				}),
 			).pipe(
 				Effect.catchTag("SessionNotFoundError", () => Effect.void),
+				Effect.retry({ times: 5, schedule: Schedule.exponential("1 second") }),
 				// Never release a checkout after an unconfirmed shutdown.
 				Effect.andThen(Effect.sync(() => stopping.delete(sessionId))),
 				Effect.andThen(notify),
@@ -785,24 +831,44 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						group.push(row);
 						children.set(row.parentId, group);
 					}
+					// Work a user-created task delegated belongs to the user too, also after that task ended.
+					const usersWork = new Set<string>();
 					for (const parent of ids) {
 						for (const row of children.get(parent) ?? []) {
-							if (owner && !row.delegatedBySessionId && !terminal(row))
+							if (!row.delegatedBySessionId || usersWork.has(parent)) usersWork.add(row.id);
+							if (owner && usersWork.has(row.id) && !terminal(row))
 								return yield* rejectTask(`User-created task ${row.id} is active: ${row.prompt.slice(0, 120)}`);
 							ids.add(row.id);
 						}
 					}
-					if (command) yield* store.reserve(task.workspaceId, command.id, command.fingerprint);
-					for (const row of rows.reverse()) {
-						if (!ids.has(row.id) || terminal(row)) continue;
-						yield* finish(
-							{ ...(yield* store.get(row.id)), cancelledBySessionId: owner ?? null },
+					// One commit, so a daemon that stops here leaves either all of them running or none.
+					const stopped = rows.reverse().filter((row) => ids.has(row.id) && !terminal(row));
+					const latest = new Map(rows.map((row) => [row.id, row]));
+					const changes: Parameters<typeof store.commit>[0][number][] = [];
+					const deliveries: Effect.Success<ReturnType<typeof ending>>["deliveries"] = [];
+					for (const { id: rowId } of stopped) {
+						const ended = yield* ending(
+							{ ...(latest.get(rowId) ?? (yield* store.get(rowId))), cancelledBySessionId: owner ?? null },
 							"cancelled",
 							owner ? "Cancelled by lead." : "Cancelled by user.",
+							"cancelled",
+							latest,
 						);
+						for (const change of ended.changes) latest.set(change.state.id, change.state);
+						changes.push(...ended.changes);
+						deliveries.push(...ended.deliveries);
+					}
+					if (changes.length)
+						yield* store.commit(changes, deliveries, command && { ...command, response: "Cancelled." });
+					else if (command) {
+						yield* store.reserve(task.workspaceId, command.id, command.fingerprint);
+						yield* store.respond(command.id, "Cancelled.");
+					}
+					for (const row of stopped) {
+						if (row.sessionId) yield* tools.remove(row.sessionId);
 						yield* stopSession(row);
 					}
-					if (command) yield* store.respond(command.id, "Cancelled.");
+					yield* notify;
 					return "Cancelled.";
 				}
 				case "retry": {
@@ -1402,6 +1468,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (name === "task_cancel")
 								return yield* control(child.id, "cancel", "", lead.sessionId, input.requestId ? command : undefined);
 							if (name === "task_retry") {
+								// The same limit as for starting a writer, since a chat can enter plan mode after it delegated one.
+								if (!("attempt" in caller) && child.role !== "research" && child.role !== "review") {
+									const session = yield* sessions.findSession(caller.workspaceId, caller.id);
+									if (session?.mode === "readOnly" || session?.mode === "plan")
+										return yield* rejectTask("Read-only sessions cannot authorize edits.");
+								}
 								const failedDependents = rows
 									.filter((row) => row.status === "failed" && row.failedDependencyId === child.id)
 									.map((row) => row.id);
@@ -1614,7 +1686,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						if (reserved.deliveryId !== undefined) {
 							const delivery = yield* deliver(id, reserved.deliveryId);
 							if (delivery === "uncertain") return "It may not have arrived. Check the agent's chat.";
-							return delivery === "steered" ? "Sent." : "Queued.";
+							if (delivery === "notSent") return "Not sent. The task had already ended.";
+							return delivery === "queued" ? "Queued." : "Sent.";
 						}
 						return yield* control(id, action, text).pipe(
 							Effect.tap((response) => (command ? store.respond(command.id, response) : Effect.void)),

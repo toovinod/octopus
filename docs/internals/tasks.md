@@ -19,7 +19,7 @@ Follow [DaemonRpcHandlers](../../apps/daemon/src/rpc/DaemonRpcHandlers.ts) for c
 
 Ordinary trusted chats obtain tools at provider startup. The daemon creates a supervision record on first delegation. Existing sessions with a provider-native tool catalog may need a fresh conversation. [Local routing](../proposals/v2/delegation-audit.md#local-routing-boundary) describes project settings, worker overrides and unsupported routes. Explicitly instructed coordinators receive delegation tools. A shared Codex reader stays in read-only mode. Its checkout is live and can change during analysis.
 
-A lead's `task_cancel` stops the whole delegated subtree, including queued and starting helpers. An active user-created task anywhere below the target blocks the entire stop. The error identifies it by ID and a short prompt. The user's Cancel still reaches every descendant. Supply a `requestId` to replay a stop safely across attempts.
+A lead's `task_cancel` stops the whole delegated subtree, including queued and starting helpers. An active user-created task anywhere below the target blocks the entire stop. The error identifies it by ID and a short prompt. The user's Cancel still reaches every descendant. Work that a user-created task delegated counts as the user's, also after that task ended. The stop is one commit, so a daemon that ends during it leaves every task running or every task cancelled. Supply a `requestId` to repeat a stop safely, also after the helper started a new attempt. Receipts belong to the lead's session, so a lead that is itself retried starts with none.
 
 `task_retry` requires a `taskId` and a fresh `requestId`. Optional `text` gives instructions for the new attempt. The reply lists the lead's helpers that failed solely because of this task in `failedDependents`. Retry those separately. Reusing the same request and payload returns the original reply.
 
@@ -51,8 +51,9 @@ A redirect is accepted only while the task is `starting`, `running` or `awaiting
 
 - The message is saved as a `redirect` delivery before anything is sent, and the request's receipt holds that delivery's ID. A repeated request reports the same delivery and never sends twice.
 - `steer` in the Orchestrator sends it through `SessionService.steerMessage`, which never queues in the session, so a message that still waits is always in SQLite. The orchestrator lock is held only to claim and to settle the delivery.
-- `steered` means the agent took it during the turn. `queued` means it still waits: the turn is starting, waits on the user or has ended. Reconciliation tries again while the turn runs, and otherwise gives the message its own turn before the task can complete.
-- `uncertain` means the send failed without an answer, or the daemon stopped during it. It is never sent again by itself. The user settles it with `resolveDelivery`.
+- `steered` means the agent took it during the turn. `queued` means it still waits: the turn is starting, waits on the user or has ended. Reconciliation tries again while the turn runs, and otherwise gives the message its own turn before the task can complete. A message the agent refuses is not offered again during that turn.
+- `sent` means it got its own turn. `notSent` means the task ended before the agent took it.
+- `uncertain` means the send failed without an answer, or the daemon stopped during it. It is never sent again by itself. The user settles it with `resolveDelivery`. If the task completes meanwhile, its result says that the redirect may not have arrived.
 - A redirect never answers an approval, a plan or a question, and never replaces one.
 
 ### What a review covers

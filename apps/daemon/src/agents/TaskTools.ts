@@ -83,7 +83,7 @@ const definitions = [
 	],
 	[
 		"task_redirect",
-		"Correct a working task during its current turn. The delivery in the reply is steered when the agent took it, queued when it waits, as during startup, an approval or for the next turn, or uncertain when it may not have arrived. Never resend a queued or uncertain redirect. It does not answer approvals. Reuse requestId only for retries.",
+		"Correct a working task during its current turn. The delivery in the reply is steered when the agent took it, queued when it waits, as during startup, an approval or for the next turn, uncertain when it may not have arrived, or notSent when the task ended first. Repeating a request can also show sent once it got its own turn. Never resend a queued or uncertain redirect. It does not answer approvals. Reuse requestId only for retries.",
 		Schema.Struct({ taskId, text: Schema.String, requestId }),
 	],
 	[

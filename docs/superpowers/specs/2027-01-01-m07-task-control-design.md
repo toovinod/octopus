@@ -79,3 +79,11 @@ Neon and Astra review the merged result.
 - Stopping a helper with two levels below it stops all of them, and a child created at the same moment does not run.
 - Repeating any of the three calls with the same `requestId` acts once.
 - Live, once each: a Codex lead redirects, retries and stops a Claude helper, then the same with the roles swapped. Both also finish with a review from the other provider.
+
+## Result
+
+- Live with Claude Code 2.1.358 and Codex: a lead redirected, stopped and retried a helper, then had the other provider review the work. It passed with each of them as the lead, in 109 and 98 seconds.
+- The first live run found a bug that also affected steering a Claude chat by hand. When Claude takes a message into a turn that is running a tool, it sends one result for both messages. Octopus waited for a second one, so the turn never ended.
+- A redirect also reports `sent` when it got its own turn and `notSent` when the task ended first.
+- If a helper finishes while it is unknown whether a redirect arrived, its result says so.
+- A lead cannot stop work that belongs to a user-created task below its helper, also after that task ended.

@@ -493,8 +493,14 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 					});
 				}
 				// claude may run a steer as a turn of its own, whose result follows the running turn's. The turn Octopus
-				// started ends only with the result for the last message it sent, so no result ends a later turn.
-				if (message.user_message_uuid !== undefined && message.user_message_uuid !== (yield* Ref.get(lastSent))) {
+				// started ends only with the result for the last message it sent, so no result ends a later turn. A steer
+				// that claude takes into the running turn gets no result of its own: that turn's result lists it.
+				const last = yield* Ref.get(lastSent);
+				if (
+					message.user_message_uuid !== undefined &&
+					message.user_message_uuid !== last &&
+					!message.user_message_uuids?.includes(last)
+				) {
 					yield* Effect.logDebug("Claude ended a turn a later message continues");
 					if (yield* Ref.get(interrupting)) {
 						yield* Ref.update(queuedSteer, (steer) => ({ ...steer, stoppedTurnEnded: true }));

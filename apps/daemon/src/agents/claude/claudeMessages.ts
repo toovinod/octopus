@@ -111,6 +111,7 @@ export const ClaudeMessage = Schema.Union([
 		errors: Schema.optionalKey(Schema.Array(Schema.String)),
 		// The uuid of the message whose turn this result ends.
 		user_message_uuid: Schema.optionalKey(Schema.String),
+		user_message_uuids: Schema.optionalKey(Schema.Array(Schema.String)),
 		modelUsage: Schema.optionalKey(Schema.Record(Schema.String, Schema.Struct({ contextWindow: Schema.Int }))),
 	}),
 	Schema.Struct({

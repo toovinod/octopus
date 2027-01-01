@@ -1,23 +1,23 @@
+import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
 import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
-import { AgentProcessError, type AgentAdapter } from "../agents/AgentAdapter.ts";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
 import { Deferred, Effect, Fiber, FileSystem, Schedule } from "effect";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
+import { agentSession, taskEffect } from "../database/schema.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { waitingFor } from "@repo/contracts/TaskRpcs";
-import { taskEffect } from "../database/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
+import { eq, inArray, sql } from "drizzle-orm";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
 import { runGit } from "../git/runGit.ts";
 import { expect, test } from "bun:test";
-import { inArray } from "drizzle-orm";
 import { join } from "node:path";
 
 test("startup delivers a pending follow-up even if the first turn finished while starting", () =>
@@ -360,7 +360,37 @@ test(
 					expect(refused.text).toContain("Keep this running");
 					expect((yield* store.get(three)).status).toBe("awaitingApproval");
 					yield* tasks.control(manual, "cancel", "");
+					// What the user's task delegated stays the user's after that task ended.
+					const { id: usersHelper } = yield* store.create(
+						{
+							workspaceId: (yield* store.get(manual)).workspaceId,
+							agent: "codex",
+							model: "replay",
+							prompt: "The user's helper",
+							parentId: manual,
+							dependsOn: [three],
+							isolated: false,
+							checkpoint: null,
+						},
+						"session-of-the-users-task",
+					);
+					expect((yield* stop).text).toContain(usersHelper);
+					yield* tasks.control(usersHelper, "cancel", "");
+					// A stop that fails halfway, here at the last task it writes, must not leave some of them stopped.
+					const database = yield* LocalDatabase;
+					yield* database.query((db) =>
+						db.run(
+							sql.raw(
+								`create trigger blockStop before update on task when new.status = 'cancelled' and new.id = '${one.id}' begin select raise(abort, 'stop here'); end`,
+							),
+						),
+					);
+					expect((yield* stop).success).toBe(false);
+					expect((yield* store.get(three)).status).toBe("awaitingApproval");
+					expect((yield* store.get(waiting)).status).toBe("queued");
+					yield* database.query((db) => db.run(sql.raw("drop trigger blockStop")));
 					expect((yield* stop).success).toBe(true);
+					expect((yield* store.inbox(two.id)).map((d) => d.status)).toEqual(["retained", "retained"]);
 					for (const id of [one.id, two.id, three, waiting]) expect((yield* store.get(id)).status).toBe("cancelled");
 					expect((yield* store.get(waiting)).attempt).toBe(0);
 					expect(
@@ -1483,12 +1513,79 @@ test("a redirect whose arrival is unknown is uncertain and never sent again by i
 					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
 					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
 					yield* Deferred.succeed(helper.gate, undefined);
-					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("first");
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					// The lead must not take the answer as one that followed the redirect.
+					expect(done.result).toStartWith("first\n\n[Octopus: a redirect may not have reached");
 					expect(attempts).toBe(1);
 					expect(yield* redirectsIn(child.sessionId)).toEqual([]);
 					expect((yield* (yield* Orchestrator).inbox(taskId)).map((d) => [d.kind, d.status])).toEqual([
 						["redirect", "uncertain"],
 					]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect the agent refuses is asked once, then gets its own turn", () => {
+	let attempts = 0;
+	const helper = steerableHelper(() =>
+		Effect.suspend(() => {
+			attempts++;
+			return Effect.fail(new AgentProtocolError({ message: "No.", cause: null }));
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					yield* Effect.sleep("1500 millis");
+					expect(attempts).toBe(1);
+					yield* Deferred.succeed(helper.gate, undefined);
+					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("corrected");
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "sent" });
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect the task never took is reported, and a chat in plan mode cannot retry a writer", () => {
+	const helper = steerableHelper(() => Effect.succeed(false));
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke, lead }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const taskId = yield* delegateHelper(invoke);
+					yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					expect((yield* callTask(invoke, "task_cancel", { taskId })).success).toBe(true);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "notSent" });
+
+					yield* store.save(yield* store.get(taskId), { role: "implementation" });
+					const database = yield* LocalDatabase;
+					const setMode = (mode: "plan" | "ask") =>
+						database.query((db) => db.update(agentSession).set({ mode }).where(eq(agentSession.id, lead)));
+					yield* setMode("plan");
+					const refused = yield* callTask(invoke, "task_retry", { taskId, requestId: "planning" });
+					expect(refused.text).toContain("Read-only sessions cannot authorize edits");
+					yield* setMode("ask");
+					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "asking" })).success).toBe(true);
+					expect(yield* sessions.findSession((yield* store.get(taskId)).workspaceId, lead)).toMatchObject({
+						mode: "ask",
+					});
 				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 			undefined,
 			undefined,
