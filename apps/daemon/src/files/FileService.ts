@@ -2,9 +2,9 @@ import { type FileContent, type FileEntry, FileReadError } from "@repo/contracts
 import { Cache, Context, Effect, type FileSystem, Layer } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { indexFilePaths, rankFilePaths } from "./rankFilePaths.ts";
-import { opendir, readdir, realpath } from "node:fs/promises";
 import { readWorkspaceFile } from "./readWorkspaceFile.ts";
 import type { ChildProcessSpawner } from "effect/process";
+import { readdir, realpath } from "node:fs/promises";
 import { leavesRoot } from "./leavesRoot.ts";
 import { join, normalize } from "node:path";
 import { runGit } from "../git/runGit.ts";
@@ -19,56 +19,46 @@ const FOLDER_FILE_LIMIT = 20_000;
 
 const isHidden = (name: string) => name === ".git" || name === "node_modules";
 
-// Nearest folders first, so a cut index keeps the files closest to the root.
-const walkFolder = (root: string) =>
-	Effect.tryPromise({
-		try: async (signal) => {
-			const paths: string[] = [];
-			const directories = [""];
-			const base = await realpath(root);
-			for (const directory of directories) {
-				const absolute = join(base, directory);
-				try {
-					// A directory can become a symlink after its parent was read.
-					if ((await realpath(absolute)) !== absolute) continue;
-					for await (const entry of await opendir(absolute)) {
-						signal.throwIfAborted();
-						if (isHidden(entry.name)) continue;
-						const path = join(directory, entry.name);
-						if (entry.isDirectory()) directories.push(path);
-						else if (entry.isFile()) {
-							if (paths.length === FOLDER_FILE_LIMIT) return { paths, truncated: true };
-							paths.push(path);
-						}
-					}
-				} catch (error) {
-					// One folder that is gone or private must not hide the rest.
-					if (directory === "" || signal.aborted) throw error;
-				}
-			}
-			return { paths, truncated: false };
-		},
-		catch: () => new FileReadError({ path: root }),
-	});
+const isCode = (error: unknown, codes: readonly string[]) =>
+	error instanceof Error && "code" in error && codes.includes(String(error.code));
 
-// Read directly rather than from the index, which can be cut. A folder that is gone or is a link has no children.
+// A folder's visible files and folders. A folder that is gone or is a link has none.
 const readFolder = (root: string, directory: string) =>
 	Effect.tryPromise({
 		try: async () => {
 			const absolute = join(await realpath(root), directory);
 			if ((await realpath(absolute)) !== absolute) return [];
-			return (await readdir(absolute, { withFileTypes: true }))
-				.filter((entry) => !isHidden(entry.name) && (entry.isDirectory() || entry.isFile()))
-				.map((entry) => join(directory, entry.name) + (entry.isDirectory() ? "/" : ""));
+			return (await readdir(absolute, { withFileTypes: true })).filter(
+				(entry) => entry.name !== ".git" && entry.name !== "node_modules" && (entry.isDirectory() || entry.isFile()),
+			);
 		},
 		catch: (error) => error,
 	}).pipe(
 		Effect.catch((error) =>
-			error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")
+			directory !== "" && isCode(error, ["ENOENT", "ENOTDIR"])
 				? Effect.succeed([])
 				: Effect.fail(new FileReadError({ path: directory || root })),
 		),
 	);
+
+// Nearest folders first, so a cut index keeps the files closest to the root.
+const walkFolder = Effect.fn("walkFolder")(function* (root: string) {
+	const paths: string[] = [];
+	const directories = [""];
+	for (const directory of directories) {
+		const entries = yield* readFolder(root, directory).pipe(
+			// One private folder must not hide the rest.
+			Effect.catch((error) => (directory === "" ? Effect.fail(error) : Effect.succeed([]))),
+		);
+		for (const entry of entries) {
+			const path = join(directory, entry.name);
+			if (entry.isDirectory()) directories.push(path);
+			else if (paths.length === FOLDER_FILE_LIMIT) return { paths, truncated: true };
+			else paths.push(path);
+		}
+	}
+	return { paths, truncated: false };
+});
 
 // Direct children from workspace-relative paths.
 const childrenOf = (directory: string, files: ReadonlyArray<string>): ReadonlyArray<FileEntry> => {
@@ -113,7 +103,13 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 				return [];
 			}
 			if (projectKind === "folder") {
-				return childrenOf(directory, yield* readFolder(root, directory));
+				// Read directly rather than from the index, which can be cut.
+				return childrenOf(
+					directory,
+					(yield* readFolder(root, directory)).map(
+						(entry) => join(directory, entry.name) + (entry.isDirectory() ? "/" : ""),
+					),
+				);
 			}
 			const scope = directory === "" ? [] : ["--", `:(literal)${directory}/`];
 			const output = yield* runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", ...scope]);
