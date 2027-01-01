@@ -46,6 +46,7 @@ import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { resolveBranchRef } from "../workspaces/createWorktree.ts";
 import { readWorkspaceFile } from "../files/readWorkspaceFile.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import { leavesRoot } from "../files/leavesRoot.ts";
 import { runGit, runGitCapped } from "./runGit.ts";
@@ -165,7 +166,8 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 
 		// An archived worktree folder is gone, and an archived in-place workspace should stay untouched.
 		const activeWorkspace = Effect.fnUntraced(function* (workspaceId: string) {
-			const current = yield* workspaces.get(workspaceId);
+			const { current, projectKind } = yield* workspaces.getWithProjectKind(workspaceId);
+			if (projectKind === "folder") return yield* new RequiresGitError({});
 			if (current.status === "archived") {
 				return yield* new WorkspaceArchivedError({ workspaceId });
 			}

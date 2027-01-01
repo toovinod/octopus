@@ -29,6 +29,7 @@ import {
 import { Workspace, WorkspaceArchivedError, WorkspaceNotFoundError } from "./Workspace.ts";
 import { DaemonInternalError } from "./DaemonInternalError.ts";
 import { FileReadError } from "./WorkspaceFile.ts";
+import { RequiresGitError } from "./Project.ts";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { Schema } from "effect";
 
@@ -49,6 +50,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			FileReadError,
 			DaemonInternalError,
@@ -65,6 +67,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			FileReadError,
 			DaemonInternalError,
@@ -73,7 +76,13 @@ export class GitRpcs extends RpcGroup.make(
 	Rpc.make("getGitStatus", {
 		payload: { workspaceId: Schema.String },
 		success: GitStatus,
-		error: Schema.Union([WorkspaceNotFoundError, WorkspaceArchivedError, GitTimeoutError, DaemonInternalError]),
+		error: Schema.Union([
+			WorkspaceNotFoundError,
+			WorkspaceArchivedError,
+			RequiresGitError,
+			GitTimeoutError,
+			DaemonInternalError,
+		]),
 	}),
 	Rpc.make("listIndexChanges", {
 		payload: { workspaceId: Schema.String },
@@ -85,7 +94,13 @@ export class GitRpcs extends RpcGroup.make(
 				conflict: Schema.Boolean,
 			}),
 		),
-		error: Schema.Union([WorkspaceNotFoundError, WorkspaceArchivedError, GitTimeoutError, DaemonInternalError]),
+		error: Schema.Union([
+			WorkspaceNotFoundError,
+			WorkspaceArchivedError,
+			RequiresGitError,
+			GitTimeoutError,
+			DaemonInternalError,
+		]),
 	}),
 	Rpc.make("setFileStaged", {
 		payload: { workspaceId: Schema.String, path: Schema.NonEmptyString, staged: Schema.Boolean },
@@ -93,6 +108,7 @@ export class GitRpcs extends RpcGroup.make(
 			CommitFailedError,
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			DaemonInternalError,
 		]),
@@ -110,6 +126,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			NothingToCommitError,
 			CommitFailedError,
@@ -121,6 +138,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			...PushError,
 			DaemonInternalError,
@@ -138,6 +156,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			...PushError,
 			...GhError,
@@ -152,6 +171,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			BranchChangedError,
 			...GhError,
@@ -166,6 +186,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			BranchChangedError,
 			...GhError,
@@ -181,6 +202,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			BranchChangedError,
 			...GhError,
@@ -194,6 +216,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			BranchChangedError,
 			...GhError,
@@ -210,6 +233,7 @@ export class GitRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			WorkspaceNotFoundError,
 			WorkspaceArchivedError,
+			RequiresGitError,
 			GitTimeoutError,
 			BranchChangedError,
 			...GhError,

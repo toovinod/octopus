@@ -7,6 +7,7 @@ import providerBinding from "./migrations/20261213104702_providerBinding/migrati
 import sessionEffort from "./migrations/20261107172147_sessionEffort/migration.sql" with { type: "text" };
 import projectTrust from "./migrations/20261107165335_projectTrust/migration.sql" with { type: "text" };
 import threadTitles from "./migrations/20261212121751_threadTitles/migration.sql" with { type: "text" };
+import projectKind from "./migrations/20270101171701_projectKind/migration.sql" with { type: "text" };
 import sessionMode from "./migrations/20261124194508_sessionMode/migration.sql" with { type: "text" };
 import taskJournal from "./migrations/20261212100258_taskJournal/migration.sql" with { type: "text" };
 import taskLookups from "./migrations/20261212104815_taskLookups/migration.sql" with { type: "text" };
@@ -34,6 +35,7 @@ const migrationFiles = [
 	{ name: "20261213103018_decisions", sql: decisions },
 	{ name: "20261213104702_providerBinding", sql: providerBinding },
 	{ name: "20261218183421_taskInbox", sql: taskInbox },
+	{ name: "20270101171701_projectKind", sql: projectKind },
 ] as const;
 
 // Mirrors drizzle's readMigrationFiles so hashes match migrations applied from the folder.

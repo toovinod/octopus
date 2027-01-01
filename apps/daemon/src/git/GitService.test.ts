@@ -43,6 +43,41 @@ const foundJson = JSON.stringify({
 });
 
 describe("GitService diff", () => {
+	test("folder project rejects Git actions before running Git or gh", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const projects = yield* ProjectService;
+				const workspaces = yield* WorkspaceService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(path);
+				const project = yield* projects.add(path, false, true);
+				const { id } = yield* workspaces.create({ kind: "inPlace", projectId: project.id });
+				const git = yield* GitService;
+				const failures = yield* Effect.all([
+					Effect.flip(workspaces.create({ kind: "worktree", projectId: project.id, name: "test" })),
+					Effect.flip(workspaces.listProjectBranches(project.id)),
+					Effect.flip(workspaces.listProjectPullRequests(project.id)),
+					Effect.flip(workspaces.listProjectIssues(project.id)),
+					Effect.flip(git.getWorkspaceDiff(id)),
+					Effect.flip(git.getFileDiff(id, "notes.txt")),
+					Effect.flip(git.getStatus(id)),
+					Effect.flip(git.listIndexChanges(id)),
+					Effect.flip(git.setFileStaged(id, "notes.txt", true)),
+					Effect.flip(git.commit(id, "test", null)),
+					Effect.flip(git.push(id)),
+					Effect.flip(git.getPullRequest(id)),
+					Effect.flip(git.createPullRequest(id, { title: "test", body: "", draft: true })),
+					Effect.flip(git.getPullRequestConversation(id)),
+					Effect.flip(git.reviewPullRequest(id, { verdict: "approve", body: "" })),
+					Effect.flip(git.mergePullRequest(id, "squash", false)),
+				]);
+				for (const failure of failures) expect(failure._tag).toBe("RequiresGitError");
+				expect(yield* fs.exists(join(path, ".git"))).toBe(false);
+			}),
+		);
+	});
+
 	test("shows committed, modified, deleted, renamed, untracked and binary changes against the base", async () => {
 		const diff = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

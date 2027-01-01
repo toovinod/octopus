@@ -198,6 +198,34 @@ const replayModels = (...ids: string[]): AgentAdapter => {
 	};
 };
 describe("SessionService", () => {
+	test("folder project keeps its chat when initialized", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const projects = yield* ProjectService;
+				const workspaces = yield* WorkspaceService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(path);
+				const project = yield* projects.add(path, false, true);
+				const { id } = yield* workspaces.create({ kind: "inPlace", projectId: project.id });
+
+				const sessions = yield* SessionService;
+				const session = yield* sessions.create({ workspaceId: id, agent: "codex", model: "replay", effort: null });
+				yield* sessions.sendMessage(session.id, "run the tests", [], false);
+				yield* waitForStatus(session.id, "awaitingApproval");
+				yield* sessions.respondToApproval(session.id, "0", "allowOnce");
+				yield* waitForStatus(session.id, "idle");
+				const events = yield* storedEvents(session.id);
+				expect(events.some((row) => row.type === "turn.completed")).toBe(true);
+				expect((yield* Effect.flip(sessions.previewRevert(session.id, "missing")))._tag).toBe("RequiresGitError");
+				expect((yield* Effect.flip(sessions.revertToMessage(session.id, "missing")))._tag).toBe("RequiresGitError");
+				expect(yield* fs.exists(join(path, ".git"))).toBe(false);
+				expect(yield* projects.add(path, true)).toMatchObject({ id: project.id, kind: "git", defaultBranch: "main" });
+				expect(yield* workspaces.get(id)).toMatchObject({ branch: "main", baseBranch: "main" });
+				expect(yield* storedEvents(session.id)).toEqual(events);
+			}),
+		);
+	});
 	test("creates idle sessions of both agents in one workspace", async () => {
 		const sessions = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

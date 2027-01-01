@@ -1,0 +1,1 @@
+ALTER TABLE `project` ADD `kind` text DEFAULT 'git' NOT NULL;

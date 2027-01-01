@@ -3,6 +3,7 @@ import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqli
 import { WorkspaceKind, WorkspaceStatus } from "@repo/contracts/Workspace";
 import { ScriptRunKind } from "@repo/contracts/ScriptRun";
 import { JobStatus } from "@repo/contracts/JobStatus";
+import { ProjectKind } from "@repo/contracts/Project";
 import { sql } from "drizzle-orm";
 
 export const project = sqliteTable(
@@ -11,6 +12,7 @@ export const project = sqliteTable(
 		id: text().primaryKey(),
 		name: text().notNull(),
 		path: text().notNull(),
+		kind: text({ enum: ProjectKind.literals }).notNull().default("git"),
 		defaultBranch: text().notNull(),
 		setupScript: text(),
 		runScript: text(),

@@ -45,6 +45,32 @@ const branchExists = (repositoryPath: string, branch: string) =>
 	);
 
 describe("WorkspaceService", () => {
+	test("folder project runs scripts and preserves files through archive and restore", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const projects = yield* ProjectService;
+				const workspaces = yield* WorkspaceService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(path);
+				const project = yield* projects.add(path, false, true);
+				const { id } = yield* workspaces.create({ kind: "inPlace", projectId: project.id });
+
+				expect(project).toMatchObject({ kind: "folder", defaultBranch: "" });
+				expect(yield* workspaces.list(project.id)).toMatchObject([{ id, branch: "", baseBranch: "", fromFork: false }]);
+				yield* projects.updateScripts(project.id, { setupScript: null, runScript: "echo hello > notes.txt" });
+				yield* workspaces.startRunScript(id);
+				expect((yield* waitForScriptRun(id))?.status).toBe("completed");
+				yield* workspaces.archive(id, { force: true });
+				expect(yield* fs.readFileString(join(path, "notes.txt"))).toBe("hello\n");
+				yield* workspaces.unarchive(id);
+				expect(yield* fs.readFileString(join(path, "notes.txt"))).toBe("hello\n");
+
+				expect(yield* fs.exists(join(path, ".git"))).toBe(false);
+			}),
+		);
+	});
+
 	test("creates a worktree on a new branch under the data dir", async () => {
 		const result = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {
