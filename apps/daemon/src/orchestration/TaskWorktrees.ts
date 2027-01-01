@@ -7,6 +7,7 @@ import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SecureRandom } from "effect/crypto";
 import { runGit } from "../git/runGit.ts";
@@ -51,6 +52,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 		const inspect = Effect.fn("inspect")(function* (id: string) {
 			const workspace = yield* workspaces.get(id);
 			const project = yield* projects.get(workspace.projectId);
+			if (project.kind === "folder") return yield* refused(new RequiresGitError({}).message);
 			if (
 				workspace.status !== "active" ||
 				!project.trusted ||

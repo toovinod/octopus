@@ -6,10 +6,11 @@ import {
 	type TaskEvent,
 	type TaskUpdate,
 } from "@repo/contracts/TaskRpcs";
+import { task, taskEvent, taskRun, taskEffect, taskReceipt, project, workspace } from "../database/schema.ts";
 import { getTableColumns, eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
-import { task, taskEvent, taskRun, taskEffect, taskReceipt } from "../database/schema.ts";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
@@ -154,6 +155,16 @@ export const makeTaskStore = Effect.gen(function* () {
 		if (input.team && (!input.team.model.trim() || input.team.model.length > 256 || input.checkpoint))
 			return yield* rejectTask("Choose a worker model and branch from HEAD for team tasks.");
 		if (input.checkpoint && !input.isolated) return yield* rejectTask("Branching needs an isolated workspace.");
+		if (input.isolated) {
+			const [owner] = yield* database.query((db) =>
+				db
+					.select({ kind: project.kind })
+					.from(workspace)
+					.innerJoin(project, eq(project.id, workspace.projectId))
+					.where(eq(workspace.id, input.workspaceId)),
+			);
+			if (owner?.kind === "folder") return yield* rejectTask(new RequiresGitError({}).message);
+		}
 		for (const id of new Set([...input.dependsOn, ...(input.parentId ? [input.parentId] : [])])) {
 			if ((yield* get(id)).workspaceId !== input.workspaceId)
 				return yield* rejectTask("Tasks must belong to the same workspace.");

@@ -151,6 +151,7 @@ const delegationHarness = <A, E>(
 		tools: (TaskInvoke | undefined)[];
 	}) => Effect.Effect<A, E, import("../testing/runServiceTest.ts").Services>,
 	data = join(dir, "data"),
+	git = true,
 ) => {
 	const tools: (TaskInvoke | undefined)[] = [];
 	const base = makeReplayAdapter({
@@ -171,7 +172,11 @@ const delegationHarness = <A, E>(
 	)(
 		Effect.gen(function* () {
 			const projects = yield* ProjectService;
-			const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+			const folder = join(dir, "folder");
+			if (!git) yield* (yield* FileSystem.FileSystem).makeDirectory(folder);
+			const project = git
+				? yield* projects.add(yield* makeTestRepository(join(dir, "repo")))
+				: yield* projects.add(folder, false, true);
 			yield* projects.setTrust(project.id, true);
 			const ws = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
 			const sessions = yield* SessionService;
@@ -579,6 +584,39 @@ test(
 					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 				);
 			}),
+		),
+	30000,
+);
+
+test(
+	"a folder project delegates to shared readers and refuses work that needs Git",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(
+				dir,
+				({ invoke, workspaceId }) =>
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+						const reader = yield* delegate(invoke, "reader");
+						const child = yield* until(
+							store.get(reader),
+							(t) => t.status === "awaitingApproval" || t.status === "failed",
+						);
+						expect(child).toMatchObject({ status: "awaitingApproval", executionWorkspaceId: workspaceId });
+						for (const [requestId, refused] of Object.entries({
+							isolated: { role: "implementation" },
+							snapshot: { role: "review", isolation: "snapshot" },
+							claude: { role: "research", agent: "claude", model: "replay" },
+						})) {
+							const reply = yield* callTask(invoke, "delegate_task", { requestId, prompt: "work", ...refused });
+							expect(reply.text).toContain("requires Git");
+						}
+						expect(yield* store.list(workspaceId)).toHaveLength(2);
+						expect(yield* (yield* FileSystem.FileSystem).exists(join(dir, "folder", ".git"))).toBe(false);
+					}),
+				undefined,
+				false,
+			),
 		),
 	30000,
 );

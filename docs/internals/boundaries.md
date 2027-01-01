@@ -10,7 +10,7 @@ Follow `rpc/FileRpcHandlers.ts` to `files/FileService.ts`, leavesRoot and readWo
 
 The daemon accepts `addProject({ path, withoutGit: true })`. A path inside a repository opens its Git root. Otherwise the project stays in place with empty branch fields. `withoutGit` takes precedence if both flags are set. Calling `addProject({ path, initialize: true })` later updates the project and its workspaces in one database transaction, preserving session IDs and history.
 
-Use the stored project kind to decide whether Git is available. Folder sessions skip checkpoint capture. Fork detection starts only if a repository appears in the folder. Revert, Git actions and worktree creation return `RequiresGitError`. Archiving stops processes and leaves the folder in place. The terminal and run script use that same folder.
+Use the stored project kind to decide whether Git is available. Folder sessions skip checkpoint capture. Fork detection starts only if a repository appears in the folder. Revert, Git actions and worktree creation return `RequiresGitError`. Delegation there allows only shared Codex readers, and every other child is refused with the same message. Archiving stops processes and leaves the folder in place. The terminal and run script use that same folder.
 
 Browsing a folder project reads one directory at a time. Search uses a short-lived index of up to 20,000 files, nearest folders first, and `getFileIndexStatus` reports whether more were left out. Both skip symlinks, `.git` and `node_modules`. Search also skips folders it cannot read.
 
