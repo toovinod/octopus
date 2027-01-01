@@ -81,7 +81,16 @@ const definitions = [
 		"Send a follow-up to a task. Reuse requestId only for retries.",
 		Schema.Struct({ taskId, text: Schema.String, requestId }),
 	],
-	["task_cancel", "Cancel a task.", Schema.Struct({ taskId })],
+	[
+		"task_retry",
+		"Retry a failed or interrupted helper, or one you cancelled, in its existing checkout. Optionally say what to change. Retry failedDependents separately. Reuse requestId only for retries.",
+		Schema.Struct({ taskId, requestId, text: Schema.optionalKey(Schema.String) }),
+	],
+	[
+		"task_cancel",
+		"Stop a helper and its delegated descendants unless a user-created task below it is active.",
+		Schema.Struct({ taskId, requestId: Schema.optionalKey(requestId) }),
+	],
 	["task_list", "List this lead's tasks.", Schema.Struct({})],
 ] as const;
 

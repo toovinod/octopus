@@ -66,6 +66,10 @@ export const Task = Schema.Struct({
 	),
 	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
+	// Null or absent on a cancelled task means the user stopped it.
+	cancelledBySessionId: Schema.optionalKey(optionalId),
+	failedDependencyId: Schema.optionalKey(optionalId),
+	retryText: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),
 	id: Schema.String,
 	sessionId: optionalId,
