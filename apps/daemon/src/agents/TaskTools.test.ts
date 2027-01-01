@@ -31,12 +31,16 @@ test("Claude's SDK server lists the shared tools, validates arguments and return
 	await client.connect(clientTransport);
 	const { tools } = await client.listTools();
 	expect(tools.map((tool) => tool.name)).toEqual(taskSpecs.map((tool) => tool.name));
-	expect(tools).toHaveLength(7);
+	const discovery = await client.callTool({ name: "provider_capabilities", arguments: {} });
+	expect(discovery.content).toEqual([{ type: "text", text: "done" }]);
 	const invalid = await client.callTool({ name: "task_result", arguments: {} });
 	expect(invalid.isError).toBe(true);
 	const result = await client.callTool({ name: "task_result", arguments: { taskId: "one" } });
 	expect(result.content).toEqual([{ type: "text", text: "done" }]);
-	expect(calls).toEqual([["task_result", { taskId: "one" }]]);
+	expect(calls).toEqual([
+		["provider_capabilities", {}],
+		["task_result", { taskId: "one" }],
+	]);
 	await client.close();
 });
 

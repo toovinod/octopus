@@ -1,13 +1,21 @@
+import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
+import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
+import type { AgentAdapter } from "../agents/AgentAdapter.ts";
+import { LocalDatabase } from "../database/LocalDatabase.ts";
+import type { AgentEvent } from "@repo/contracts/AgentEvent";
+import { taskEffect } from "../database/schema.ts";
+import { Effect, Fiber, Schedule } from "effect";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
-import { Effect, Schedule } from "effect";
 import { expect, test } from "bun:test";
+import { inArray } from "drizzle-orm";
 import { join } from "node:path";
 
 test("startup delivers a pending follow-up even if the first turn finished while starting", () =>
@@ -125,4 +133,524 @@ test(
 			),
 		),
 	10000,
+);
+
+// A lead chat whose first turn waits for approval while it delegates, then answers each follow-up in one turn.
+// Children replay the same recording, so each waits at its approval until the test answers it.
+const reply = (text: string): AgentEvent[] => [
+	{ type: "message.completed", itemId: `reply-${text}`, text },
+	{ type: "turn.completed", turnId: `turn-${text}`, result: { status: "completed" } },
+];
+const delegationHarness = <A, E>(
+	dir: string,
+	body: (h: {
+		lead: string;
+		workspaceId: string;
+		invoke: TaskInvoke;
+		tools: (TaskInvoke | undefined)[];
+	}) => Effect.Effect<A, E, import("../testing/runServiceTest.ts").Services>,
+	data = join(dir, "data"),
+) => {
+	const tools: (TaskInvoke | undefined)[] = [];
+	const base = makeReplayAdapter({
+		...commandWithApproval,
+		turns: [commandWithApproval.turns[0] ?? [], ...Array.from({ length: 8 }, (_, i) => reply(`ack ${i}`))],
+	});
+	const codex: AgentAdapter = {
+		...base,
+		capabilities: { ...base.capabilities, modes: [...base.capabilities.modes, "readOnly"] },
+		startSession(input) {
+			tools.push(input.taskInvoke);
+			return base.startSession(input);
+		},
+	};
+	return withServices(
+		data,
+		testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+	)(
+		Effect.gen(function* () {
+			const projects = yield* ProjectService;
+			const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+			yield* projects.setTrust(project.id, true);
+			const ws = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+			const sessions = yield* SessionService;
+			const lead = yield* sessions.create({ workspaceId: ws.id, agent: "codex", model: "replay", effort: null });
+			yield* sessions.sendMessage(lead.id, "delegate", [], false);
+			const invoke = tools[0];
+			if (!invoke) return yield* Effect.die("Lead has no task tools");
+			return yield* body({ lead: lead.id, workspaceId: ws.id, invoke, tools });
+		}),
+	);
+};
+const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, timeout = "5 seconds" as const) =>
+	read.pipe(Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: done }), Effect.timeout(timeout));
+const delegate = (invoke: TaskInvoke, requestId: string, extra: { dependsOn?: string[] } = {}) =>
+	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}`, ...extra }).pipe(
+		Effect.map((r) => {
+			if (!r.success) throw Error(r.text);
+			return (JSON.parse(r.text) as { taskId: string }).taskId;
+		}),
+	);
+// Answers the child's recorded approval so its only turn completes with the recorded reply.
+const finishChild = (taskId: string) =>
+	Effect.gen(function* () {
+		const tasks = yield* Orchestrator;
+		const store = yield* makeTaskStore;
+		const child = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval" && !!t.sessionId);
+		if (!child.sessionId) return yield* Effect.die("Child has no session");
+		yield* (yield* SessionService).respondToApproval(child.sessionId, "0", "allowOnce");
+		return yield* until(
+			tasks.list(child.workspaceId).pipe(Effect.map((rows) => rows.find((r) => r.id === taskId))),
+			(t) => t?.status === "completed",
+		);
+	}).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+test(
+	"results for a stopped lead are retained and readable",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const childId = yield* delegate(invoke, "one");
+					const lead = (yield* store.list(workspaceId)).find((t) => t.conversation);
+					if (!lead) return yield* Effect.die("No lead task");
+					// The lead ends while its child still runs, as after an interrupted lead turn.
+					yield* store.save(lead, { status: "interrupted" });
+					yield* finishChild(childId);
+					const rows = yield* store.inbox(lead.id);
+					expect(rows.map((r) => [r.sender, r.status])).toEqual([[childId, "retained"]]);
+					expect(rows[0]?.completionId).toStartWith(`${childId}:1:`);
+					const read = yield* callTask(invoke, "task_result", { taskId: childId });
+					expect(read.success).toBe(true);
+					expect(yield* store.inbox(lead.id)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	20000,
+);
+
+const leadTask = (workspaceId: string) =>
+	makeTaskStore.pipe(
+		Effect.flatMap((store) => store.list(workspaceId)),
+		Effect.map((rows) => rows.find((t) => t.conversation)),
+		Effect.flatMap((row) => (row ? Effect.succeed(row) : Effect.die("No lead task"))),
+		Effect.provide(SecureRandom.layerWebCrypto),
+	);
+const leadMessages = (lead: string) =>
+	SessionService.pipe(
+		Effect.flatMap((sessions) => sessions.history(lead, null, 200)),
+		Effect.map((rows) => rows.flatMap(({ event }) => (event.type === "user.message" ? [event.text] : []))),
+	);
+
+test(
+	"three children finishing while the lead is busy produce one wake",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const children = [yield* delegate(invoke, "a"), yield* delegate(invoke, "b"), yield* delegate(invoke, "c")];
+					for (const id of children) yield* finishChild(id);
+					// The lead is still waiting at its own approval, so the results queue until its turn ends.
+					yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+					const wakes = yield* until(leadMessages(lead), (texts) => texts.some((t) => t.includes("delivery ")));
+					const wake = wakes.filter((t) => t.includes("delivery "));
+					expect(wake).toHaveLength(1);
+					for (const id of children) expect(wake[0]).toContain(id);
+					const leadRow = yield* leadTask(workspaceId);
+					const counts = (yield* (yield* Orchestrator).diagnostics(leadRow.id, null)).dispatches;
+					expect(counts.filter((d) => d.kind === "result")).toEqual([
+						{ attempt: 1, kind: "result", status: "sent", count: 3 },
+					]);
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"restart resolves claimed wakes from the lead history without failing the lead",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const leadId = yield* delegationHarness(
+					dir,
+					({ invoke, lead, workspaceId }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const child = yield* delegate(invoke, "a");
+							// The lead's turn ends while the child keeps working, so the lead waits idle.
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "awaitingApproval",
+							);
+							yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+							const row = yield* until(leadTask(workspaceId), (t) => t.status === "running");
+							// Two wakes were claimed when the daemon stopped. Only one reached the lead's session.
+							yield* (yield* SessionService).sendMessage(lead, "Follow-up messages (delivery g-sent).", [], false);
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "idle",
+							);
+							yield* store.save(
+								yield* store.get(row.id),
+								{},
+								"updated",
+								"",
+								(
+									[
+										["claimed-sent", "g-sent"],
+										["claimed-lost", "g-lost"],
+									] as const
+								).map(([id, generation]) => ({
+									id,
+									generation,
+									taskId: row.id,
+									attempt: row.attempt,
+									kind: "result",
+									sender: child,
+									body: id,
+									status: "dispatching",
+									completionId: id,
+									createdAt: row.updatedAt,
+								})),
+							);
+							return row.id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const rows = yield* (yield* LocalDatabase).query((db) =>
+							db
+								.select({ id: taskEffect.id, status: taskEffect.status })
+								.from(taskEffect)
+								.where(inArray(taskEffect.id, ["claimed-sent", "claimed-lost"]))
+								.orderBy(taskEffect.id),
+						);
+						expect(rows).toEqual([
+							{ id: "claimed-lost", status: "uncertain" },
+							{ id: "claimed-sent", status: "sent" },
+						]);
+						const lead = yield* store.get(leadId);
+						expect(lead.result).not.toContain("Unconfirmed dispatch");
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"wait follows store changes while other delegations proceed",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+					const first = yield* delegate(invoke, "a");
+					// Queued behind the first child, so the wait stays open until the dependency finishes.
+					const second = yield* delegate(invoke, "b", { dependsOn: [first] });
+					const wait = yield* callTask(invoke, "task_wait", { taskId: second, timeoutMs: 20000 }).pipe(
+						Effect.forkChild,
+					);
+					// A third assignment is accepted while the wait is open.
+					yield* delegate(invoke, "c");
+					yield* finishChild(first);
+					yield* until(store.get(second), (t) => t.status === "awaitingApproval");
+					// The wait ends with the commit that changed the child, not on a polling timer.
+					const done = yield* Fiber.join(wait).pipe(Effect.timeout("50 millis"));
+					expect(JSON.parse(done.text)).toMatchObject({ taskId: second, status: "awaitingApproval", needsInput: true });
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"wait returns needsInput for a child awaiting approval",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const child = yield* delegate(invoke, "a");
+					const done = yield* callTask(invoke, "task_wait", { taskId: child, timeoutMs: 20000 }).pipe(
+						Effect.timeout("5 seconds"),
+					);
+					expect(JSON.parse(done.text)).toMatchObject({ taskId: child, status: "awaitingApproval", needsInput: true });
+				}),
+			),
+		),
+	30000,
+);
+
+test("uncertain deliveries are listed and resolved only once", () =>
+	runInTempDir((dir) =>
+		withServices(join(dir, "data"))(
+			Effect.gen(function* () {
+				const projects = yield* ProjectService;
+				const project = yield* projects.add(yield* makeTestRepository(join(dir, "repo")));
+				const workspace = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				const store = yield* makeTaskStore;
+				const tasks = yield* Orchestrator;
+				const lead = yield* store.create({
+					workspaceId: workspace.id,
+					agent: "codex",
+					model: "replay",
+					isolated: false,
+					parentId: null,
+					dependsOn: [],
+					checkpoint: null,
+					prompt: "lead",
+				});
+				const row = (id: string, status: string) => ({
+					id,
+					taskId: lead.id,
+					attempt: 0,
+					kind: "result",
+					sender: "child",
+					body: id,
+					status,
+					completionId: id,
+					generation: status === "uncertain" ? "g" : null,
+					createdAt: lead.updatedAt,
+				});
+				yield* store.save(lead, {}, "updated", "", [row("u", "uncertain"), row("v", "uncertain"), row("p", "pending")]);
+				expect((yield* tasks.inbox(lead.id)).map((d) => [d.id, d.status])).toEqual([
+					["p", "pending"],
+					["u", "uncertain"],
+					["v", "uncertain"],
+				]);
+				yield* tasks.resolveDelivery("u", "resend");
+				yield* tasks.resolveDelivery("v", "dismiss");
+				expect(yield* Effect.isFailure(tasks.resolveDelivery("p", "dismiss"))).toBe(true);
+				expect(yield* Effect.isFailure(tasks.resolveDelivery("u", "resend"))).toBe(true);
+				expect((yield* tasks.inbox(lead.id)).map((d) => [d.id, d.status, d.generation])).toEqual([
+					["p", "pending", null],
+					["u", "pending", null],
+				]);
+				// A stopped lead has no next wake, so a resend would sit pending unseen. Only dismiss settles it.
+				yield* store.save(yield* store.get(lead.id), { status: "interrupted" }, "interrupted", "", [
+					row("w", "uncertain"),
+				]);
+				expect(yield* Effect.flip(tasks.resolveDelivery("w", "resend"))).toMatchObject({
+					message: "The lead cannot receive a resend. Dismiss it or read the result.",
+				});
+				yield* tasks.resolveDelivery("w", "dismiss");
+			}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+		),
+	));
+
+test(
+	"an unfinished child keeps its undelivered results and reports uncertain ones",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const first = yield* delegate(invoke, "a");
+					// Queued behind the first child, so it stays unfinished while the lead reads and waits.
+					const second = yield* delegate(invoke, "b", { dependsOn: [first] });
+					const lead = yield* leadTask(workspaceId);
+					yield* store.save(
+						lead,
+						{},
+						"updated",
+						"",
+						(["retained", "uncertain"] as const).map((status) => ({
+							id: status,
+							taskId: lead.id,
+							attempt: lead.attempt,
+							kind: "result",
+							sender: second,
+							body: status,
+							status,
+							completionId: status,
+							generation: status === "uncertain" ? "g" : null,
+							createdAt: lead.updatedAt,
+						})),
+					);
+					const waited = yield* callTask(invoke, "task_wait", { taskId: second, timeoutMs: 300 });
+					expect(JSON.parse(waited.text)).toMatchObject({ taskId: second, status: "queued" });
+					yield* callTask(invoke, "task_result", { taskId: second });
+					expect((yield* store.inbox(lead.id)).map((d) => [d.id, d.status])).toEqual([
+						["retained", "retained"],
+						["uncertain", "uncertain"],
+					]);
+					const status = yield* callTask(invoke, "task_status", { taskId: second });
+					expect(JSON.parse(status.text)).toMatchObject({ taskId: second, uncertainDeliveries: 1 });
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
+	"reading a child returns its earlier unread answers and keeps what does not fit",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const child = yield* delegate(invoke, "a");
+					yield* finishChild(child);
+					const lead = yield* leadTask(workspaceId);
+					// Answers from before a follow-up, which the lead has not read.
+					yield* store.save(
+						lead,
+						{},
+						"updated",
+						"",
+						["first", "second", "third"].map((id) => ({
+							id,
+							taskId: lead.id,
+							attempt: lead.attempt,
+							kind: "result",
+							sender: child,
+							body: id + "x".repeat(7000),
+							status: "pending",
+							completionId: id,
+							createdAt: `2026-01-01T00:00:0${["first", "second", "third"].indexOf(id)}.000Z`,
+						})),
+					);
+					const read = JSON.parse((yield* callTask(invoke, "task_result", { taskId: child })).text);
+					expect(read.status).toBe("completed");
+					expect(read.earlierResults.map((body: string) => body.replace(/x+$/, ""))).toEqual(["first", "second"]);
+					expect(read.unreadResults).toBe(1);
+					expect((yield* store.inbox(lead.id)).map((d) => d.id)).toEqual(["third"]);
+					const again = JSON.parse((yield* callTask(invoke, "task_result", { taskId: child })).text);
+					expect(again.earlierResults).toHaveLength(1);
+					expect(yield* store.inbox(lead.id)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
+	"restart with an unconfirmed child result does not pass the lead's earlier turn as its answer",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const leadId = yield* delegationHarness(
+					dir,
+					({ invoke, lead, workspaceId }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const child = yield* delegate(invoke, "a");
+							yield* until(store.get(child), (t) => t.status === "awaitingApproval");
+							yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "idle",
+							);
+							// The child is done and its result was claimed when the daemon stopped.
+							yield* store.save(yield* store.get(child), { status: "completed", result: "found it" });
+							const row = yield* leadTask(workspaceId);
+							yield* store.save(row, { status: "running" }, "running", "", [
+								{
+									id: "lost-result",
+									taskId: row.id,
+									attempt: row.attempt,
+									kind: "result",
+									sender: child,
+									body: "found it",
+									status: "dispatching",
+									completionId: "lost-result",
+									generation: "g-lost",
+									createdAt: row.updatedAt,
+								},
+							]);
+							return row.id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const lead = yield* until(store.get(leadId), (t) => t.status !== "running");
+						expect(lead.status).toBe("interrupted");
+						expect(lead.result).toContain("child result");
+						expect((yield* store.inbox(leadId)).map((d) => [d.id, d.status])).toEqual([["lost-result", "uncertain"]]);
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"delegation honors an exact account whose billing differs from the lead's",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+					const reply = yield* callTask(invoke, "delegate_task", {
+						requestId: "metered",
+						role: "research",
+						prompt: "read",
+						providerInstanceId: "codex:apiKey",
+					});
+					expect(reply).toMatchObject({ success: true });
+					const child = yield* store.get(JSON.parse(reply.text).taskId);
+					expect(child).toMatchObject({ providerInstanceId: "codex:apiKey", billing: "apiKey" });
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const childId = yield* delegationHarness(
+					dir,
+					({ invoke }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const id = yield* delegate(invoke, "a");
+							yield* finishChild(id);
+							// The daemon stops after claiming the follow-up, before the worker's session records it.
+							const child = yield* store.get(id);
+							yield* store.save(child, { status: "running", result: "" }, "message", "", [
+								{
+									id: "lost-message",
+									taskId: id,
+									attempt: child.attempt,
+									kind: "message",
+									sender: child.parentId,
+									body: "Also check the tests",
+									status: "dispatching",
+									generation: "g-lost",
+									createdAt: child.updatedAt,
+								},
+							]);
+							return id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const tasks = yield* Orchestrator;
+						const child = yield* until(store.get(childId), (t) => t.status !== "running");
+						expect(child.status).toBe("interrupted");
+						expect(child.result).toContain("follow-up");
+						expect((yield* tasks.inbox(childId)).map((d) => [d.id, d.kind, d.status])).toEqual([
+							["lost-message", "message", "uncertain"],
+						]);
+						yield* tasks.resolveDelivery("lost-message", "dismiss");
+						expect(yield* tasks.inbox(childId)).toEqual([]);
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
 );

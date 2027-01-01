@@ -46,3 +46,27 @@ export class ClaudeQuery extends Context.Service<
 		}),
 	);
 }
+
+// Keep stdin open only for the SDK initialization handshake. Never submit a prompt.
+export async function discoverClaudeModels(options: Options, signal: AbortSignal) {
+	const controller = new AbortController();
+	const stop = () => controller.abort();
+	signal.addEventListener("abort", stop, { once: true });
+	const prompt = async function* (): AsyncGenerator<SDKUserMessage> {
+		if (!controller.signal.aborted)
+			await new Promise<void>((resolve) =>
+				controller.signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+	};
+	const run = query({
+		prompt: prompt(),
+		options: { ...options, tools: [], settingSources: [], persistSession: false, abortController: controller },
+	});
+	return Promise.resolve()
+		.then(() => run.supportedModels())
+		.finally(() => {
+			signal.removeEventListener("abort", stop);
+			stop();
+			run.close();
+		});
+}

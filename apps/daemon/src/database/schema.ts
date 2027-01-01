@@ -59,6 +59,8 @@ export const agentSession = sqliteTable(
 		model: text().notNull(),
 		nativeSessionId: text(),
 		authMode: text({ enum: AgentAuthMode.literals }).notNull(),
+		providerInstanceId: text(),
+		providerAuthEpoch: integer(),
 		status: text({ enum: AgentSessionStatus.literals }).notNull(),
 		effort: text(),
 		// Null on sessions made before modes existed: they keep the agent's default mode.
@@ -196,8 +198,15 @@ export const taskEffect = sqliteTable(
 		body: text().notNull(),
 		status: text().notNull(),
 		createdAt: text().notNull(),
+		// One delivered result per child completion, so a repeated finish cannot queue it twice.
+		completionId: text(),
+		// The wake that claimed this row. A restart finds that wake in the lead's history or reports it uncertain.
+		generation: text(),
 	},
-	(table) => [index("taskEffectPending").on(table.taskId, table.attempt, table.status)],
+	(table) => [
+		index("taskEffectPending").on(table.taskId, table.attempt, table.status),
+		uniqueIndex("taskEffectCompletion").on(table.taskId, table.completionId),
+	],
 );
 
 export const taskReceipt = sqliteTable("taskReceipt", {
@@ -209,3 +218,71 @@ export const taskReceipt = sqliteTable("taskReceipt", {
 	response: text(),
 	createdAt: text().notNull(),
 });
+
+// One execution environment per local data root. A new daemon fences the previous writer.
+export const decisionOwner = sqliteTable("decision_owner", {
+	slot: integer().primaryKey(),
+	environment: text().notNull(),
+	epoch: integer().notNull(),
+});
+
+export const decisionEvent = sqliteTable(
+	"decision_event",
+	{
+		cursor: integer().primaryKey({ autoIncrement: true }),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		revision: integer().notNull(),
+		commandId: text().notNull().unique(),
+		actor: text().notNull(),
+		operation: text().notNull(),
+		requestId: text().notNull(),
+		digest: text().notNull(),
+		label: text(),
+		createdAt: integer().notNull(),
+	},
+	(t) => [
+		uniqueIndex("decisionRevision").on(t.projectId, t.revision),
+		uniqueIndex("decisionKey").on(t.actor, t.operation, t.requestId),
+	],
+);
+
+export const decisionSnapshot = sqliteTable("decision_snapshot", {
+	projectId: text()
+		.primaryKey()
+		.references(() => project.id, { onDelete: "cascade" }),
+	revision: integer().notNull(),
+	cursor: integer().notNull(),
+	label: text(),
+});
+
+export const decisionEffect = sqliteTable(
+	"decision_effect",
+	{
+		id: text().primaryKey(),
+		cursor: integer()
+			.notNull()
+			.unique()
+			.references(() => decisionEvent.cursor, { onDelete: "cascade" }),
+		state: text({ enum: ["pending", "claimed", "sending", "uncertain", "applied"] }).notNull(),
+		generation: integer().notNull().default(0),
+		owner: integer(),
+		due: integer().notNull(),
+	},
+	(t) => [index("decisionDue").on(t.state, t.due)],
+);
+
+export const launchReceipt = sqliteTable(
+	"launch_receipt",
+	{
+		origin: text().notNull(),
+		operation: text().notNull(),
+		digest: text().notNull(),
+		bindingRef: text().notNull(),
+		policyRevision: integer().notNull(),
+		attemptId: text().notNull(),
+		state: text({ enum: ["held", "accepted", "rejected", "stopped"] }).notNull(),
+	},
+	(t) => [uniqueIndex("launchScope").on(t.origin, t.operation)],
+);

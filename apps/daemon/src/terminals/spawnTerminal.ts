@@ -8,6 +8,7 @@ import { Deferred, Effect } from "effect";
 // outlive a non-interactive shell.
 export const spawnTerminal = Effect.fn("spawnTerminal")(function* (options: {
 	readonly command: readonly [string, ...Array<string>];
+	readonly env?: Record<string, string | undefined>;
 	readonly cwd: string;
 	readonly cols: number;
 	readonly rows: number;
@@ -28,6 +29,7 @@ export const spawnTerminal = Effect.fn("spawnTerminal")(function* (options: {
 				// Inheriting the descriptor alone leaves interactive shells without job control.
 				const bootstrap = process.platform === "linux" ? 'exec 0<>/proc/self/fd/0; exec "$@"' : 'exec "$@"';
 				const shell = Bun.spawn(["/bin/sh", "-c", bootstrap, "sh", ...options.command], {
+					...(options.env ? { env: options.env } : {}),
 					cwd: options.cwd,
 					terminal,
 					detached: true,

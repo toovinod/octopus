@@ -107,3 +107,79 @@ test("journal restores missing task and run projections, isolates receipts and c
 			expect((yield* store.save(integrated, { status: "running" })).worktreeOutcome).toBeNull();
 		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 	));
+
+const inboxFixture = (dir: string) =>
+	Effect.gen(function* () {
+		const store = yield* makeTaskStore;
+		const project = yield* (yield* ProjectService).add(yield* makeTestRepository(join(dir, "repo")));
+		const workspace = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+		const lead = yield* store.create({
+			workspaceId: workspace.id,
+			parentId: null,
+			dependsOn: [],
+			agent: "codex",
+			model: "model",
+			isolated: false,
+			prompt: "lead",
+			checkpoint: null,
+		});
+		const running = yield* store.save(lead, { status: "running", attempt: 1, sessionId: "lead-session" });
+		const result = (id: string, status: string, completionId: string | null = id) => ({
+			id,
+			taskId: lead.id,
+			attempt: 1,
+			kind: "result",
+			sender: "child",
+			body: id,
+			status,
+			completionId,
+			createdAt: running.updatedAt,
+		});
+		return { store, running, result };
+	});
+
+test("a terminal task retains pending results and marks claimed wakes uncertain", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { store, running, result } = yield* inboxFixture(dir);
+			yield* store.save(running, {}, "updated", "", [
+				result("waiting", "pending"),
+				{ ...result("claimed", "dispatching"), generation: "g1" },
+				{ ...result("note", "pending", null), kind: "message" },
+				{ ...result("sending", "dispatching", null), kind: "message", generation: "g2" },
+				{ ...result("start", "dispatching", null), kind: "launch" },
+			]);
+			yield* store.save(yield* store.get(running.id), { status: "cancelled" });
+			const statuses = Object.fromEntries(
+				(yield* store.diagnostics(running.id, null)).dispatches.map((d) => [`${d.kind}:${d.status}`, d.count]),
+			);
+			expect(statuses).toEqual({
+				"result:retained": 1,
+				"result:uncertain": 1,
+				"message:closed": 1,
+				"message:uncertain": 1,
+				"launch:closed": 1,
+			});
+			expect((yield* store.inbox(running.id)).map((row) => row.id).sort()).toEqual(["claimed", "sending", "waiting"]);
+		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("a repeated completion inserts one row", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { store, running, result } = yield* inboxFixture(dir);
+			yield* store.save(running, {}, "updated", "", [result("first", "pending", "child:1:7")]);
+			yield* store.save(yield* store.get(running.id), {}, "updated", "", [result("second", "pending", "child:1:7")]);
+			expect((yield* store.inbox(running.id)).map((row) => row.id)).toEqual(["first"]);
+		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("mark only transitions rows in the expected state", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { store, running, result } = yield* inboxFixture(dir);
+			yield* store.save(running, {}, "updated", "", [result("a", "pending"), result("b", "dispatching")]);
+			expect(yield* store.mark(["a", "b"], "observed", ["pending", "retained"])).toEqual(["a"]);
+			expect(yield* store.mark(["a"], "dispatching", ["pending"])).toEqual([]);
+		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+	));

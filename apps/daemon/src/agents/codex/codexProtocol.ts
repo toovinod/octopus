@@ -17,6 +17,7 @@ export const AccountResponse = Schema.Struct({
 		Schema.Union([
 			Schema.Struct({
 				type: Schema.Literal("chatgpt"),
+				planType: Schema.optionalKey(Schema.NullOr(Schema.String)),
 				email: Schema.NullOr(Schema.String),
 			}),
 			Schema.Struct({ type: Schema.String }),

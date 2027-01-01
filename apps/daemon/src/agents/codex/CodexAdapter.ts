@@ -80,6 +80,7 @@ import type { UserInput } from "./generated/v2/UserInput.ts";
 import { epochSecondsToIso } from "../epochSecondsToIso.ts";
 import { isAuthFailureText } from "../isAuthFailureText.ts";
 import { keepOutputTail } from "../keepOutputTail.ts";
+import { LoginProfile } from "../AgentAdapter.ts";
 import { makeUniqueId } from "../makeUniqueId.ts";
 import { toAgentError } from "../toAgentError.ts";
 import { resolve } from "node:path";
@@ -252,10 +253,13 @@ const initialize = Effect.fn("CodexAdapter.initialize")(function* (client: Codex
 // the daemon may have inherited. An unset key removes the inherited one.
 const apiKeyOf = (auth: AgentAuth) => (auth.mode === "apiKey" ? auth.apiKey : undefined);
 
-const appServer = (executable: string, apiKey?: Redacted.Redacted<string>, cwd?: string) =>
-	ChildProcess.make(executable, ["app-server"], {
+const appServer = (executable: string, apiKey?: Redacted.Redacted<string>, cwd?: string, dir?: string) =>
+	ChildProcess.make(executable, dir ? ["-c", 'cli_auth_credentials_store="file"', "app-server"] : ["app-server"], {
 		...(cwd === undefined ? {} : { cwd }),
-		env: { OPENAI_API_KEY: apiKey },
+		env: {
+			OPENAI_API_KEY: apiKey,
+			...(dir ? { CODEX_HOME: dir, CODEX_API_KEY: undefined, OPENAI_BASE_URL: undefined } : {}),
+		},
 		extendEnv: true,
 	});
 
@@ -641,7 +645,7 @@ export interface CodexAgentAdapter extends AgentAdapter {
 	// Returns the URL to open. Codex stores the tokens itself when the user finishes.
 	readonly startLogin: Effect.Effect<string, AgentError>;
 	// How each sign-in ended, so the daemon can refresh the account and its models without being asked.
-	readonly loginResults: Stream.Stream<LoginCompleted>;
+	readonly loginResults: Stream.Stream<LoginCompleted & { instanceId?: string }>;
 }
 
 // "$name" in a message, without the punctuation after it. A name starts with a letter, so "$5" names none.
@@ -660,28 +664,57 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 			const provide = Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner);
 			// Holds the sign-in waiting for the browser. A new sign-in replaces it and stops its app-server.
 			const pendingLogin = yield* FiberHandle.make();
-			const loginResults = yield* PubSub.unbounded<LoginCompleted>();
+			const loginResults = yield* PubSub.unbounded<LoginCompleted & { instanceId?: string }>();
 			yield* Effect.addFinalizer(() => PubSub.shutdown(loginResults));
 
 			// A short-lived app-server for questions outside a session. Closing the scope stops it.
 			// With the key a session in the same auth mode would get, so the answers match what that session sees.
-			const connect = (apiKey?: Redacted.Redacted<string>) =>
+			const connect = (apiKey?: Redacted.Redacted<string>, dir?: string) =>
 				Effect.gen(function* () {
 					const { executable } = yield* CodexAdapterConfig;
 					yield* checkVersion(executable);
-					const client = yield* makeCodexRpcClient(appServer(executable, apiKey));
+					const client = yield* makeCodexRpcClient(appServer(executable, apiKey, undefined, dir));
 					yield* initialize(client);
 					return client;
 				});
 
 			const checkAuth = Effect.fn("CodexAdapter.checkAuth")(
 				function* (auth: AgentAuth) {
-					const client = yield* connect(apiKeyOf(auth));
+					const client = yield* connect(apiKeyOf(auth), auth.mode === "subscription" ? auth.profileDir : undefined);
 					const { account, requiresOpenaiAuth } = yield* client
 						.request("account/read", {
 							refreshToken: false,
 						} satisfies GetAccountParams)
 						.pipe(Effect.flatMap(decodeCodex(AccountResponse)));
+					if (auth.mode === "subscription" && account?.type === "apiKey") return { status: "loggedOut" } as const;
+					const limits =
+						account?.type === "chatgpt" && "planType" in account
+							? yield* client.request("account/rateLimits/read", {}).pipe(
+									Effect.flatMap(decodeCodex(RateLimitsUpdated)),
+									Effect.timeoutOption("3 seconds"),
+									Effect.orElseSucceed(() => Option.none()),
+								)
+							: Option.none();
+					const usageWindows = Option.isSome(limits)
+						? [limits.value.rateLimits.primary, limits.value.rateLimits.secondary].flatMap((window) =>
+								window
+									? [
+											{
+												window:
+													window.windowDurationMins === null
+														? "Usage limit"
+														: describeWindow(window.windowDurationMins),
+												status:
+													limits.value.rateLimits.rateLimitReachedType != null || window.usedPercent >= 100
+														? ("rejected" as const)
+														: ("allowed" as const),
+												usedPercent: window.usedPercent,
+												resetsAt: window.resetsAt === null ? null : epochSecondsToIso(window.resetsAt),
+											},
+										]
+									: [],
+							)
+						: undefined;
 					const status: AgentAuthStatus =
 						account === null
 							? requiresOpenaiAuth
@@ -689,6 +722,8 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 								: { status: "unknown" }
 							: {
 									status: "loggedIn",
+									...("planType" in account && account.planType ? { plan: account.planType } : {}),
+									...(usageWindows ? { usageWindows } : {}),
 									account: "email" in account ? account.email : account.type,
 								};
 					return status;
@@ -700,7 +735,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 			// The installed Codex knows which models the account can use, so the list comes from it.
 			const listModels = Effect.fn("CodexAdapter.listModels")(
 				function* (auth: AgentAuth) {
-					const client = yield* connect(apiKeyOf(auth));
+					const client = yield* connect(apiKeyOf(auth), auth.mode === "subscription" ? auth.profileDir : undefined);
 					const models: Array<AgentModel> = [];
 					let defaultModel = "";
 					let cursor: string | null = null;
@@ -737,10 +772,11 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 			);
 
 			const startLogin = Effect.gen(function* () {
+				const profile = yield* LoginProfile;
 				const scope = yield* Scope.make();
 				const login = yield* Effect.gen(function* () {
 					// The ChatGPT sign-in never uses an API key.
-					const client = yield* connect();
+					const client = yield* connect(undefined, profile?.dir);
 					const { authUrl } = yield* client
 						.request("account/login/start", { type: "chatgpt" } satisfies LoginAccountParams)
 						.pipe(Effect.flatMap(decodeCodex(LoginResponse)));
@@ -758,7 +794,9 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					Effect.timeoutOption(LOGIN_TIMEOUT),
 					Effect.map(Option.flatten),
 					Effect.catch((error) =>
-						Effect.logWarning("Codex sign-in stopped", error).pipe(Effect.as(Option.none<LoginCompleted>())),
+						Effect.logWarning("Codex sign-in stopped", error).pipe(
+							Effect.as(Option.none<LoginCompleted & { instanceId?: string }>()),
+						),
 					),
 					// A sign-in that times out or whose app-server exits also ends, so watchers are not left waiting.
 					Effect.map(
@@ -769,7 +807,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 							if (!result.success) {
 								yield* Effect.logWarning("Codex sign-in failed").pipe(Effect.annotateLogs({ error: result.error }));
 							}
-							yield* PubSub.publish(loginResults, result);
+							yield* PubSub.publish(loginResults, profile ? { ...result, instanceId: profile.id } : result);
 						}),
 					),
 					Effect.ensuring(Scope.close(scope, Exit.void)),
@@ -794,7 +832,14 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					effort: input.effort,
 					mode: input.mode,
 				});
-				const client = yield* makeCodexRpcClient(appServer(executable, apiKeyOf(input.auth), input.cwd));
+				const client = yield* makeCodexRpcClient(
+					appServer(
+						executable,
+						apiKeyOf(input.auth),
+						input.cwd,
+						input.auth.mode === "subscription" ? input.auth.profileDir : undefined,
+					),
+				);
 
 				const sessionScope = yield* Effect.scope;
 				yield* client.incoming.pipe(

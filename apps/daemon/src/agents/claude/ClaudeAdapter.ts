@@ -3,7 +3,7 @@ import {
 	AgentAuthError,
 	type AgentError,
 	type AgentAuthStatus,
-	type AgentModels,
+	type AgentAuth,
 	AgentNotInstalledError,
 	AgentProcessError,
 	AgentProtocolError,
@@ -52,16 +52,17 @@ import type {
 	ToolCall,
 } from "@repo/contracts/AgentEvent";
 import { BashInput, ClaudeAuthStatus, ClaudeMessage, FileInput } from "./claudeMessages.ts";
+import { discoverClaudeModels, ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { type AgentSession, makeAgentSession } from "../makeAgentSession.ts";
 import { stopProcessGroup } from "../../processes/stopProcessGroup.ts";
 import { ProcessRegistry } from "../../processes/ProcessRegistry.ts";
-import { ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { spawnTerminal } from "../../terminals/spawnTerminal.ts";
 import { spawnInProcessGroup } from "./spawnInProcessGroup.ts";
 import { epochSecondsToIso } from "../epochSecondsToIso.ts";
 import { isAuthFailureText } from "../isAuthFailureText.ts";
 import { keepOutputTail } from "../keepOutputTail.ts";
+import { LoginProfile } from "../AgentAdapter.ts";
 import { toAgentError } from "../toAgentError.ts";
 import { taskServer } from "./taskServer.ts";
 import { randomUUID } from "node:crypto";
@@ -113,31 +114,9 @@ const fromPermissionMode = (mode: string): Option.Option<AgentMode> => {
 	}
 };
 
-// supportedModels() needs a running query, so the list is fixed here. The efforts are the SDK's
-// EffortLevel values, and the context window is only known from a turn's usage.
 const ClaudeEffort = Schema.Literals(["low", "medium", "high", "xhigh", "max"]);
 const decodeEffort = (effort: string | null) =>
 	effort === null ? Option.none() : Schema.decodeUnknownOption(ClaudeEffort)(effort);
-
-const claudeModel = (id: string, label: string): AgentModel => ({
-	id,
-	label,
-	description: "",
-	efforts: ClaudeEffort.literals,
-	defaultEffort: null,
-	contextWindow: null,
-	supportsImages: true,
-});
-
-const models: AgentModels = {
-	models: [
-		claudeModel("claude-opus-5-5", "Claude Opus 5.5"),
-		claudeModel("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-		claudeModel("claude-haiku-5-5", "Claude Haiku 5.5"),
-		claudeModel("claude-fable-5-2", "Claude Fable 5.2"),
-	],
-	defaultModel: "claude-opus-5-5",
-};
 
 // What would make claude bill the API instead of the subscription, bill another key than the one stored for
 // Octopus, or send its requests elsewhere: a key or token, another API host, or a cloud provider.
@@ -154,6 +133,13 @@ const credentialEnv = [
 	"CLAUDE_CODE_USE_MANTLE",
 	"CLAUDE_CODE_USE_GATEWAY",
 ] as const;
+const privateEnv = (dir: string) => ({
+	CLAUDE_CONFIG_DIR: dir,
+	CLAUDE_CODE_OAUTH_TOKEN: undefined,
+	CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: undefined,
+	CLAUDE_CODE_OAUTH_REFRESH_TOKEN: undefined,
+	CLAUDE_CODE_OAUTH_SCOPES: undefined,
+});
 const credentialNames = new Set<string>(credentialEnv);
 const unsetCredentials = Object.fromEntries(credentialEnv.map((name) => [name, undefined]));
 const withoutCredentials = (env: SpawnOptions["env"]): SpawnOptions["env"] =>
@@ -556,7 +542,7 @@ export interface ClaudeAgentAdapter extends AgentAdapter {
 	readonly startLogin: Effect.Effect<string, AgentError>;
 	// The code claude.ai shows when the browser cannot return to claude by itself.
 	submitLoginCode(code: string): Effect.Effect<void, LoginNotPendingError>;
-	readonly loginResults: Stream.Stream<{ readonly success: boolean }>;
+	readonly loginResults: Stream.Stream<{ readonly success: boolean; readonly instanceId?: string }>;
 }
 
 export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAdapter>()(
@@ -567,7 +553,26 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const fs = yield* FileSystem.FileSystem;
-			// A string with a default cannot fail to read.
+			// Discovery and sign-in need the CLI and desktop environment, never inherited API credentials.
+			const cliEnv: Record<string, string> = { HOME: homedir() };
+			for (const key of [
+				"PATH",
+				"USER",
+				"SHELL",
+				"TERM",
+				"LANG",
+				"TMPDIR",
+				"XDG_RUNTIME_DIR",
+				"DBUS_SESSION_BUS_ADDRESS",
+				"HTTPS_PROXY",
+				"HTTP_PROXY",
+				"NO_PROXY",
+				"NODE_EXTRA_CA_CERTS",
+				"CLAUDE_CONFIG_DIR",
+			]) {
+				const value = yield* Config.String(key).pipe(Config.withDefault(""), Effect.orDie);
+				if (value) cliEnv[key] = value;
+			}
 			const configDir = yield* Config.String("CLAUDE_CONFIG_DIR").pipe(
 				Config.withDefault(join(homedir(), ".claude")),
 				Effect.orDie,
@@ -576,35 +581,83 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 			const registry = yield* ProcessRegistry;
 			// Holds the sign-in waiting for the browser. A new sign-in replaces it and stops its claude.
 			const pendingLogin = yield* FiberHandle.make();
+			let pendingProfile: string | undefined;
 			const loginTerminal = yield* Ref.make(Option.none<Bun.Terminal>());
-			const loginResults = yield* PubSub.unbounded<{ readonly success: boolean }>();
+			const loginResults = yield* PubSub.unbounded<{ readonly success: boolean; readonly instanceId?: string }>();
 			yield* Effect.addFinalizer(() => PubSub.shutdown(loginResults));
 
-			const checkAuth = Effect.gen(function* () {
+			const listModels = Effect.fn("ClaudeAdapter.listModels")(function* (auth: AgentAuth) {
 				const { executable } = yield* ClaudeAdapterConfig;
-				const output = yield* spawner
-					.string(
-						ChildProcess.make(
-							executable,
-							// Flag settings must come before the subcommand.
-							["--settings", JSON.stringify(blankSettings(credentialEnv, true)), "auth", "status", "--json"],
-							{ env: unsetCredentials, extendEnv: true },
+				const path = Bun.which(executable);
+				if (!path) return yield* new AgentNotInstalledError({ executable });
+				const dir = auth.mode === "subscription" ? auth.profileDir : undefined;
+				const rows = yield* Effect.tryPromise({
+					try: (signal) =>
+						discoverClaudeModels(
+							{
+								pathToClaudeCodeExecutable: path,
+								cwd: homedir(),
+								env: {
+									...cliEnv,
+									...(dir ? privateEnv(dir) : {}),
+									...(auth.mode === "apiKey" ? { ANTHROPIC_API_KEY: Redacted.value(auth.apiKey) } : {}),
+								},
+							},
+							signal,
 						),
-					)
-					.pipe(Effect.mapError(toAgentError(executable, "Could not run claude auth status.")));
-				const decoded = Schema.decodeUnknownOption(Schema.fromJsonString(ClaudeAuthStatus))(output);
-				if (Option.isNone(decoded)) {
-					yield* Effect.logWarning("Could not read claude auth status output");
-					return { status: "unknown" } satisfies AgentAuthStatus;
+					catch: () => new AgentProcessError({ message: "Could not discover Claude models.", cause: null }),
+				});
+				const catalog = new Map<string, AgentModel>();
+				for (const m of rows) {
+					const id = m.resolvedModel ?? m.value;
+					if (!id || id === "default") continue;
+					catalog.set(id, {
+						id,
+						label: m.displayName,
+						description: m.description,
+						efforts: m.supportsEffort === false ? [] : (m.supportedEffortLevels ?? []),
+						defaultEffort: null,
+						contextWindow: null,
+						supportsImages: true,
+					});
 				}
-				const { loggedIn, email, authMethod } = decoded.value;
-				const status: AgentAuthStatus = loggedIn
-					? { status: "loggedIn", account: email ?? authMethod ?? null }
-					: { status: "loggedOut" };
-				return status;
-			}).pipe(Effect.withSpan("ClaudeAdapter.checkAuth"));
+				const models = [...catalog.values()];
+				if (!models[0]) return yield* new AgentProtocolError({ message: "No Claude models available.", cause: null });
+				return { models, defaultModel: rows.find((m) => m.value === "default")?.resolvedModel ?? models[0].id };
+			});
+
+			const checkAuth = (dir?: string) =>
+				Effect.gen(function* () {
+					const { executable } = yield* ClaudeAdapterConfig;
+					const output = yield* spawner
+						.string(
+							ChildProcess.make(
+								executable,
+								// Flag settings must come before the subcommand.
+								["--settings", JSON.stringify(blankSettings(credentialEnv, true)), "auth", "status", "--json"],
+								{ env: { ...unsetCredentials, ...(dir ? privateEnv(dir) : {}) }, extendEnv: true },
+							),
+						)
+						.pipe(Effect.mapError(toAgentError(executable, "Could not run claude auth status.")));
+					const decoded = Schema.decodeUnknownOption(Schema.fromJsonString(ClaudeAuthStatus))(output);
+					if (Option.isNone(decoded)) {
+						yield* Effect.logWarning("Could not read claude auth status output");
+						return { status: "unknown" } satisfies AgentAuthStatus;
+					}
+					const { loggedIn, email, authMethod } = decoded.value;
+					const status: AgentAuthStatus =
+						loggedIn && !/^api[_-]?key$/i.test(authMethod ?? "")
+							? {
+									status: "loggedIn",
+									account: email ?? authMethod ?? null,
+									...(decoded.value.subscriptionType ? { plan: decoded.value.subscriptionType } : {}),
+								}
+							: { status: "loggedOut" };
+					return status;
+				}).pipe(Effect.withSpan("ClaudeAdapter.checkAuth"));
 
 			const startLogin = Effect.gen(function* () {
+				const profile = yield* LoginProfile;
 				const { executable } = yield* ClaudeAdapterConfig;
 				if (Bun.which(executable) === null) {
 					return yield* new AgentNotInstalledError({ executable });
@@ -615,6 +668,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				const decoder = new TextDecoder();
 				let printed = "";
 				const { terminal, exited } = yield* spawnTerminal({
+					...(profile ? { env: { ...cliEnv, ...privateEnv(profile.dir) } } : {}),
 					command: [executable, "auth", "login", "--claudeai"],
 					cwd: homedir(),
 					// Wide enough that claude never wraps the link.
@@ -650,6 +704,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 					Effect.onError(() => closeScope),
 				);
 				// claude must keep running after this call, or the browser sign-in has nothing to return to.
+				pendingProfile = profile?.id;
 				yield* Ref.set(loginTerminal, Option.some(terminal)).pipe(
 					Effect.andThen(exited),
 					// A sign-in the user never finishes also ends, so watchers are not left waiting.
@@ -662,7 +717,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 									Effect.annotateLogs({ code: Option.getOrNull(code) }),
 								);
 							}
-							yield* PubSub.publish(loginResults, { success });
+							yield* PubSub.publish(loginResults, { success, ...(profile ? { instanceId: profile.id } : {}) });
 						}),
 					),
 					Effect.ensuring(
@@ -677,7 +732,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 
 			const submitLoginCode = Effect.fn("ClaudeAdapter.submitLoginCode")(function* (code: string) {
 				const terminal = yield* Ref.get(loginTerminal);
-				if (Option.isNone(terminal)) {
+				if (Option.isNone(terminal) || pendingProfile !== (yield* LoginProfile)?.id) {
 					return yield* new LoginNotPendingError({ agent: "claude" });
 				}
 				terminal.value.write(`${code.trim()}\r`);
@@ -686,7 +741,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 			// The settings files claude reads for this session, as its settingSources pick them.
 			const settingsCredentials = Effect.fnUntraced(function* (input: StartSessionInput) {
 				const files = [
-					join(configDir, "settings.json"),
+					join(input.auth.mode === "subscription" ? (input.auth.profileDir ?? configDir) : configDir, "settings.json"),
 					...(input.trustProjectSettings
 						? [join(input.cwd, ".claude", "settings.json"), join(input.cwd, ".claude", "settings.local.json")]
 						: []),
@@ -834,7 +889,10 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 					pathToClaudeCodeExecutable: executablePath,
 					spawnClaudeCodeProcess: (spawnOptions) => {
 						// The SDK passes the daemon's whole environment, so tools keep SSH agents, toolchains and the like.
-						const env = withoutCredentials(spawnOptions.env);
+						const env = {
+							...withoutCredentials(spawnOptions.env),
+							...(input.auth.mode === "subscription" && input.auth.profileDir ? privateEnv(input.auth.profileDir) : {}),
+						};
 						const child = spawnInProcessGroup({
 							...spawnOptions,
 							env:
@@ -1026,11 +1084,11 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				capabilities,
 				authModes: ["apiKey", "subscription"],
 				// Claude's check reads the CLI's own login with every credential unset, whatever the auth mode.
-				checkAuth: () => checkAuth,
+				checkAuth: (auth) => checkAuth(auth.mode === "subscription" ? auth.profileDir : undefined),
 				startLogin,
 				submitLoginCode,
 				loginResults: Stream.fromPubSub(loginResults),
-				listModels: () => Effect.succeed(models),
+				listModels,
 				startSession,
 			});
 		}),

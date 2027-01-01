@@ -78,6 +78,17 @@ export const makeTaskStore = Effect.gen(function* () {
 								.onConflictDoUpdate({ target: [taskRun.taskId, taskRun.attempt], set: run });
 						}
 						if (["completed", "interrupted", "failed", "cancelled"].includes(status)) {
+							const outstanding = (from: string) =>
+								and(eq(taskEffect.taskId, state.id), eq(taskEffect.attempt, attempt), eq(taskEffect.status, from));
+							// Results stay readable when the lead ends. A wake already in flight may have reached the provider.
+							for (const [from, to, kinds] of [
+								["pending", "retained", ["result"]],
+								["dispatching", "uncertain", ["result", "message"]],
+							] as const)
+								yield* tx
+									.update(taskEffect)
+									.set({ status: to })
+									.where(and(outstanding(from), inArray(taskEffect.kind, [...kinds])));
 							yield* tx
 								.update(taskEffect)
 								.set({ status: "closed" })
@@ -90,7 +101,11 @@ export const makeTaskStore = Effect.gen(function* () {
 								);
 						}
 					}
-					if (deliveries.length) yield* tx.insert(taskEffect).values([...deliveries]);
+					if (deliveries.length)
+						yield* tx
+							.insert(taskEffect)
+							.values([...deliveries])
+							.onConflictDoNothing();
 					if (receipt)
 						yield* tx
 							.insert(taskReceipt)
@@ -116,17 +131,27 @@ export const makeTaskStore = Effect.gen(function* () {
 	const respond = (id: string, response: string) =>
 		database.query((db) => db.update(taskReceipt).set({ response }).where(eq(taskReceipt.id, id)));
 	const create = Effect.fn("TaskStore.create")(function* (
-		input: TaskInput & { sourceTaskId?: string; delegatedBySessionId?: string },
+		input: TaskInput &
+			Pick<
+				Task,
+				| "sourceTaskId"
+				| "delegatedBySessionId"
+				| "effort"
+				| "billing"
+				| "providerInstanceId"
+				| "providerAuthEpoch"
+				| "sharedRead"
+			>,
 		executionWorkspaceId: string | null = null,
 		messages: readonly string[] = [],
 		command?: Omit<Receipt, "response">,
+		conversationSession?: string,
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
 			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
 		if (input.team && (!input.team.model.trim() || input.team.model.length > 256 || input.checkpoint))
 			return yield* rejectTask("Choose a worker model and branch from HEAD for team tasks.");
 		if (input.checkpoint && !input.isolated) return yield* rejectTask("Branching needs an isolated workspace.");
-		if (input.dependsOn.length > 32) return yield* rejectTask("Choose at most 32 dependencies.");
 		for (const id of new Set([...input.dependsOn, ...(input.parentId ? [input.parentId] : [])])) {
 			if ((yield* get(id)).workspaceId !== input.workspaceId)
 				return yield* rejectTask("Tasks must belong to the same workspace.");
@@ -140,10 +165,13 @@ export const makeTaskStore = Effect.gen(function* () {
 			result: "",
 			messages,
 			attempt: 0,
+			...(conversationSession
+				? { conversation: true, sessionId: conversationSession, attempt: 1, status: "running" as const }
+				: {}),
 			updatedAt: yield* nowIso,
 		};
 		yield* commit(
-			[{ state, insert: true, kind: "queued", detail: state.prompt.slice(0, 120) }],
+			[{ state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
 			[],
 			command ? { ...command, response: state.id } : undefined,
 		);
@@ -220,13 +248,41 @@ export const makeTaskStore = Effect.gen(function* () {
 				)
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
-	const mark = (ids: readonly string[], status: string) =>
+	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
+	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string | null) =>
+		database
+			.query((db) =>
+				db
+					.update(taskEffect)
+					.set(generation === undefined ? { status } : { status, generation })
+					.where(and(inArray(taskEffect.id, [...ids]), from ? inArray(taskEffect.status, [...from]) : undefined))
+					.returning({ id: taskEffect.id }),
+			)
+			.pipe(Effect.map((rows) => rows.map((row) => row.id)));
+	const outstandingFor = (taskId: string) =>
+		and(
+			eq(taskEffect.taskId, taskId),
+			inArray(taskEffect.kind, ["result", "message"]),
+			inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
+		);
+	const inbox = (taskId: string) => {
+		const { body: _body, ...columns } = getTableColumns(taskEffect);
+		return database.query((db) =>
+			db.select(columns).from(taskEffect).where(outstandingFor(taskId)).orderBy(taskEffect.createdAt, taskEffect.id),
+		);
+	};
+	const undelivered = (taskId: string, sender: string) =>
 		database.query((db) =>
 			db
-				.update(taskEffect)
-				.set({ status })
-				.where(inArray(taskEffect.id, [...ids])),
+				.select()
+				.from(taskEffect)
+				.where(and(outstandingFor(taskId), eq(taskEffect.sender, sender)))
+				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
+	const delivery = (id: string) =>
+		database
+			.query((db) => db.select().from(taskEffect).where(eq(taskEffect.id, id)))
+			.pipe(Effect.map((rows) => rows[0]));
 	const watch = (workspaceId: string) =>
 		Stream.unwrap(
 			Effect.gen(function* () {
@@ -299,6 +355,10 @@ export const makeTaskStore = Effect.gen(function* () {
 		pendingFor,
 		diagnostics,
 		mark,
+		inbox,
+		undelivered,
+		delivery,
+		changes: PubSub.subscribe(changed),
 		origin: (sessionId: string) =>
 			database
 				.query((db) =>

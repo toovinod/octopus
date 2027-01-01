@@ -63,7 +63,9 @@ export interface FailedSend {
 
 // A message this window sent while the agent was busy, shown above the composer until its turn starts. The daemon
 // stores a message only once the agent takes it, so until then nothing else shows it.
+export type QueueChange = { kind: "edit"; text: string } | { kind: "steer" } | { kind: "delete" };
 export interface QueuedMessage {
+	readonly messageId?: string;
 	readonly id: number;
 	readonly text: string;
 	readonly imageCount: number;
@@ -685,10 +687,10 @@ export const openTaskSession = async (sourceId: string, workspaceId: string, ses
 	else selectWorkspace(workspaceId);
 };
 
-const defaultChoice = () => {
-	const { agents, settings } = state;
+const defaultChoice = (agents: ReadonlyArray<AgentInfo>, preferred?: AgentKind) => {
+	const { settings } = state;
 	const agent =
-		agents.find((info) => info.kind === settings.lastAgent) ??
+		agents.find((info) => info.kind === (preferred ?? settings.lastAgent)) ??
 		agents.find((info) => info.availability.status === "ready") ??
 		agents[0];
 	if (agent === undefined) return null;
@@ -708,8 +710,37 @@ export const newChat = async (
 		toast("Pick a workspace first.", "info");
 		return null;
 	}
-	const choice = defaultChoice();
-	const agent = agentKind === undefined ? choice?.agent : state.agents.find((info) => info.kind === agentKind);
+	const selection = currentSelection();
+	const projectId = state.workspaces[workspaceId]?.projectId;
+	if (!projectId) return null;
+	const registry = await attempt(() => callDaemon((daemon) => daemon.providerRegistry({ version: 2, projectId })));
+	if (!registry) return null;
+	const eligible = state.agents.filter((a) =>
+		registry.instances.some(
+			(p) =>
+				p.agent === a.kind && p.billing === a.authMode && p.enabled && (!p.id || p.id === `${a.kind}:${a.authMode}`),
+		),
+	);
+	const preferred = registry.instances.find((p) => p.preferred);
+	if (!agentKind && preferred?.id.includes(":subscription:")) {
+		const info = await attempt(() => callDaemon((d) => d.providerCapabilities({ version: 2, projectId })));
+		const account = info?.agents.find((a) => a.providerInstanceId === preferred.id);
+		if (account?.availability.status !== "ready") {
+			toast("Sign in to the preferred provider account in Settings.");
+			return null;
+		}
+		eligible.unshift(account);
+	}
+	if (
+		!agentKind &&
+		preferred &&
+		!eligible.some((a) => a.kind === preferred.agent && a.authMode === preferred.billing)
+	) {
+		toast("The preferred provider instance is unavailable. Check Settings.");
+		return null;
+	}
+	const choice = defaultChoice(eligible, preferred?.agent);
+	const agent = agentKind === undefined ? choice?.agent : eligible.find((info) => info.kind === agentKind);
 	const model =
 		agent === undefined
 			? undefined
@@ -722,10 +753,10 @@ export const newChat = async (
 		toast("No agent is available. Check Settings.", "info");
 		return null;
 	}
-	const selection = currentSelection();
 	const session = await attempt(() =>
 		callDaemon((daemon) =>
 			daemon.createSession({
+				providerInstanceId: agent.providerInstanceId ?? `${agent.kind}:${agent.authMode}`,
 				workspaceId,
 				agent: agent.kind,
 				model: model.id,
@@ -790,12 +821,14 @@ export const searchFiles = (workspaceId: string, query: string) =>
 
 export const updateSessionSettings = async (
 	sessionId: string,
-	changes: Partial<Pick<AgentSession, "agent" | "model" | "effort" | "mode">>,
+	changes: Partial<Pick<AgentSession, "agent" | "model" | "effort" | "mode" | "providerInstanceId">>,
 ) => {
 	const before = state.sessions[sessionId];
 	if (before === undefined) return false;
 	const { agent, model, effort, mode } = { ...before, ...changes };
-	const switching = agent !== before.agent;
+	const switching =
+		agent !== before.agent ||
+		(changes.providerInstanceId !== undefined && changes.providerInstanceId !== before.providerInstanceId);
 	if (!switching) {
 		setState((current) => ({
 			sessions: { ...current.sessions, [sessionId]: { ...before, model, effort, mode } },
@@ -804,7 +837,15 @@ export const updateSessionSettings = async (
 
 	const saved = await attempt(() =>
 		callDaemon((daemon) =>
-			daemon.updateSessionSettings({ sessionId, expectedAgent: before.agent, agent, model, effort, mode }),
+			daemon.updateSessionSettings({
+				sessionId,
+				...(changes.providerInstanceId ? { providerInstanceId: changes.providerInstanceId } : {}),
+				expectedAgent: before.agent,
+				agent,
+				model,
+				effort,
+				mode,
+			}),
 		),
 	);
 	if (saved !== null || (!switching && state.sessions[sessionId]?.agent === before.agent)) {
@@ -875,12 +916,14 @@ const clearQueued = (sessionId: string) => {
 
 const isWorking = (session: AgentSession) => session.status === "running" || session.status === "awaitingApproval";
 
-// Each stored user message is the oldest queued one with its text that was sent before it.
+// After acknowledgement match the daemon ID. Text only covers events arriving before the RPC reply.
 const takeStarted = (sessionId: string, events: ReadonlyArray<SessionEvent>) => {
 	for (const { sequence, event } of events) {
 		if (event.type !== "user.message" || sequence === null) continue;
-		const started = queuedOf(state, sessionId).find(
-			(queued) => queued.afterSequence < sequence && queued.text === event.text,
+		const started = queuedOf(state, sessionId).find((queued) =>
+			queued.messageId
+				? queued.messageId === event.itemId
+				: queued.afterSequence < sequence && queued.text === event.text,
 		);
 		if (started !== undefined) setQueued(sessionId, (queued) => queued.filter((item) => item !== started));
 	}
@@ -908,7 +951,9 @@ export const sendMessage = (
 			: null;
 	if (queued !== null) setQueued(sessionId, (current) => [...current, queued]);
 	return callDaemon((daemon) => daemon.sendMessage({ sessionId, text, images: payload, steer })).then(
-		() => {
+		(messageId) => {
+			if (queued && messageId)
+				setQueued(sessionId, (items) => items.map((item) => (item === queued ? { ...item, messageId } : item)));
 			releaseImages(images);
 			return true;
 		},
@@ -919,6 +964,28 @@ export const sendMessage = (
 			return false;
 		},
 	);
+};
+
+export const changeQueuedMessage = async (sessionId: string, item: QueuedMessage, change: QueueChange) => {
+	const messageId = item.messageId;
+	if (!messageId) return false;
+	const result = await attempt(() => callDaemon((d) => d.changeQueuedMessage({ sessionId, messageId, change })));
+	if (!result) return false;
+	if (result === "unavailable") {
+		toast("Steering is unavailable. Your message is still queued.", "info");
+		return false;
+	}
+	if (result === "uncertain") toast("Delivery uncertain. Check the conversation before resending.");
+	setQueued(sessionId, (items) =>
+		items.flatMap((row) =>
+			row.messageId !== messageId
+				? [row]
+				: result === "edited" && change.kind === "edit"
+					? [{ ...row, text: change.text }]
+					: [],
+		),
+	);
+	return true;
 };
 
 export const retryFailedSend = (sessionId: string, id: number, steer: boolean) => {
@@ -1126,9 +1193,18 @@ export const setAgentAuthMode = async (agent: AgentKind, mode: AgentAuthMode) =>
 	await refreshAgents();
 };
 
-export const startAgentLogin = (agent: AgentKind) =>
-	attempt(() => callDaemon((daemon) => daemon.startAgentLogin({ agent })));
+export const startAgentLogin = (agent: AgentKind, providerInstanceId?: string) =>
+	attempt(() =>
+		callDaemon((daemon) => daemon.startAgentLogin({ agent, ...(providerInstanceId ? { providerInstanceId } : {}) })),
+	);
 
-export const submitAgentLoginCode = async (agent: AgentKind, code: string) =>
-	(await attempt(() => callDaemon((daemon) => daemon.submitAgentLoginCode({ agent, code: Redacted.make(code) })))) !==
-	null;
+export const submitAgentLoginCode = async (agent: AgentKind, code: string, providerInstanceId?: string) =>
+	(await attempt(() =>
+		callDaemon((daemon) =>
+			daemon.submitAgentLoginCode({
+				agent,
+				...(providerInstanceId ? { providerInstanceId } : {}),
+				code: Redacted.make(code),
+			}),
+		),
+	)) !== null;

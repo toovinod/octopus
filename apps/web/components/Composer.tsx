@@ -17,6 +17,9 @@ import {
 	type FailedSend,
 	failedSendsOf,
 	interruptSession,
+	changeQueuedMessage,
+	type QueuedMessage,
+	type QueueChange,
 	queuedOf,
 	retryFailedSend,
 	sendMessage,
@@ -74,7 +77,9 @@ export const Composer = memo(
 		const fileRef = useRef<HTMLInputElement>(null);
 		const model = agent?.models.find((item) => item.id === session.model);
 		const busy = session.status === "running" || session.status === "awaitingApproval";
-		const steer = busy && agent?.capabilities.steerWhileRunning === true;
+		const followUpBehavior = useAppState((s) => s.settings.followUpBehavior);
+		const canSteer = busy && agent?.capabilities.steerWhileRunning === true;
+		const steer = canSteer && followUpBehavior === "steer";
 		const { sendShortcut, spellCheck } = useAppState((s) => s.settings);
 		const failedSends = useAppState((current) => failedSendsOf(current, session.id));
 		const queued = useAppState((current) => queuedOf(current, session.id));
@@ -136,13 +141,13 @@ export const Composer = memo(
 			requestAnimationFrame(() => textRef.current?.setSelectionRange(next.caret, next.caret));
 		};
 
-		const send = () => {
+		const send = (opposite = false) => {
 			const text = draft.text.trim();
 			if (text === "" && draft.images.length === 0) return;
 			const { images } = draft;
 			setDraft(() => ({ text: "", images: [] }));
 			// A refused message comes back as a failed send above the composer, apart from the new draft.
-			void sendMessage(session.id, text, images, steer);
+			void sendMessage(session.id, text, images, opposite ? canSteer && !steer : steer);
 		};
 
 		return (
@@ -154,9 +159,7 @@ export const Composer = memo(
 					<div className="mb-2 px-3 text-xs text-muted-foreground">
 						<p className="font-medium">Queued</p>
 						{queued.map((message) => (
-							<p key={message.id} className="truncate">
-								{[message.text, imageCountLabel(message.imageCount)].filter((part) => part !== "").join(" + ")}
-							</p>
+							<QueuedRow key={message.id} sessionId={session.id} message={message} canSteer={canSteer} />
 						))}
 					</div>
 				)}
@@ -285,7 +288,7 @@ export const Composer = memo(
 									(sendShortcut === "enter" || event.metaKey || event.ctrlKey)
 								) {
 									event.preventDefault();
-									send();
+									send(sendShortcut === "enter" ? event.metaKey || event.ctrlKey : event.altKey);
 								}
 								if (event.key === "Tab" && event.shiftKey && agent !== undefined) {
 									event.preventDefault();
@@ -348,7 +351,7 @@ export const Composer = memo(
 								size="icon-sm"
 								aria-label={busy ? (steer ? "Steer" : "Queue") : "Send"}
 								disabled={draft.text.trim() === "" && draft.images.length === 0}
-								onClick={send}
+								onClick={() => send()}
 							>
 								<ArrowUpIcon />
 							</Button>
@@ -505,3 +508,63 @@ const RateLimit = ({ limit }: { readonly limit: ChatState["rateLimit"] }) => {
 		</span>
 	);
 };
+
+function QueuedRow({ sessionId, message, canSteer }: { sessionId: string; message: QueuedMessage; canSteer: boolean }) {
+	const [edit, setEdit] = useState<string | null>(null);
+	const [pending, setPending] = useState(false);
+	const apply = async (change: QueueChange) => {
+		setPending(true);
+		try {
+			if (await changeQueuedMessage(sessionId, message, change)) setEdit(null);
+		} finally {
+			setPending(false);
+		}
+	};
+	return (
+		<fieldset
+			disabled={pending || !message.messageId}
+			className="flex min-w-0 items-center gap-2 py-1 disabled:opacity-60"
+		>
+			{edit === null ? (
+				<>
+					<span className="min-w-0 flex-1 truncate">
+						{[message.text, imageCountLabel(message.imageCount)].filter(Boolean).join(" + ")}
+					</span>
+					<Button
+						variant="ghost"
+						size="xs"
+						disabled={!canSteer}
+						title={canSteer ? "Steer this turn" : "This agent can only queue follow-ups"}
+						onClick={() => void apply({ kind: "steer" })}
+					>
+						Steer
+					</Button>
+					<Button variant="ghost" size="xs" onClick={() => setEdit(message.text)}>
+						Edit
+					</Button>
+					<Button variant="ghost" size="xs" onClick={() => void apply({ kind: "delete" })}>
+						Delete
+					</Button>
+				</>
+			) : (
+				<>
+					<Textarea
+						aria-label="Edit queued message"
+						className="min-h-10 flex-1 rounded-sm"
+						value={edit}
+						onChange={(e) => setEdit(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Escape") setEdit(null);
+						}}
+					/>
+					<Button size="xs" disabled={!edit.trim()} onClick={() => void apply({ kind: "edit", text: edit.trim() })}>
+						Save
+					</Button>
+					<Button variant="ghost" size="xs" onClick={() => setEdit(null)}>
+						Cancel
+					</Button>
+				</>
+			)}
+		</fieldset>
+	);
+}

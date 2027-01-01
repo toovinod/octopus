@@ -75,9 +75,18 @@ const daemon = {
 	listWorkspaces: () => [workspace],
 	listActiveSessions: () => sessionLists.shift() ?? [session],
 	listSessions: () => sessionLists.shift() ?? [session],
+	providerRegistry: () => ({ instances: [{ agent: "claude", billing: "subscription", enabled: true }] }),
 	listAgents: () => {
 		agentLists++;
-		return [{ kind: "claude", availability: { status: "ready" }, defaultModel: "replay", models: [{ id: "replay" }] }];
+		return [
+			{
+				kind: "claude",
+				authMode: "subscription",
+				availability: { status: "ready" },
+				defaultModel: "replay",
+				models: [{ id: "replay" }],
+			},
+		];
 	},
 	createSession: pendingUpdate,
 	loadSessionHistory: (request: HistoryRequest) => {
@@ -320,6 +329,7 @@ describe("new chats", () => {
 		selectSession("source");
 		keepDraft("source", { text: "unfinished", images: [] });
 		const created = newChat("w", "claude", { id: "replay", effort: null });
+		await sleep(0);
 		settleUpdate({ ...session, id: "target", createdAt: "3" });
 		expect(await created).toBe("target");
 		expect(getState().selectedSessionId).toBe("target");
@@ -334,6 +344,7 @@ describe("new chats", () => {
 		lastWatch()?.onItem({ ...session, id: "t", createdAt: "2" });
 		const created = newChat("w");
 		selectSession("t");
+		await sleep(0);
 		settleUpdate({ ...session, id: "n", createdAt: "3" });
 		expect(await created).toBe("n");
 		expect(getState().selectedSessionId).toBe("t");
@@ -344,6 +355,7 @@ describe("new chats", () => {
 		await boot();
 		await sleep(0);
 		const created = newChat("w");
+		await sleep(0);
 		settleUpdate({ ...session, id: "m", createdAt: "4" });
 		await created;
 		expect(getState().selectedSessionId).toBe("m");

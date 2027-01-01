@@ -26,6 +26,7 @@ import { CheckpointChange, CheckpointNotFoundError, WorkspaceAgentsBusyError } f
 import { ApprovalDecision, QuestionAnswers, PlanAnswer } from "./AgentEvent.ts";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "./Workspace.ts";
 import { DaemonInternalError } from "./DaemonInternalError.ts";
+import { RegistryError } from "./ProviderRegistry.ts";
 import { SessionEvent } from "./SessionEvent.ts";
 import { GitTimeoutError } from "./Git.ts";
 import { Rpc, RpcGroup } from "effect/rpc";
@@ -39,11 +40,11 @@ export class SessionRpcs extends RpcGroup.make(
 	// The key travels only over the local socket and is stored in the OS keychain.
 	Rpc.make("setAgentApiKey", {
 		payload: { agent: AgentKind, apiKey: Schema.Redacted(Schema.NonEmptyString) },
-		error: DaemonInternalError,
+		error: Schema.Union([DaemonInternalError, RegistryError]),
 	}),
 	Rpc.make("removeAgentApiKey", {
 		payload: { agent: AgentKind },
-		error: DaemonInternalError,
+		error: Schema.Union([DaemonInternalError, RegistryError]),
 	}),
 	// Applies to new sessions only. Running sessions keep the credential they started with.
 	Rpc.make("setAgentAuthMode", {
@@ -53,13 +54,17 @@ export class SessionRpcs extends RpcGroup.make(
 	// Starts the agent's own sign-in (ChatGPT for Codex, claude.ai for Claude) and returns the URL to open.
 	// The agent keeps the tokens. claude also opens the browser itself.
 	Rpc.make("startAgentLogin", {
-		payload: { agent: AgentKind },
+		payload: { agent: AgentKind, providerInstanceId: Schema.optionalKey(Schema.String) },
 		success: Schema.Struct({ authUrl: Schema.String }),
 		error: Schema.Union([AuthModeNotAllowedError, DaemonInternalError]),
 	}),
 	// The code claude.ai shows when the browser cannot hand the sign-in back to claude by itself.
 	Rpc.make("submitAgentLoginCode", {
-		payload: { agent: AgentKind, code: Schema.Redacted(Schema.String) },
+		payload: {
+			agent: AgentKind,
+			providerInstanceId: Schema.optionalKey(Schema.String),
+			code: Schema.Redacted(Schema.String),
+		},
 		error: Schema.Union([LoginNotPendingError, DaemonInternalError]),
 	}),
 	// How each sign-in from startAgentLogin ended, as it ends, so the client can refresh the agents without asking.
@@ -70,13 +75,14 @@ export class SessionRpcs extends RpcGroup.make(
 	// The agent process starts on the first message.
 	Rpc.make("createSession", {
 		payload: {
+			providerInstanceId: Schema.optionalKey(Schema.NonEmptyString),
 			workspaceId: Schema.String,
 			agent: AgentKind,
 			model: Schema.String,
 			effort: Schema.NullOr(Schema.String),
 		},
 		success: AgentSession,
-		error: Schema.Union([WorkspaceNotFoundError, DaemonInternalError]),
+		error: Schema.Union([WorkspaceNotFoundError, AgentUnavailableError, DaemonInternalError]),
 	}),
 	Rpc.make("forkSession", {
 		payload: { sessionId: Schema.String, beforeMessageId: Schema.NullOr(Schema.String) },
@@ -98,6 +104,7 @@ export class SessionRpcs extends RpcGroup.make(
 	Rpc.make("updateSessionSettings", {
 		payload: {
 			sessionId: Schema.String,
+			providerInstanceId: Schema.optional(Schema.String),
 			expectedAgent: Schema.optional(AgentKind),
 			agent: Schema.optional(AgentKind),
 			model: Schema.String,
@@ -108,7 +115,21 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([SessionNotFoundError, ProviderChangeError, ModeNotAllowedError, DaemonInternalError]),
 	}),
 	// steer sends the text into the running turn when the agent supports it, otherwise it queues.
+	Rpc.make("changeQueuedMessage", {
+		payload: {
+			sessionId: Schema.String,
+			messageId: Schema.String,
+			change: Schema.Union([
+				Schema.Struct({ kind: Schema.Literal("edit"), text: Schema.NonEmptyString }),
+				Schema.Struct({ kind: Schema.Literal("delete") }),
+				Schema.Struct({ kind: Schema.Literal("steer") }),
+			]),
+		},
+		success: Schema.Literals(["edited", "deleted", "steered", "missing", "unavailable", "uncertain"]),
+		error: Schema.Union([AgentUnavailableError, DaemonInternalError]),
+	}),
 	Rpc.make("sendMessage", {
+		success: Schema.String,
 		payload: {
 			sessionId: Schema.String,
 			text: Schema.String,

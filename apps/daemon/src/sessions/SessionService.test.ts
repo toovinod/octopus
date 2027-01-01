@@ -183,6 +183,20 @@ const snapshotAfterStored = (sessionId: string) =>
 
 const sequences = (events: ReadonlyArray<SessionEvent>) => events.map((stored) => stored.sequence);
 
+// Tests that label sessions by model must advertise those models at the adapter boundary.
+const replayModels = (...ids: string[]): AgentAdapter => {
+	const adapter = makeReplayAdapter(commandWithApproval);
+	return {
+		...adapter,
+		listModels: (auth) =>
+			adapter.listModels(auth).pipe(
+				Effect.map((catalog) => ({
+					...catalog,
+					models: catalog.models.flatMap((model) => [model, ...ids.map((id) => ({ ...model, id }))]),
+				})),
+			),
+	};
+};
 describe("SessionService", () => {
 	test("creates idle sessions of both agents in one workspace", async () => {
 		const sessions = await runServiceTest((tempDir) =>
@@ -1156,7 +1170,14 @@ describe("SessionService", () => {
 				const session = yield* addSession(tempDir);
 				yield* sessions.sendMessage(session.id, "run the tests", [], false);
 				yield* waitForStatus(session.id, "awaitingApproval");
-				yield* sessions.sendMessage(session.id, "then commit", [image], false);
+				const first = yield* sessions.sendMessage(session.id, "then commit", [image], false);
+				const second = yield* sessions.sendMessage(session.id, "then commit", [image], false);
+				expect(yield* sessions.changeQueuedMessage(session.id, first, { kind: "delete" })).toBe("deleted");
+				expect(yield* sessions.changeQueuedMessage(session.id, first, { kind: "steer" })).toBe("missing");
+				expect(yield* sessions.changeQueuedMessage(session.id, second, { kind: "steer" })).toBe("unavailable");
+				expect(yield* sessions.changeQueuedMessage(session.id, second, { kind: "edit", text: "then review" })).toBe(
+					"edited",
+				);
 				const dropped = yield* sessions.interrupt(session.id);
 				yield* waitForStatus(session.id, "interrupted");
 				const directory = join(tempDir, "data", "attachments", session.id);
@@ -1167,7 +1188,7 @@ describe("SessionService", () => {
 				};
 			}),
 		);
-		expect(result.dropped).toEqual([{ text: "then commit", images: [image] }]);
+		expect(result.dropped).toEqual([{ text: "then review", images: [image] }]);
 		expect(result.messages).toBe(1);
 		expect(result.files).toEqual([]);
 	});
@@ -1371,7 +1392,7 @@ describe("SessionService", () => {
 		await runInTempDir((tempDir) =>
 			Effect.gen(function* () {
 				const released = yield* Deferred.make<void>();
-				const replay = makeReplayAdapter(commandWithApproval);
+				const replay = replayModels("idle");
 				const codex = spyOn({
 					...replay,
 					startSession: (input) =>
@@ -1434,7 +1455,7 @@ describe("SessionService", () => {
 			Effect.gen(function* () {
 				const stopping = yield* Queue.unbounded<string>();
 				const release = yield* Deferred.make<void>();
-				const replay = makeReplayAdapter(commandWithApproval);
+				const replay = replayModels("first", "second");
 				const codex: AgentAdapter = {
 					...replay,
 					startSession: (input) =>
@@ -1884,7 +1905,7 @@ describe("SessionService", () => {
 	});
 
 	test("stores model and effort and hands changes to the running agent", async () => {
-		const replay = makeReplayAdapter(commandWithApproval);
+		const replay = replayModels("other");
 		const changes: Array<unknown> = [];
 		const inputs: Array<StartSessionInput> = [];
 		const codex: AgentAdapter = {
@@ -2065,7 +2086,7 @@ describe("SessionService", () => {
 	});
 
 	test("keeps the stored settings when the running agent refuses the change", async () => {
-		const replay = makeReplayAdapter(commandWithApproval);
+		const replay = replayModels("other");
 		const codex: AgentAdapter = {
 			...replay,
 			startSession: (input) =>
@@ -2109,6 +2130,129 @@ describe("SessionService", () => {
 			agent: "claude",
 			availability: { status: "needsApiKey" },
 		});
+	});
+
+	test("isolated accounts keep independent homes, catalogs and bindings across concurrent starts", async () => {
+		await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const dataDir = join(tempDir, "data");
+				const homes: string[] = [];
+				const adapter = makeReplayAdapter(commandWithApproval);
+				const agents = testAgentServices({
+					claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
+					codex: {
+						...adapter,
+						startSession: (input) => {
+							if (input.auth.mode === "subscription" && input.auth.profileDir) homes.push(input.auth.profileDir);
+							return adapter.startSession(input);
+						},
+					},
+				});
+				const ids = yield* withServices(
+					dataDir,
+					agents,
+				)(
+					Effect.gen(function* () {
+						const s = yield* SessionService;
+						const workspace = yield* addWorkspace(tempDir);
+						const a = yield* s.registry.add({ agent: "codex", displayName: "A", expectedRevision: 0 });
+						const b = yield* s.registry.add({ agent: "codex", displayName: "B", expectedRevision: a.revision });
+						const ids = b.instances.filter((p) => ["A", "B"].includes(p.displayName)).map((p) => p.id);
+						const input = { workspaceId: workspace.id, agent: "codex" as const, model: "replay", effort: "high" };
+						for (const invalid of [{ model: "missing" }, { effort: "unsupported" }, { agent: "claude" as const }]) {
+							const error = yield* Effect.flip(s.create({ ...input, providerInstanceId: ids[0] ?? "", ...invalid }));
+							expect(error._tag).toBe("AgentUnavailableError");
+						}
+						expect(yield* s.list(workspace.id)).toHaveLength(0);
+						yield* Effect.forEach(
+							ids,
+							(id) =>
+								Effect.gen(function* () {
+									const session = yield* s.create({ ...input, providerInstanceId: id });
+									expect(session.providerInstanceId).toBe(id);
+									yield* s.sendMessage(session.id, "read", [], false);
+									yield* waitForStatus(session.id, "awaitingApproval");
+								}),
+							{ concurrency: "unbounded" },
+						);
+						expect(new Set(homes).size).toBe(2);
+						const fs = yield* FileSystem.FileSystem;
+						for (const home of homes) expect((yield* fs.stat(home)).mode & 0o777).toBe(0o700);
+						yield* s.registry.observe(ids[0] ?? "", 0, "initial");
+						expect(yield* s.registry.observe(ids[0] ?? "", 0, "changed")).toBe(false);
+						return ids;
+					}),
+				);
+				yield* withServices(
+					dataDir,
+					agents,
+				)(
+					Effect.gen(function* () {
+						const s = yield* SessionService;
+						const v = yield* s.registry.list({ version: 2, projectId: null });
+						expect(ids.map((id) => v.instances.find((p) => p.id === id)?.authEpoch)).toEqual([1, 0]);
+					}),
+				);
+			}),
+		);
+	});
+
+	test("revoking a provider fences a queued turn and persists across restart", async () => {
+		await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const dataDir = join(tempDir, "data");
+				const projectId = yield* withServices(dataDir)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspace = yield* addWorkspace(tempDir);
+						yield* sessions.registry.rotate("codex", "subscription");
+						const stale = yield* Effect.flip(
+							sessions.create(
+								{ workspaceId: workspace.id, agent: "codex", model: "replay", effort: null },
+								undefined,
+								"subscription",
+								undefined,
+								0,
+							),
+						);
+						expect(stale._tag).toBe("AgentUnavailableError");
+						const session = yield* sessions.create({
+							workspaceId: workspace.id,
+							agent: "codex",
+							model: "replay",
+							effort: null,
+						});
+						yield* sessions.sendMessage(session.id, "first", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						yield* sessions.sendMessage(session.id, "queued", [], false);
+						const scope = { version: 2, projectId: workspace.projectId };
+						const registry = yield* sessions.registry.list(scope);
+						yield* sessions.registry.configure({
+							...scope,
+							expectedRevision: registry.revision,
+							instanceId: "codex:subscription",
+							change: { kind: "availability", rule: "disable" },
+						});
+						yield* sessions.respondToApproval(session.id, "0", "allowOnce");
+						yield* waitForStatus(session.id, "failed");
+						const last = (yield* storedEvents(session.id)).at(-1);
+						expect(last?.payload).toMatchObject({
+							type: "turn.completed",
+							result: { status: "failed", message: "Provider unavailable or disabled before dispatch." },
+						});
+						return workspace.projectId;
+					}),
+				);
+				yield* withServices(dataDir)(
+					Effect.gen(function* () {
+						const { registry } = yield* SessionService;
+						const view = yield* registry.list({ version: 2, projectId });
+						expect(view.instances.find((p) => p.id === "codex:subscription")?.enabled).toBe(false);
+						expect(view.instances.find((p) => p.id === "claude:subscription")?.enabled).toBe(true);
+					}),
+				);
+			}),
+		);
 	});
 
 	test("lists agents with availability, capabilities and models", async () => {
@@ -2240,7 +2384,10 @@ describe("SessionService", () => {
 				const database = yield* LocalDatabase;
 				const session = yield* addSession(tempDir);
 				yield* database.query((db) =>
-					db.update(agentSession).set({ authMode: "apiKey" }).where(eq(agentSession.id, session.id)),
+					db
+						.update(agentSession)
+						.set({ authMode: "apiKey", providerInstanceId: null, providerAuthEpoch: null })
+						.where(eq(agentSession.id, session.id)),
 				);
 				expect((yield* sessions.listAgents)[1]?.authMode).toBe("apiKey");
 				const missing = yield* Effect.flip(sessions.sendMessage(session.id, "hi", [], false));
@@ -2248,6 +2395,65 @@ describe("SessionService", () => {
 				yield* sessions.setAuthMode("codex", "subscription");
 				expect((yield* sessions.listAgents)[1]?.authMode).toBe("subscription");
 			}),
+		);
+	});
+
+	test("changing the model of a chat from before provider accounts keeps its native session", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const session = yield* addSession(tempDir);
+				yield* (yield* LocalDatabase).query((db) =>
+					db
+						.update(agentSession)
+						.set({ nativeSessionId: "native", providerInstanceId: null, providerAuthEpoch: null })
+						.where(eq(agentSession.id, session.id)),
+				);
+				expect((yield* sessions.list(session.workspaceId))[0]?.providerInstanceId).toBe("codex:subscription");
+				yield* sessions.updateSettings(
+					session.id,
+					{ model: "replay", effort: "high", mode: session.mode },
+					"codex",
+					"codex",
+					"codex:subscription",
+				);
+				const [row] = yield* (yield* LocalDatabase).query((db) =>
+					db.select().from(agentSession).where(eq(agentSession.id, session.id)),
+				);
+				expect(row).toMatchObject({ nativeSessionId: "native", effort: "high" });
+			}),
+		);
+	});
+
+	test("API key chats do not need a CLI sign-in to start or change model", async () => {
+		const codex: AgentAdapter = {
+			...makeReplayAdapter(commandWithApproval),
+			listModels: (auth) =>
+				auth.mode === "apiKey"
+					? makeReplayAdapter(commandWithApproval).listModels(auth)
+					: Effect.fail(new AgentProtocolError({ message: "Not signed in", cause: null })),
+		};
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					yield* sessions.setApiKey("codex", Redacted.make("test-key"));
+					const workspace = yield* addWorkspace(tempDir);
+					const session = yield* sessions.create({
+						workspaceId: workspace.id,
+						agent: "codex",
+						model: "replay",
+						effort: null,
+						providerInstanceId: "codex:apiKey",
+					});
+					yield* sessions.updateSettings(session.id, { model: "replay", effort: "high", mode: session.mode });
+					yield* sessions.sendMessage(session.id, "hi", [], false);
+					yield* waitForStatus(session.id, "awaitingApproval");
+				}),
+			),
 		);
 	});
 

@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 
 // Preferences that belong to this window only, kept in localStorage.
 export const Settings = Schema.Struct({
+	followUpBehavior: Schema.Literals(["queue", "steer"]),
 	sendShortcut: Schema.Literals(["enter", "modified"]),
 	spellCheck: Schema.Boolean,
 	leadReasoning: Schema.Literals(["hidden", "collapsed", "expanded"]),
@@ -24,6 +25,7 @@ export const Settings = Schema.Struct({
 export type Settings = typeof Settings.Type;
 
 export const defaultSettings: Settings = {
+	followUpBehavior: "queue",
 	sendShortcut: "enter",
 	spellCheck: false,
 	leadReasoning: "collapsed",

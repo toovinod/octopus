@@ -1,4 +1,6 @@
 "use client";
+import { callDaemon } from "../lib/daemonRuntime.ts";
+import type { RegistryView } from "@repo/contracts/ProviderRegistry";
 import { timeFrame } from "../lib/responsiveness.ts";
 
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogTrigger } from "@repo/ui/components/dialog";
@@ -6,7 +8,7 @@ import type { AgentInfo, AgentSession, AgentKind } from "@repo/contracts/AgentSe
 import { getState, updateSessionSettings, updateSettings, useAppState } from "../lib/store.ts";
 import { modelCatalog, modelKey } from "../lib/modelCatalog.ts";
 import { Button } from "@repo/ui/components/button";
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 
 const effortLabel = (level: string | null) => (level === "xhigh" ? "Extra high" : level);
 
@@ -58,7 +60,30 @@ export function ModelPicker({ session, agent }: { session: AgentSession; agent: 
 }
 
 function Catalog({ session, close }: { session: AgentSession; close: () => void }) {
-	const agents = useAppState((s) => s.agents);
+	const projectId = useAppState((s) => s.workspaces[session.workspaceId]?.projectId);
+	const [inventory, setInventory] = useState<{ registry: RegistryView; agents: readonly AgentInfo[] } | null>(null);
+	const [account, setAccount] = useState(session.providerInstanceId ?? `${session.agent}:${session.authMode}`);
+	const [error, setError] = useState(false);
+	useEffect(() => {
+		let current = true;
+		if (projectId)
+			void callDaemon((d) => d.providerCapabilities({ version: 2, projectId })).then(
+				(result) => {
+					if (current) setInventory(result);
+				},
+				() => {
+					if (current) setError(true);
+				},
+			);
+		return () => {
+			current = false;
+		};
+	}, [projectId]);
+	const instance = (a: AgentInfo) => a.providerInstanceId ?? `${a.kind}:${a.authMode}`;
+	const options = inventory?.agents ?? [];
+	const allowed = (a: AgentInfo) =>
+		inventory?.registry.instances.some((p) => p.id === instance(a) && p.enabled) && a.availability.status === "ready";
+	const agents = options.filter((a) => instance(a) === account && allowed(a));
 	const { favoriteModels, recentModels } = useAppState((s) => s.settings);
 	const [scope, setScope] = useState<"all" | "favorites" | AgentKind>("all");
 	const [query, setQuery] = useState("");
@@ -68,7 +93,7 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 	const list = useRef<HTMLDivElement>(null);
 	const rows = modelCatalog(agents, scope, query, favoriteModels, recentModels);
 	const selected = rows.find((row) => row.key === picked) ?? rows[0];
-	const switching = selected && selected.agent.kind !== session.agent;
+	const switching = selected && (selected.agent.kind !== session.agent || account !== session.providerInstanceId);
 	const busy = switching && (session.status === "running" || session.status === "awaitingApproval");
 	const effort = selected
 		? (efforts[selected.key] ??
@@ -80,6 +105,7 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 		setSaving(true);
 		try {
 			const ok = await updateSessionSettings(session.id, {
+				providerInstanceId: account,
 				agent: selected.agent.kind,
 				model: selected.model.id,
 				effort,
@@ -104,6 +130,26 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 			<DialogDescription className="sr-only">
 				Search models and select reasoning effort. Changing providers keeps this thread.
 			</DialogDescription>
+			<select
+				aria-label="Provider account"
+				className="ml-4 mr-12 mt-3 min-w-0 rounded-sm border bg-background px-2 py-1 text-sm"
+				value={account}
+				onChange={(e) => {
+					setAccount(e.target.value);
+					setScope("all");
+					pick("");
+					setEfforts({});
+				}}
+			>
+				{!inventory && <option>{error ? "Could not load accounts" : "Checking accounts…"}</option>}
+				{options.map((a) => (
+					<option key={instance(a)} value={instance(a)} disabled={!allowed(a)}>
+						{a.providerInstanceId ? `${a.kind} · ` : ""}
+						{inventory?.registry.instances.find((p) => p.id === instance(a))?.displayName}
+						{!allowed(a) ? " · unavailable" : ""}
+					</option>
+				))}
+			</select>
 			<input
 				type="search"
 				aria-label="Search models"
