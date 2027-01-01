@@ -141,6 +141,8 @@ export const makeTaskStore = Effect.gen(function* () {
 				| "providerInstanceId"
 				| "providerAuthEpoch"
 				| "sharedRead"
+				| "snapshot"
+				| "notIncluded"
 			>,
 		executionWorkspaceId: string | null = null,
 		messages: readonly string[] = [],

@@ -53,7 +53,7 @@ const definitions = [
 	],
 	[
 		"delegate_task",
-		"Delegate from this conversation. Use a distinct requestId per assignment and reuse only for retries. Inherit the provider unless explicitly directed. Use environmentId local and the exact providerInstanceId from provider_capabilities. Never change billing or account without user direction. Changing providers requires an explicit model. Set coordinate only when explicitly instructing this child to delegate. Shared access is for read-only Codex research or review of the current checkout. Implementations use isolated committed sources.",
+		"Delegate from this conversation. Use a distinct requestId per assignment and reuse only for retries. Inherit the provider unless explicitly directed. Use environmentId local and the exact providerInstanceId from provider_capabilities. Never change billing or account without user direction. Changing providers requires an explicit model. Set coordinate only when explicitly instructing this child to delegate. Shared access is for read-only Codex research or review of the current checkout. Implementations use isolated committed sources. For research or review of uncommitted work use isolation snapshot: the child gets its own checkout of the tracked changes as they are now, plus the untracked files named in include. A notIncluded reply lists work the child will not see.",
 		Schema.Struct({
 			requestId,
 			...localTargetFields,
@@ -61,7 +61,8 @@ const definitions = [
 			agent: Schema.optionalKey(AgentKind),
 			model: Schema.optionalKey(Schema.String),
 			effort: Schema.optionalKey(Schema.String),
-			isolation: Schema.optionalKey(Schema.Literals(["shared", "isolated"])),
+			isolation: Schema.optionalKey(Schema.Literals(["shared", "isolated", "snapshot"])),
+			include: Schema.optionalKey(Schema.Array(Schema.String)),
 			coordinate: Schema.optionalKey(Schema.Boolean),
 			role: Schema.Literals(["implementation", "review", "research"]),
 			dependsOn: Schema.optionalKey(Schema.Array(taskId)),

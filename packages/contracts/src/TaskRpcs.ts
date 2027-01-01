@@ -39,6 +39,12 @@ export const TaskInput = Schema.Struct({
 	checkpoint: Schema.NullOr(Schema.Struct({ sessionId: Schema.String, messageId: Schema.String })),
 });
 export type TaskInput = typeof TaskInput.Type;
+// What a snapshot of uncommitted work left out. Only the first untracked paths are listed.
+export const SnapshotOmitted = Schema.Struct({
+	untracked: Schema.Array(Schema.String),
+	untrackedCount: Schema.Int,
+	submodules: Schema.Array(Schema.String),
+});
 export const Task = Schema.Struct({
 	...TaskInput.fields,
 	providerInstanceId: Schema.optionalKey(Schema.String),
@@ -47,6 +53,11 @@ export const Task = Schema.Struct({
 	conversation: Schema.optionalKey(Schema.Boolean),
 	effort: Schema.optionalKey(Schema.String),
 	sharedRead: Schema.optionalKey(Schema.Boolean),
+	snapshot: Schema.optionalKey(Schema.Struct({ commit: Schema.String })),
+	// Uncommitted work that this task's checkout lacks, as found when it was delegated.
+	notIncluded: Schema.optionalKey(
+		Schema.Union([SnapshotOmitted, Schema.Struct({ changed: Schema.Array(Schema.String), changedCount: Schema.Int })]),
+	),
 	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),

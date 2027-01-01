@@ -1,3 +1,4 @@
+import { captureSnapshot, uncommittedFiles } from "../checkpoints/workspaceSnapshot.ts";
 import { changesSince, checkpointRef } from "../checkpoints/workspaceCheckpoints.ts";
 import { Context, Effect, FileSystem, Layer, Schema, Semaphore } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
@@ -73,8 +74,27 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			)
 				return yield* refused("Choose an Octopus task worktree.");
 		});
+		const snapshot = Effect.fn("TaskWorktrees.snapshot")(
+			function* (workspaceId: string, ref: string, include: readonly string[]) {
+				return yield* captureSnapshot((yield* inspect(workspaceId)).path, ref, include);
+			},
+			(effect, id) =>
+				lock.starting(id, effect).pipe(
+					Effect.catchTag("SnapshotError", (error) => refused(error.message)),
+					Effect.provide(services),
+				),
+		);
+		const uncommitted = Effect.fn("TaskWorktrees.uncommitted")(function* (workspaceId: string) {
+			return yield* uncommittedFiles((yield* inspect(workspaceId)).path);
+		}, Effect.provide(services));
 		const prepare = Effect.fn("TaskWorktrees.prepare")(
-			function* (workspaceId: string, taskId: string, checkpoint: Checkpoint | null, sourceTaskWorkspaceId?: string) {
+			function* (
+				workspaceId: string,
+				taskId: string,
+				checkpoint: Checkpoint | null,
+				sourceTaskWorkspaceId?: string,
+				snapshotCommit?: string,
+			) {
 				const target = yield* inspect(workspaceId);
 				const source = sourceTaskWorkspaceId === undefined ? target : yield* inspect(sourceTaskWorkspaceId);
 				if (sourceTaskWorkspaceId !== undefined) {
@@ -89,7 +109,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					)
 					.digest("hex")
 					.slice(0, 48);
-				const branch = `${checkpoint ? "checkpoint" : "task"}-${key}`;
+				const branch = `${checkpoint || snapshotCommit ? "checkpoint" : "task"}-${key}`;
 				const marker = ownerRef(branch);
 				const ref = `refs/heads/${branch}`;
 				const existing = (yield* workspaces.list(target.projectId)).find((row) => row.branch === branch);
@@ -109,7 +129,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				const tip = yield* readRef(ref);
 				if (tip && tip !== pinned)
 					return yield* refused("The task branch is already in use or changed. Inspect it before retrying.");
-				let start = pinned || source.head;
+				let start = pinned || snapshotCommit || source.head;
 				if (!pinned && checkpoint) {
 					if (![checkpoint.sessionId, checkpoint.messageId].every((part) => /^[a-zA-Z0-9_-]+$/.test(part)))
 						return yield* refused("Invalid checkpoint identifier.");
@@ -141,7 +161,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					.pipe(Effect.onError(() => (tip ? Effect.void : cleanup)));
 				return created.id;
 			},
-			(effect, id, _task, _checkpoint, review?: string) =>
+			(effect, id, _task, _checkpoint, review?: string, _snapshot?: string) =>
 				preparing
 					.withPermit(
 						review === undefined
@@ -298,7 +318,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					Effect.provide(services),
 				),
 		);
-		return { prepare, changes, integrate, summary, plan, archive, resolutionBase };
+		return { snapshot, uncommitted, prepare, changes, integrate, summary, plan, archive, resolutionBase };
 	}),
 }) {
 	static readonly layer = Layer.effect(TaskWorktrees, TaskWorktrees.make);

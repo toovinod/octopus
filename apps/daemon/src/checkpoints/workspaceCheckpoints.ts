@@ -14,9 +14,12 @@ export const checkpointRef = (workspaceId: string, sessionId: string, messageId:
 export const beforeRevertRef = (workspaceId: string, sessionId: string) =>
 	`${workspaceRefs(workspaceId)}/${sessionId}/before-revert`;
 
+// Uncommitted work captured for one delegated reader. Removed with the workspace's checkpoints.
+export const snapshotRef = (workspaceId: string, key: string) => `${workspaceRefs(workspaceId)}/snapshots/${key}`;
+
 export type CheckpointChange = "added" | "modified" | "deleted";
 
-const gitPath = (worktree: string, name: string) =>
+export const gitPath = (worktree: string, name: string) =>
 	runGit(worktree, ["rev-parse", "--git-path", name]).pipe(
 		Effect.map((path) => (isAbsolute(path) ? path : join(worktree, path))),
 	);
@@ -58,7 +61,7 @@ export const findCheckpoint = Effect.fn("findCheckpoint")(function* (worktree: s
 	);
 });
 
-const splitNul = (output: string) => output.split("\0").filter((part) => part !== "");
+export const splitNul = (output: string) => output.split("\0").filter((part) => part !== "");
 
 const CHANGES: Record<string, CheckpointChange> = { A: "added", M: "modified", D: "deleted", T: "modified" };
 
