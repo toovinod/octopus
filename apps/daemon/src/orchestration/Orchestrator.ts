@@ -144,7 +144,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			const deliver = parent && !terminal(parent) && parent.sessionId && task.delegatedBySessionId === parent.sessionId;
 			yield* store.commit(
 				[
-					{ state: { ...task, status, result: result.slice(-32000), updatedAt }, kind: status },
+					{
+						state: {
+							...task,
+							status,
+							result: result.slice(-32000),
+							updatedAt,
+							...(status === "completed" && task.role === "review" && task.startCommit ? { reviewed: true } : {}),
+						},
+						kind: status,
+					},
 					...(parent
 						? [
 								{
@@ -579,16 +588,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				.flatMap((row) => (row.startCommit ? [{ ...row, startCommit: row.startCommit }] : []))
 				.filter(
 					(row) =>
-						row.role === "review" &&
-						row.status === "completed" &&
-						row.sourceTaskId &&
-						branches.has(byId.get(row.sourceTaskId)?.executionWorkspaceId ?? ""),
+						row.reviewed && row.sourceTaskId && branches.has(byId.get(row.sourceTaskId)?.executionWorkspaceId ?? ""),
 				);
 		});
 		// Whether a finished review still covers the work it read. A shared reader saw live files, so never a fixed version.
 		const withCoverage = Effect.fnUntraced(function* (id: string, reply: string) {
-			const review = yield* store.get(id);
-			if (review.role !== "review" || review.status !== "completed") return reply;
+			// A conversation with no tasks yet answers without checking the ID.
+			const review = yield* store.get(id).pipe(Effect.catchTag("TaskError", () => Effect.succeed(null)));
+			if (!review || review.role !== "review" || review.status !== "completed") return reply;
 			const source = review.sourceTaskId ? yield* store.get(review.sourceTaskId) : undefined;
 			const fixed = review.snapshot
 				? trees.unchangedSince(review.snapshot.workspaceId, review.snapshot.commit, review.snapshot.include)
@@ -893,6 +900,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						const { expected, acceptStaleReview } = text
 							? yield* decodeIntegrate(text).pipe(Effect.mapError(() => rejectTask("Invalid integration options.")))
 							: {};
+						if (acceptStaleReview && !expected)
+							return yield* rejectTask("Check this branch again before integrating it.");
 						const reviewed = acceptStaleReview ? [] : (yield* reviewsOf(task)).map((row) => row.startCommit);
 						const result = yield* trees.integrate(source, task.workspaceId, { expected, reviewed });
 						yield* lock.withPermit(

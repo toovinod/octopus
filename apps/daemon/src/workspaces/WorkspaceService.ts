@@ -884,6 +884,16 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					if (!(yield* fs.exists(path)) || (yield* fs.realPath(dirname(path))) !== realFolder) continue;
 					// Rows hold the path Octopus made, which git may list with symlinks resolved.
 					if (ownedPaths.has(join(owner.id, basename(path)))) continue;
+					// Git writes a worktree's index last, so one without it was cut off while being made. Nothing ran in it, and
+					// git keeps it locked.
+					const index = yield* runGit(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+					if (!(yield* fs.exists(index)) && (yield* fs.exists(join(dirname(index), "locked")))) {
+						yield* runGit(owner.path, ["worktree", "remove", "--force", "--force", path]);
+						yield* Effect.logWarning("Removed a worktree that git never finished making").pipe(
+							Effect.annotateLogs({ path }),
+						);
+						continue;
+					}
 					// Unrecorded directories may still contain user work, including ignored files.
 					if (yield* runGit(path, ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"])) continue;
 					yield* runGit(owner.path, ["worktree", "remove", path]);

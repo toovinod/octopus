@@ -1,9 +1,9 @@
+import { runInTempDir, runServiceTest, withServices } from "../testing/runServiceTest.ts";
 import { checkpointRef, saveCheckpoint } from "../checkpoints/workspaceCheckpoints.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
-import { runServiceTest } from "../testing/runServiceTest.ts";
 import { Effect, FileSystem, Layer } from "effect";
 import { TaskWorktrees } from "./TaskWorktrees.ts";
 import { SecureRandom } from "effect/crypto";
@@ -180,5 +180,77 @@ test("failed checkout cleans its branch and restart recovers the pinned commit",
 			yield* runGit(target.path, ["commit", "-am", "advance"]);
 			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "retry", null));
 			expect(yield* runGit(child.path, ["rev-parse", "HEAD"])).toBe(head);
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+// Runs git until it reaches the slow file, then kills it the way a crash or a power cut would.
+const killGitMidway = Effect.fnUntraced(function* (dir: string, path: string, args: string[]) {
+	const fs = yield* FileSystem.FileSystem;
+	const reading = join(dir, "reading");
+	yield* runGit(path, ["config", "filter.slow.smudge", `sh -c 'echo $PPID > "${reading}"; sleep 3; cat'`]);
+	const git = Bun.spawn(["git", ...args], { cwd: path, stdout: "ignore", stderr: "ignore" });
+	while (!(yield* fs.exists(reading)) || !(yield* fs.readFileString(reading)).trim()) yield* Effect.sleep("20 millis");
+	process.kill(Number(yield* fs.readFileString(reading)), "SIGKILL");
+	git.kill("SIGKILL");
+	yield* Effect.promise(() => git.exited);
+	yield* runGit(path, ["config", "--unset", "filter.slow.smudge"]);
+});
+const addSlowFile = Effect.fnUntraced(function* (path: string) {
+	const fs = yield* FileSystem.FileSystem;
+	yield* fs.writeFileString(join(path, ".gitattributes"), "*.slow filter=slow\n");
+	yield* fs.writeFileString(join(path, "b.slow"), "slow\n");
+	yield* runGit(path, ["add", "."]);
+	yield* runGit(path, ["commit", "-m", "slow"]);
+});
+
+test("a checkout cut off while git made it is replaced after a restart", () =>
+	runInTempDir((dir) =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const data = join(dir, "data");
+			const left = yield* withServices(data)(
+				Effect.gen(function* () {
+					const { target } = yield* fixture(dir);
+					yield* addSlowFile(target.path);
+					const head = yield* runGit(target.path, ["rev-parse", "HEAD"]);
+					const key = new Bun.CryptoHasher("sha256")
+						.update(JSON.stringify([target.id, "cut", null, null, null]))
+						.digest("hex")
+						.slice(0, 48);
+					const branch = `task-${key}`;
+					yield* runGit(target.path, ["update-ref", `refs/octopus/tasks/${branch}`, head]);
+					yield* runGit(target.path, ["branch", branch, head]);
+					const path = join(dirname(target.path), branch);
+					yield* killGitMidway(dir, target.path, ["worktree", "add", path, branch]);
+					expect(yield* fs.exists(path)).toBe(true);
+					return { target, head, path };
+				}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+			);
+			yield* withServices(data)(
+				Effect.gen(function* () {
+					const child = yield* (yield* WorkspaceService).get(
+						yield* (yield* TaskWorktrees).prepare(left.target.id, "cut", null),
+					);
+					expect(yield* runGit(child.path, ["rev-parse", "HEAD"])).toBe(left.head);
+					expect(yield* runGit(child.path, ["status", "--porcelain"])).toBe("");
+				}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+			);
+		}),
+	));
+
+test("a final merge cut off midway keeps the branch where it was and says what to inspect", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, fs } = yield* fixture(dir);
+			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
+			yield* fs.writeFileString(join(child.path, "a.txt"), "work\n");
+			yield* addSlowFile(child.path);
+			const before = yield* runGit(target.path, ["rev-parse", "HEAD"]);
+			yield* killGitMidway(dir, target.path, ["merge", "--ff-only", child.branch]);
+			expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(before);
+			const refused = yield* Effect.flip(tasks.integrate(child.id, target.id, { reviewed: [] }));
+			expect(refused.message).toContain("Commit or stash");
+			expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(before);
+			expect(yield* runGit(child.path, ["status", "--porcelain"])).toBe("");
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));

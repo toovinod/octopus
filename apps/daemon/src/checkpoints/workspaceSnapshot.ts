@@ -12,6 +12,10 @@ export class SnapshotError extends Schema.TaggedError<SnapshotError>()("Snapshot
 const refused = (message: string) => new SnapshotError({ message });
 const PATHS_LISTED = 40;
 
+// Without the repository's hooks, which could write into the workspace each time Git saves an index or a ref.
+const runGitWithoutHooks = (worktree: string, args: readonly string[], env?: Record<string, string>) =>
+	runGit(worktree, ["-c", "core.hooksPath=/dev/null", ...args], env);
+
 // The commit's message keeps what was left out, so a repeated request reports the same.
 const Message = Schema.fromJsonString(SnapshotOmitted);
 const encodeMessage = Schema.encodeEffect(Message);
@@ -88,12 +92,14 @@ const changedSubmodules = Effect.fn("changedSubmodules")(function* (worktree: st
 const writeCapturedTree = Effect.fn("writeCapturedTree")(function* (
 	worktree: string,
 	include: readonly string[],
-	env: Record<string, string>,
+	env: { GIT_INDEX_FILE: string },
 ) {
-	yield* runGit(worktree, ["add", "--update"], env);
+	// From the real index each time. One left by an earlier pass has lost any file that was briefly missing.
+	yield* copyIndex(worktree, env.GIT_INDEX_FILE);
+	yield* runGitWithoutHooks(worktree, ["add", "--update"], env);
 	const added = include.length ? yield* pathsToAdd(worktree, include, env) : [];
-	if (added.length) yield* runGit(worktree, ["add", "--", ...added], env);
-	return yield* runGit(worktree, ["write-tree"], env);
+	if (added.length) yield* runGitWithoutHooks(worktree, ["add", "--", ...added], env);
+	return yield* runGitWithoutHooks(worktree, ["write-tree"], env);
 });
 
 // Whether capturing the same paths now would give the same files as the snapshot.
@@ -104,8 +110,7 @@ export const matchesSnapshot = Effect.fn("matchesSnapshot")(function* (
 ) {
 	const fs = yield* FileSystem.FileSystem;
 	const temporary = yield* gitPath(worktree, `octopus-index-${yield* newId}`);
-	const tree = yield* copyIndex(worktree, temporary).pipe(
-		Effect.andThen(writeCapturedTree(worktree, include, { GIT_INDEX_FILE: temporary })),
+	const tree = yield* writeCapturedTree(worktree, include, { GIT_INDEX_FILE: temporary }).pipe(
 		// A named file that is gone can no longer be captured.
 		Effect.catchTag("SnapshotError", () => Effect.succeed(null)),
 		Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))),
@@ -126,7 +131,6 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 	const temporary = yield* gitPath(worktree, `octopus-index-${yield* newId}`);
 	const env = { GIT_INDEX_FILE: temporary };
 	const { head, tree, omitted } = yield* Effect.gen(function* () {
-		yield* copyIndex(worktree, temporary);
 		const capture = Effect.gen(function* () {
 			const tree = yield* writeCapturedTree(worktree, include, env);
 			return { head: yield* runGit(worktree, ["rev-parse", "--verify", "HEAD"]), tree };
@@ -164,7 +168,7 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 		"-m",
 		yield* encodeMessage(omitted).pipe(Effect.orDie),
 	]);
-	return yield* runGit(worktree, ["update-ref", ref, commit, ""]).pipe(
+	return yield* runGitWithoutHooks(worktree, ["update-ref", ref, commit, ""]).pipe(
 		Effect.as({ commit, omitted }),
 		// A retry of the same request can save its snapshot first. Both then use that one.
 		Effect.catchTag("GitCommandError", (error) =>

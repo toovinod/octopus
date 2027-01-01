@@ -55,6 +55,8 @@ export const Task = Schema.Struct({
 	sharedRead: Schema.optionalKey(Schema.Boolean),
 	// The commit this task's own checkout began from. A review covers exactly that commit.
 	startCommit: Schema.optionalKey(Schema.String),
+	// Set when a review of a fixed commit first completes. A later follow-up or retry never clears it.
+	reviewed: Schema.optionalKey(Schema.Boolean),
 	snapshot: Schema.optionalKey(
 		Schema.Struct({ commit: Schema.String, workspaceId: Schema.String, include: Schema.Array(Schema.String) }),
 	),

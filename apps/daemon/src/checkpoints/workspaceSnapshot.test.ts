@@ -125,6 +125,28 @@ test("refuses included paths that are not plain untracked files of the workspace
 		}),
 	));
 
+test("runs no repository hook and keeps a tracked file that was missing for a moment", () =>
+	inRepository(({ fs, repo, write }) =>
+		Effect.gen(function* () {
+			for (const hook of ["post-index-change", "reference-transaction"])
+				yield* write(`.git/hooks/${hook}`, "#!/bin/sh\necho ran > hook-ran.txt\n").pipe(
+					Effect.andThen(fs.chmod(join(repo, ".git/hooks", hook), 0o755)),
+				);
+			// The filter puts README.md back while Git reads the other file, after it already saw README.md missing.
+			yield* write(".gitattributes", "z.txt filter=restore\n");
+			yield* write("z.txt", "one\n");
+			yield* runGit(repo, ["-c", "core.hooksPath=/dev/null", "add", "."]);
+			yield* runGit(repo, ["-c", "core.hooksPath=/dev/null", "commit", "-m", "files"]);
+			yield* runGit(repo, ["config", "filter.restore.clean", "echo back > README.md; cat"]);
+			yield* fs.remove(join(repo, "hook-ran.txt"), { force: true });
+			yield* fs.remove(join(repo, "README.md"));
+			yield* write("z.txt", "changed\n");
+			const { commit } = yield* captureSnapshot(repo, ref, []);
+			expect(yield* runGit(repo, ["show", `${commit}:README.md`])).toBe("back");
+			expect(yield* fs.exists(join(repo, "hook-ran.txt"))).toBe(false);
+		}),
+	));
+
 test("names submodules with uncommitted changes", () =>
 	inRepository(({ repo, write, fs }) =>
 		Effect.gen(function* () {

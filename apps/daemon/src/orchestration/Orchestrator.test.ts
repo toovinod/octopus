@@ -889,6 +889,7 @@ test(
 						yield* runGit(path, ["commit", "-m", text]);
 						return yield* runGit(path, ["rev-parse", "HEAD"]);
 					});
+					expect((yield* callTask(invoke, "task_status", { taskId: "unknown" })).text).toBe("[]");
 					const work = yield* child("work", { role: "implementation" });
 					const plain = yield* child("plain", { role: "implementation" });
 					const one = yield* commit(work, "one");
@@ -903,6 +904,12 @@ test(
 					expect(yield* coverageOf(invoke, review)).toBe("stale");
 					const now = yield* tasks.integration(work);
 					expect(now).toMatchObject({ source: two, review: { state: "stale", commit: one } });
+
+					// A reopened review still covers only the commit it read.
+					const reviewer = yield* store.get(review);
+					yield* store.save(reviewer, { status: "running" });
+					expect((yield* tasks.integration(work)).review).toEqual({ state: "stale", commit: one });
+					yield* store.save(reviewer, { status: "completed" });
 
 					yield* (yield* SessionService).stop(lead);
 					const expected = { source: now.source, target: now.target };
@@ -920,7 +927,11 @@ test(
 					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(two);
 
 					const three = yield* commit(work, "three");
-					yield* tasks.control(work, "integrate", JSON.stringify({ acceptStaleReview: true }));
+					const accepted = { acceptStaleReview: true };
+					expect(yield* Effect.isFailure(tasks.control(work, "integrate", JSON.stringify(accepted)))).toBe(true);
+					const checked = yield* tasks.integration(work);
+					const latest = { source: checked.source, target: checked.target };
+					yield* tasks.control(work, "integrate", JSON.stringify({ ...accepted, expected: latest }));
 					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(three);
 					// Work nobody reviewed integrates as before.
 					expect(yield* tasks.control(plain, "integrate", "")).toContain("Integrated");
