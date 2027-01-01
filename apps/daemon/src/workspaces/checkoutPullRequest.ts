@@ -1,6 +1,6 @@
 import { PullRequestCheckoutError, WorktreeCreateError } from "@repo/contracts/Workspace";
 import { type GhCommandError, requireGhLogin, runGh } from "../git/runGh.ts";
-import { runGit } from "../git/runGit.ts";
+import { inWorktreeLine, runWorktreeGit } from "./runWorktreeGit.ts";
 import { Effect, Schema } from "effect";
 
 const GhPullRequestHead = Schema.fromJsonString(
@@ -42,17 +42,21 @@ export const checkoutPullRequest = Effect.fn("checkoutPullRequest")(function* (o
 	readonly branch: string;
 }) {
 	const { repositoryPath, worktreePath, number, branch } = options;
-	yield* runGit(repositoryPath, ["worktree", "add", "--detach", worktreePath]).pipe(
+	yield* runWorktreeGit(repositoryPath, ["worktree", "add", "--detach", worktreePath]).pipe(
 		Effect.catchTag("GitCommandError", (cause) =>
 			Effect.logError("git worktree add failed", cause).pipe(
 				Effect.andThen(Effect.fail(new WorktreeCreateError({ branch }))),
 			),
 		),
 	);
-	yield* runGh(worktreePath, ["pr", "checkout", String(number), "--branch", branch]).pipe(
+	// Switching branches also reads the list of worktrees. gh fetches in the same command, so others wait for that too.
+	yield* inWorktreeLine(
+		repositoryPath,
+		runGh(worktreePath, ["pr", "checkout", String(number), "--branch", branch]),
+	).pipe(
 		Effect.catchTag("GhCommandError", (cause) =>
 			Effect.logError("gh pr checkout failed", cause).pipe(
-				Effect.andThen(runGit(repositoryPath, ["worktree", "remove", "--force", worktreePath])),
+				Effect.andThen(runWorktreeGit(repositoryPath, ["worktree", "remove", "--force", worktreePath])),
 				Effect.catchTag("GitCommandError", (removeCause) =>
 					Effect.logError("Could not remove the worktree of a failed pull request checkout", removeCause),
 				),

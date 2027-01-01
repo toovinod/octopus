@@ -3,6 +3,7 @@ import {
 	IntegrateOptions,
 	TaskRole,
 	TaskError,
+	waitingFor,
 	type Task,
 	type TaskInput,
 	type TaskDelivery,
@@ -339,9 +340,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							task.checkpoint,
 							source?.executionWorkspaceId ?? undefined,
 							task.snapshot?.commit,
+							store.get(task.id).pipe(
+								Effect.map((row) => row.status === "starting" && row.attempt === task.attempt),
+								Effect.orElseSucceed(() => true),
+							),
 						)
 					: task.workspaceId);
-			const startCommit = task.isolated ? yield* trees.startCommit(executionWorkspaceId) : undefined;
+			const startCommit = task.isolated
+				? yield* trees.startCommit(executionWorkspaceId, !task.executionWorkspaceId)
+				: undefined;
 			const ready = yield* lock.withPermit(
 				Effect.gen(function* () {
 					const current = yield* store.get(task.id);
@@ -466,16 +473,17 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			yield* launch(claimed, deps).pipe(
 				Effect.catchCause((cause) =>
 					Effect.gen(function* () {
-						yield* Effect.logError("Task launch failed", cause);
 						yield* lock.withPermit(
 							Effect.gen(function* () {
 								const current = yield* store.get(task.id);
-								if (current.status === "starting" && current.attempt === claimed.attempt)
-									yield* finish(
-										current,
-										"failed",
-										"Could not start the agent. Check workspace trust, setup, login and model.",
-									);
+								// Cancelled meanwhile, so nothing went wrong.
+								if (current.status !== "starting" || current.attempt !== claimed.attempt) return;
+								yield* Effect.logError("Task launch failed", cause);
+								yield* finish(
+									current,
+									"failed",
+									"Could not start the agent. Check workspace trust, setup, login and model.",
+								);
 							}),
 						);
 					}),
@@ -1222,7 +1230,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								yield* notify;
 								return delegated(child);
 							}
+							// The task holding a checkout can be one the user started, so this looks beyond the lead's own.
+							const everyone = rows.some((t) => t.status === "queued") ? yield* store.list(current.workspaceId) : [];
+							const reason = (t: Task) => {
+								const waiting = waitingFor(t, everyone);
+								return waiting
+									? { waitingFor: { reason: waiting.kind, taskIds: waiting.tasks.map((other) => other.id) } }
+									: {};
+							};
 							const summary = (t: Task) => ({
+								...reason(t),
 								taskId: t.id,
 								status: t.status,
 								role: t.role,

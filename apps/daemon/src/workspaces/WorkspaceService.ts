@@ -38,6 +38,7 @@ import type { GitTimeoutError } from "@repo/contracts/Git";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
 import { ScriptRunChanges } from "./ScriptRunChanges.ts";
+import { runWorktreeGit } from "./runWorktreeGit.ts";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { basename, dirname, join } from "node:path";
 import { WorkspaceLock } from "./WorkspaceLock.ts";
@@ -368,6 +369,18 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 				}
 				return { current: new Workspace(row.current), projectKind: row.projectKind };
 			});
+			// Without the fork state `list` reads from git for every workspace.
+			const findByBranch = (projectId: string, branch: string) =>
+				database
+					.query((db) =>
+						db
+							.select({ id: workspace.id })
+							.from(workspace)
+							.where(and(eq(workspace.projectId, projectId), eq(workspace.branch, branch)))
+							.orderBy(asc(workspace.createdAt))
+							.limit(1),
+					)
+					.pipe(Effect.map(([row]) => row));
 			const get = (workspaceId: string) => getWithProjectKind(workspaceId).pipe(Effect.map(({ current }) => current));
 
 			// What the UI is sent. An active workspace's folder may have switched to a fork's branch since it was made, as
@@ -492,7 +505,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 								Effect.annotateLogs({ workspaceId, path: current.path }),
 							);
 							yield* stopWorkspaceProcesses(workspaceId);
-							remove = runGit(owner.path, ["worktree", "prune"]).pipe(Effect.asVoid);
+							remove = runWorktreeGit(owner.path, ["worktree", "prune"]).pipe(Effect.asVoid);
 						}
 					} else {
 						// In place: the folder is the project itself, so nothing is removed.
@@ -525,8 +538,9 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					yield* Effect.logInfo("Archived workspace").pipe(Effect.annotateLogs({ workspaceId }));
 					return yield* get(workspaceId);
 				},
-				(effect, workspaceId) => workspaceLock.archiving(workspaceId, effect),
+				// The workspace's lock first, as a task archive already holds it when it gets here.
 				Semaphore.withPermit(archiveLock),
+				(effect, workspaceId) => workspaceLock.archiving(workspaceId, effect),
 				Effect.provide(services),
 			);
 
@@ -612,8 +626,8 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					}
 					return yield* withForkState(yield* get(workspaceId), owner.kind);
 				},
-				(effect, workspaceId) => workspaceLock.restoring(workspaceId, effect),
 				Semaphore.withPermit(archiveLock),
+				(effect, workspaceId) => workspaceLock.restoring(workspaceId, effect),
 				Effect.provide(services),
 			);
 
@@ -877,7 +891,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 				const folder = join(worktreesDir, owner.id);
 				if (!(yield* fs.exists(folder))) return;
 				const realFolder = yield* fs.realPath(folder);
-				const listed = yield* runGit(owner.path, ["worktree", "list", "--porcelain"]);
+				const listed = yield* runWorktreeGit(owner.path, ["worktree", "list", "--porcelain"]);
 				for (const line of listed.split("\n")) {
 					if (!line.startsWith("worktree ")) continue;
 					const path = line.slice("worktree ".length);
@@ -888,7 +902,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					// git keeps it locked.
 					const index = yield* runGit(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
 					if (!(yield* fs.exists(index)) && (yield* fs.exists(join(dirname(index), "locked")))) {
-						yield* runGit(owner.path, ["worktree", "remove", "--force", "--force", path]);
+						yield* runWorktreeGit(owner.path, ["worktree", "remove", "--force", "--force", path]);
 						yield* Effect.logWarning("Removed a worktree that git never finished making").pipe(
 							Effect.annotateLogs({ path }),
 						);
@@ -896,7 +910,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					}
 					// Unrecorded directories may still contain user work, including ignored files.
 					if (yield* runGit(path, ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"])) continue;
-					yield* runGit(owner.path, ["worktree", "remove", path]);
+					yield* runWorktreeGit(owner.path, ["worktree", "remove", path]);
 					yield* Effect.logWarning("Removed a worktree that no workspace owns").pipe(Effect.annotateLogs({ path }));
 				}
 			});
@@ -938,6 +952,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 
 			return {
 				create,
+				findByBranch,
 				getWithProjectKind,
 				get,
 				list,

@@ -10,6 +10,7 @@ import type { AgentAdapter } from "../agents/AgentAdapter.ts";
 import { Effect, Fiber, FileSystem, Schedule } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
+import { waitingFor } from "@repo/contracts/TaskRpcs";
 import { taskEffect } from "../database/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
@@ -984,4 +985,115 @@ test(
 			),
 		),
 	60000,
+);
+
+test(
+	"queued tasks say what they wait for, and a user's task under a running lead never waits forever",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const tasks = yield* Orchestrator;
+					const sessions = yield* SessionService;
+					const first = yield* delegate(invoke, "first");
+					const second = yield* delegate(invoke, "second", { dependsOn: [first] });
+					const listed = JSON.parse((yield* callTask(invoke, "task_list", {})).text) as { taskId: string }[];
+					expect(listed.find((row) => row.taskId === second)).toMatchObject({
+						status: "queued",
+						waitingFor: { reason: "tasks", taskIds: [first] },
+					});
+					// A task the user started, which the lead does not own, can hold the checkout a child needs.
+					const mine = yield* tasks.create({
+						workspaceId,
+						agent: "codex",
+						model: "replay",
+						prompt: "mine",
+						isolated: true,
+						parentId: null,
+						dependsOn: [],
+						checkpoint: null,
+					});
+					const holder = yield* until(store.get(mine.id), (row) => row.status === "awaitingApproval");
+					yield* store.save(yield* store.get(second), {
+						dependsOn: [],
+						// A writer, as shared readers never wait for a checkout.
+						sharedRead: false,
+						executionWorkspaceId: holder.executionWorkspaceId,
+					});
+					const again = JSON.parse((yield* callTask(invoke, "task_list", {})).text) as { taskId: string }[];
+					expect(again.find((row) => row.taskId === second)).toMatchObject({
+						waitingFor: { reason: "workspace", taskIds: [mine.id] },
+					});
+					yield* finishChild(mine.id);
+					// Both share the lead's checkout, and one also names the lead as its dependency.
+					const parent = yield* leadTask(workspaceId);
+					const shared = { agent: "codex", model: "replay", prompt: "shared", isolated: false } as const;
+					const under = yield* tasks.control(parent.id, "delegate", JSON.stringify(shared));
+					const after = yield* tasks.create({
+						...shared,
+						workspaceId,
+						parentId: parent.id,
+						dependsOn: [parent.id],
+						checkpoint: null,
+					});
+					const reason = Effect.fnUntraced(function* (id: string) {
+						const rows = yield* store.list(workspaceId);
+						const waiting = waitingFor(yield* store.get(id), rows);
+						return waiting && [waiting.kind, waiting.tasks.map((row) => row.id)];
+					});
+					expect(yield* reason(under)).toEqual(["workspace", [parent.id]]);
+					expect(yield* reason(after.id)).toEqual(["tasks", [parent.id]]);
+
+					yield* finishChild(first);
+					yield* finishChild(second);
+					yield* sessions.respondToApproval(lead, "0", "allowOnce");
+					yield* finishChild(under);
+					yield* finishChild(after.id);
+					expect(yield* reason(after.id)).toBe(null);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
+	"cancelling during a burst stops those tasks for good and lets the others run",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const tasks = yield* Orchestrator;
+					const ids = yield* Effect.forEach(Array.from({ length: 12 }), (_, i) =>
+						tasks
+							.create({
+								workspaceId,
+								agent: "codex",
+								model: "replay",
+								prompt: `job ${i}`,
+								isolated: true,
+								parentId: null,
+								dependsOn: [],
+								checkpoint: null,
+							})
+							.pipe(Effect.map((row) => row.id)),
+					);
+					const stopped = ids.filter((_, i) => i % 2 === 1);
+					yield* Effect.forEach(stopped, (id) => tasks.control(id, "cancel", "")).pipe(Effect.timeout("3 seconds"));
+					const rows = yield* until(
+						store.list(workspaceId).pipe(Effect.map((all) => all.filter((row) => ids.includes(row.id)))),
+						(all) => all.filter((row) => row.status === "awaitingApproval").length === 6,
+					);
+					expect(rows.filter((row) => row.status === "cancelled").map((row) => row.id)).toEqual(stopped);
+					yield* Effect.sleep("300 millis");
+					for (const id of stopped) expect((yield* store.get(id)).status).toBe("cancelled");
+					// Eight checkouts are made at once. A task cancelled while it waited behind them gets none.
+					expect((yield* store.get(ids[11] ?? "")).executionWorkspaceId).toBe(null);
+					const project = (yield* (yield* WorkspaceService).get(workspaceId)).projectId;
+					expect((yield* (yield* WorkspaceService).list(project)).length).toBeLessThan(13);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
 );

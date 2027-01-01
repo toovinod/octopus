@@ -73,6 +73,12 @@ Current slice — project labels exercise the durable path over authenticated lo
 
 ### M04 — Dependency scheduling, workspace coordination and authorized spending
 
+**Scheduling slice local.** See the [design](../../superpowers/specs/2027-01-01-m04-scheduling-design.md).
+Checkouts of one project are prepared side by side, projects do not hold each other up, and a queued task says what it waits for.
+On one Mac with replayed agents and a tiny repository, 80 isolated tasks were all working after about 5 seconds, down from 20, and a task in another project started after about 1 second.
+Live with Codex CLI 0.180.0, one chat ran four readers at the same time and returned their answers in order.
+Still open: the spending ledger, grants and quota windows, live runs beyond four readers, and the frame, memory and disk figures A25 asks for.
+
 - [ ] After M02 extract admission decisions from orchestration/Orchestrator.ts into Admission and BudgetLedger. Persist grants, lineage, dependency edges, reservations, quota windows, resource observations and fair queue state.
 - RPC adds budget inspection and user-authorized extensions. Client shows blocked reason, estimated versus unavailable usage and current headroom. Handle cycles, impossible waits, credit exhaustion, duplicate charges and crash holds.
 - Enforce grants, cancellation and compatible workspace access. Expose host pressure as telemetry only. Neither predicted resources nor task counts affect readiness.

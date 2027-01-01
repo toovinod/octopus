@@ -4,7 +4,14 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@repo/ui/
 import { AgentMap } from "./AgentMap.tsx";
 import { Maximize2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { Task, TaskInput, TaskEvent, TaskDiagnostics, TaskIntegration } from "@repo/contracts/TaskRpcs";
+import {
+	waitingFor,
+	type Task,
+	type TaskInput,
+	type TaskEvent,
+	type TaskDiagnostics,
+	type TaskIntegration,
+} from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
 import { providers, taskProvider } from "../lib/providers.ts";
 import { AgentKind } from "@repo/contracts/AgentSession";
@@ -15,6 +22,19 @@ import { taskGraph } from "../lib/taskGraph.ts";
 const field = "mt-1 block w-full min-w-0 rounded-md border bg-background px-2 py-1.5 text-foreground";
 const button = "rounded-md border px-2.5 py-1.5 font-medium hover:bg-muted disabled:opacity-50";
 const primary = `${button} bg-primary text-primary-foreground hover:bg-primary/90`;
+const shortName = (task: Task | undefined) => task?.prompt.trim().slice(0, 64);
+function WaitingLine({ task, tasks }: { readonly task: Task; readonly tasks: readonly Task[] }) {
+	const waiting = waitingFor(task, tasks);
+	if (!waiting) return null;
+	const [first, ...others] = waiting.tasks;
+	return (
+		<p className="mt-1 truncate text-muted-foreground">
+			{waiting.kind === "workspace"
+				? `Waiting for this workspace. ${shortName(first)} is using it.`
+				: `Waiting for ${shortName(first)}${others.length ? ` and ${others.length} more` : ""}`}
+		</p>
+	);
+}
 const label = (task: Task) => `${task.prompt.trim().slice(0, 64)} · ${task.id.slice(-6)}`;
 const isActive = (task: Task) => ["queued", "starting", "running", "awaitingApproval", "blocked"].includes(task.status);
 const canIntegrate = (task: Task) =>
@@ -226,6 +246,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 											{task.team ? "Lead" : (task.role ?? "Task")} · {task.agent} · {task.model} ·{" "}
 											{task.isolated ? "Isolated" : "Shared"}
 										</div>
+										<WaitingLine task={task} tasks={tasks} />
 										{task.parentId && <div className="mt-1 flex gap-1">Parent {link(task.parentId)}</div>}
 										{task.dependsOn.map((id) => (
 											<div key={id} className="mt-1 flex gap-1">

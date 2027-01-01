@@ -4,6 +4,7 @@ import {
 	BranchNotFoundError,
 	WorktreeCreateError,
 } from "@repo/contracts/Workspace";
+import { runWorktreeGit } from "./runWorktreeGit.ts";
 import { runGit } from "../git/runGit.ts";
 import { Effect, Hash } from "effect";
 
@@ -38,7 +39,7 @@ export const createWorktree = Effect.fn("createWorktree")(function* (options: {
 		return yield* new BranchNotFoundError({ branch: baseBranch });
 	}
 	// No tracking: the workspace branch is new, and pushing sets its own upstream.
-	yield* runGit(repositoryPath, ["worktree", "add", "--no-track", "-b", branch, worktreePath, baseRef]).pipe(
+	yield* runWorktreeGit(repositoryPath, ["worktree", "add", "--no-track", "-b", branch, worktreePath, baseRef]).pipe(
 		Effect.catchTag("GitCommandError", (cause) =>
 			Effect.logError("git worktree add failed", cause).pipe(
 				Effect.andThen(Effect.fail(new WorktreeCreateError({ branch }))),
@@ -61,7 +62,7 @@ export const addBranchWorktree = Effect.fn("addBranchWorktree")(function* (optio
 	const args = local
 		? ["worktree", "add", worktreePath, branch]
 		: ["worktree", "add", "--track", "-b", branch, worktreePath, `origin/${branch}`];
-	yield* runGit(repositoryPath, args).pipe(
+	yield* runWorktreeGit(repositoryPath, args).pipe(
 		Effect.catchTag("GitCommandError", (cause) =>
 			Effect.logError("git worktree add failed", cause).pipe(
 				Effect.andThen(
