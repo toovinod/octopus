@@ -7,13 +7,14 @@ import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import type { AgentAdapter } from "../agents/AgentAdapter.ts";
+import { Effect, Fiber, FileSystem, Schedule } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { taskEffect } from "../database/schema.ts";
-import { Effect, Fiber, Schedule } from "effect";
 import { Orchestrator } from "./Orchestrator.ts";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
+import { runGit } from "../git/runGit.ts";
 import { expect, test } from "bun:test";
 import { inArray } from "drizzle-orm";
 import { join } from "node:path";
@@ -534,6 +535,166 @@ test(
 					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 				);
 			}),
+		),
+	30000,
+);
+
+const snapshotRefs = (path: string) =>
+	runGit(path, ["for-each-ref", "--format=%(refname)", "refs/octopus/checkpoints"]).pipe(
+		Effect.map((out) => out.split("\n").filter((name) => name.includes("/snapshots/"))),
+	);
+
+test(
+	"a queued snapshot reviewer sees the files as they were when the lead delegated",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const store = yield* makeTaskStore;
+					const workspaces = yield* WorkspaceService;
+					const { path } = yield* workspaces.get(workspaceId);
+					yield* fs.writeFileString(join(path, "README.md"), "draft\n");
+					yield* fs.writeFileString(join(path, "notes.txt"), "named\n");
+					yield* fs.writeFileString(join(path, ".env"), "SECRET=1\n");
+					const first = yield* delegate(invoke, "a");
+					const request = {
+						requestId: "review",
+						role: "review",
+						prompt: "review the draft",
+						isolation: "snapshot",
+						include: ["notes.txt"],
+						dependsOn: [first],
+					};
+					// A retry that overlaps the first request and one after it both get the same child.
+					const [sent, racing] = yield* Effect.all(
+						[callTask(invoke, "delegate_task", request), callTask(invoke, "delegate_task", request)],
+						{ concurrency: "unbounded" },
+					);
+					const reply = JSON.parse(sent.text);
+					expect(reply).toEqual({
+						taskId: expect.any(String),
+						notIncluded: { untracked: [".env"], untrackedCount: 1, submodules: [] },
+					});
+					expect(racing).toEqual(sent);
+					yield* fs.writeFileString(join(path, "README.md"), "edited after delegating\n");
+					expect(yield* callTask(invoke, "delegate_task", request)).toEqual(sent);
+					expect(yield* snapshotRefs(path)).toHaveLength(1);
+					expect((yield* store.list(workspaceId)).filter((t) => t.role === "review")).toHaveLength(1);
+
+					yield* finishChild(first);
+					const child = yield* until(store.get(reply.taskId), (t) => !!t.executionWorkspaceId);
+					const checkout = yield* workspaces.get(child.executionWorkspaceId ?? "");
+					expect(checkout.branch).toStartWith("checkpoint-");
+					expect(yield* runGit(checkout.path, ["rev-parse", "HEAD"])).toBe(child.snapshot?.commit ?? "");
+					expect(yield* fs.readFileString(join(checkout.path, "README.md"))).toBe("draft\n");
+					expect(yield* fs.readFileString(join(checkout.path, "notes.txt"))).toBe("named\n");
+					expect(yield* fs.exists(join(checkout.path, ".env"))).toBe(false);
+					yield* finishChild(child.id);
+					yield* (yield* SessionService).stop(lead);
+					expect(yield* (yield* Orchestrator).control(child.id, "conflicts", "")).toContain("Checkpoint branches");
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
+	"snapshots are refused for implementers, separate sources and includes without one",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+					const source = yield* delegate(invoke, "a");
+					yield* finishChild(source);
+					for (const [extra, reason] of [
+						[{ role: "implementation", isolation: "snapshot" }, "research and review only"],
+						[{ role: "review", isolation: "snapshot", sourceTaskId: source }, "sourceTaskId"],
+						[{ role: "review", include: ["notes.txt"] }, "isolation snapshot"],
+						[{ role: "review", isolation: "snapshot", include: ["missing.txt"] }, "does not exist"],
+					] as const) {
+						const result = yield* callTask(invoke, "delegate_task", {
+							requestId: "refused",
+							prompt: "check",
+							...extra,
+						});
+						expect(result.success).toBe(false);
+						expect(result.text).toContain(reason);
+					}
+					expect(yield* snapshotRefs(path)).toEqual([]);
+					expect((yield* (yield* Orchestrator).list(workspaceId)).map((t) => t.id).sort()).toEqual(
+						[source, (yield* leadTask(workspaceId)).id].sort(),
+					);
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"an isolated child of a dirty checkout reports the files it will not see",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+					const isolated = (requestId: string) =>
+						callTask(invoke, "delegate_task", { requestId, role: "implementation", prompt: "build" });
+					expect(Object.keys(JSON.parse((yield* isolated("clean")).text))).toEqual(["taskId"]);
+					yield* fs.writeFileString(join(path, "README.md"), "draft\n");
+					yield* fs.writeFileString(join(path, "new file.txt"), "");
+					const dirty = yield* isolated("dirty");
+					expect(JSON.parse(dirty.text).notIncluded).toEqual({
+						changed: ["README.md", "new file.txt"],
+						changedCount: 2,
+					});
+					expect(yield* isolated("dirty")).toEqual(dirty);
+				}),
+			),
+		),
+	30000,
+);
+
+test(
+	"capturing leaves other task tools responsive and rechecks the lead before creating the child",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+					// Git waits in this filter while it reads the file, until the test opens the gate.
+					const reading = join(dir, "reading");
+					const gate = join(dir, "gate");
+					yield* fs.writeFileString(join(path, ".gitattributes"), "slow.txt filter=slow\n");
+					yield* fs.writeFileString(join(path, "slow.txt"), "one\n");
+					yield* runGit(path, ["add", "."]);
+					yield* runGit(path, ["commit", "-m", "slow"]);
+					yield* fs.writeFileString(join(path, "slow.txt"), "changed\n");
+					yield* runGit(path, [
+						"config",
+						"filter.slow.clean",
+						`touch '${reading}'; while [ ! -e '${gate}' ]; do sleep 0.02; done; cat`,
+					]);
+					const pending = yield* callTask(invoke, "delegate_task", {
+						requestId: "slow",
+						role: "review",
+						prompt: "review",
+						isolation: "snapshot",
+					}).pipe(Effect.forkChild);
+					yield* until(fs.exists(reading), (there) => there);
+					const listed = yield* callTask(invoke, "task_list", {}).pipe(Effect.timeout("2 seconds"));
+					expect(listed.text).toBe("[]");
+					yield* (yield* SessionService).stop(lead);
+					yield* fs.writeFileString(gate, "");
+					const refused = yield* Fiber.join(pending);
+					expect(refused.success).toBe(false);
+					expect(refused.text).toContain("Inactive conversation");
+					expect((yield* (yield* Orchestrator).list(workspaceId)).filter((t) => t.role === "review")).toEqual([]);
+				}),
+			),
 		),
 	30000,
 );
