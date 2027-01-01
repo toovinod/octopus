@@ -84,7 +84,7 @@ export const makeTaskStore = Effect.gen(function* () {
 							// Results stay readable when the lead ends. A wake already in flight may have reached the provider.
 							for (const [from, to, kinds] of [
 								["pending", "retained", ["result"]],
-								["dispatching", "uncertain", ["result", "message"]],
+								["dispatching", "uncertain", ["result", "message", "redirect"]],
 							] as const)
 								yield* tx
 									.update(taskEffect)
@@ -275,7 +275,7 @@ export const makeTaskStore = Effect.gen(function* () {
 	const outstandingFor = (taskId: string) =>
 		and(
 			eq(taskEffect.taskId, taskId),
-			inArray(taskEffect.kind, ["result", "message"]),
+			inArray(taskEffect.kind, ["result", "message", "redirect"]),
 			inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
 		);
 	const inbox = (taskId: string) => {

@@ -1,7 +1,7 @@
 import { type AgentCapabilities, AgentKind } from "@repo/contracts/AgentSession";
 import { AgentEvent, type ApprovalOutcome } from "@repo/contracts/AgentEvent";
 import { Deferred, Effect, FiberHandle, Option, Ref, Schema } from "effect";
-import { makeAgentSession } from "../makeAgentSession.ts";
+import { makeAgentSession, type TurnDriver } from "../makeAgentSession.ts";
 import type { AgentAdapter } from "../AgentAdapter.ts";
 
 export const Recording = Schema.Struct({
@@ -11,7 +11,13 @@ export const Recording = Schema.Struct({
 });
 export type Recording = typeof Recording.Type;
 
-const capabilities: AgentCapabilities = {
+// Lets a test hold a recorded event back and decide how a steer ends. Without it a recording takes no steer.
+export interface ReplayControl {
+	beforeEvent(event: AgentEvent): Effect.Effect<void>;
+	readonly steerTurn: TurnDriver["steerTurn"];
+}
+
+const replayCapabilities: AgentCapabilities = {
 	resume: true,
 	interrupt: true,
 	fileChangeApprovals: true,
@@ -22,9 +28,9 @@ const capabilities: AgentCapabilities = {
 
 // Approval requests pause playback until they are answered. The session core emits
 // session.started and approval.resolved itself, so recorded copies of those are skipped.
-export const makeReplayAdapter = (recording: Recording): AgentAdapter => ({
+export const makeReplayAdapter = (recording: Recording, control?: ReplayControl): AgentAdapter => ({
 	kind: recording.kind,
-	capabilities,
+	capabilities: { ...replayCapabilities, steerWhileRunning: control !== undefined },
 	authModes: ["apiKey", "subscription"],
 	checkAuth: () => Effect.succeed({ status: "loggedIn", account: null }),
 	listModels: () =>
@@ -43,12 +49,13 @@ export const makeReplayAdapter = (recording: Recording): AgentAdapter => ({
 			defaultModel: "replay",
 		}),
 	startSession: Effect.fn("ReplayAdapter.startSession")(function* () {
-		const session = yield* makeAgentSession(capabilities);
+		const session = yield* makeAgentSession({ ...replayCapabilities, steerWhileRunning: control !== undefined });
 		const nextTurn = yield* Ref.make(0);
 		const playback = yield* FiberHandle.make();
 
 		const play = (event: AgentEvent) =>
 			Effect.gen(function* () {
+				if (control) yield* control.beforeEvent(event);
 				if (event.type === "approval.requested") {
 					const answered = yield* Deferred.make<ApprovalOutcome>();
 					const { type: _, ...request } = event;
@@ -105,7 +112,7 @@ export const makeReplayAdapter = (recording: Recording): AgentAdapter => ({
 					}
 					yield* FiberHandle.run(playback, Effect.forEach(turn, play, { discard: true }));
 				}),
-			steerTurn: () => Effect.succeed(true),
+			steerTurn: control?.steerTurn ?? (() => Effect.succeed(true)),
 			updateSettings: () => Effect.void,
 			interruptTurn: Effect.gen(function* () {
 				yield* FiberHandle.clear(playback);

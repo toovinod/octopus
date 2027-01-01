@@ -78,7 +78,12 @@ const definitions = [
 	["task_result", "Read a task's result.", Schema.Struct({ taskId })],
 	[
 		"task_message",
-		"Send a follow-up to a task. Reuse requestId only for retries.",
+		"Send a follow-up to a task, for after its current turn. Reuse requestId only for retries.",
+		Schema.Struct({ taskId, text: Schema.String, requestId }),
+	],
+	[
+		"task_redirect",
+		"Correct a working task during its current turn. The delivery in the reply is steered when the agent took it, queued when it waits, as during startup, an approval or for the next turn, or uncertain when it may not have arrived. Never resend a queued or uncertain redirect. It does not answer approvals. Reuse requestId only for retries.",
 		Schema.Struct({ taskId, text: Schema.String, requestId }),
 	],
 	["task_cancel", "Cancel a task.", Schema.Struct({ taskId })],
