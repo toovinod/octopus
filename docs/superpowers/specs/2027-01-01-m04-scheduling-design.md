@@ -81,3 +81,12 @@ The status in the task list stays as it is. One muted line appears under a waiti
 - Pausing on provider usage limits and resuming after a reset. That is M08.
 - Stopping stuck agents. That is M08.
 - Remote machines. That is M09.
+
+## Result
+
+Measured the same way as the table above, three runs each.
+
+- 20 tasks: 1.4 s. 80 tasks: 4.9 to 5.1 s. One task in a second project: 0.7 to 1.2 s, started after the others.
+- Half of the old time at 80 tasks was Git checks repeated for every existing workspace.
+- Git 2.48.1 cannot add two worktrees to one repository at the same moment. It failed at four and at eight at once. So `git worktree` commands run one at a time per repository, and the rest runs side by side.
+- In a large repository that one step includes writing the files, so its checkouts still follow one another.
