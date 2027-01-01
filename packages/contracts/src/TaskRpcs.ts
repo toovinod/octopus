@@ -148,10 +148,10 @@ export const TaskDiagnostics = Schema.Struct({
 	),
 });
 export type TaskDiagnostics = typeof TaskDiagnostics.Type;
-// A child result or a follow-up message addressed to a task that has not received it yet.
+// A child result, a follow-up or a redirect addressed to a task that has not received it yet.
 export const TaskDelivery = Schema.Struct({
 	id: Schema.String,
-	kind: Schema.Literals(["result", "message"]),
+	kind: Schema.Literals(["result", "message", "redirect"]),
 	sender: Schema.NullOr(Schema.String),
 	completionId: Schema.NullOr(Schema.String),
 	status: Schema.Literals(["pending", "dispatching", "retained", "uncertain"]),

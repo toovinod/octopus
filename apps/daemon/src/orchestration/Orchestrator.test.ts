@@ -1,13 +1,13 @@
+import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
+import { AgentProcessError, type AgentAdapter } from "../agents/AgentAdapter.ts";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
 import { Deferred, Effect, Fiber, FileSystem, Schedule } from "effect";
-import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
-import type { AgentAdapter } from "../agents/AgentAdapter.ts";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { waitingFor } from "@repo/contracts/TaskRpcs";
@@ -153,6 +153,7 @@ const delegationHarness = <A, E>(
 	}) => Effect.Effect<A, E, import("../testing/runServiceTest.ts").Services>,
 	data = join(dir, "data"),
 	git = true,
+	claude: AgentAdapter = makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
 	childShutdown?: Effect.Effect<void>,
 ) => {
 	const tools: (TaskInvoke | undefined)[] = [];
@@ -172,7 +173,7 @@ const delegationHarness = <A, E>(
 	};
 	return withServices(
 		data,
-		testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+		testAgentServices({ codex, claude }),
 	)(
 		Effect.gen(function* () {
 			const projects = yield* ProjectService;
@@ -290,6 +291,7 @@ test(
 						}).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.provide(SecureRandom.layerWebCrypto)),
 					undefined,
 					true,
+					undefined,
 					Deferred.succeed(stopping, undefined).pipe(Effect.andThen(Deferred.await(release))),
 				);
 			}),
@@ -1266,3 +1268,266 @@ test(
 		),
 	30000,
 );
+
+// A Claude helper whose first turn replays `opening`, then stays open until `gate` is opened. Each message after it
+// gets the reply "corrected" in a turn of its own.
+const steerableHelper = (steerTurn: ReplayControl["steerTurn"], opening: AgentEvent[] = []) => {
+	const gate = Deferred.makeUnsafe<void>();
+	const claude = makeReplayAdapter(
+		{
+			kind: "claude",
+			nativeSessionId: "helper",
+			turns: [
+				[...opening, { type: "message.completed", itemId: "working", text: "working" }, ...reply("first")],
+				reply("corrected"),
+			],
+		},
+		{
+			steerTurn,
+			beforeEvent: (event) =>
+				event.type === "message.completed" && event.text === "first" ? Deferred.await(gate) : Effect.void,
+		},
+	);
+	return { claude, gate };
+};
+const delegateHelper = (invoke: TaskInvoke) =>
+	callTask(invoke, "delegate_task", {
+		requestId: "helper",
+		role: "research",
+		agent: "claude",
+		model: "replay",
+		prompt: "read",
+	}).pipe(Effect.map((r) => (JSON.parse(r.text) as { taskId: string }).taskId));
+// The task runs as soon as its prompt is sent, the turn only once the agent works on it.
+const helperAtWork = (taskId: string) =>
+	Effect.gen(function* () {
+		const store = yield* makeTaskStore;
+		const child = yield* until(store.get(taskId), (t) => t.status === "running" && !!t.sessionId);
+		yield* until((yield* SessionService).history(child.sessionId ?? "", null, 100), (rows) =>
+			rows.some(({ event }) => event.type === "message.completed"),
+		);
+		return child;
+	}).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+const redirect = (invoke: TaskInvoke, taskId: string, requestId = "redirect") =>
+	callTask(invoke, "task_redirect", { taskId, text: "Use the new API", requestId }).pipe(
+		Effect.map((r) => (r.success ? JSON.parse(r.text) : r.text)),
+	);
+const redirectsIn = (sessionId: string | null) =>
+	leadMessages(sessionId ?? "").pipe(Effect.map((texts) => texts.filter((text) => text.includes("Use the new API"))));
+const deliveryRows = (taskId: string) =>
+	LocalDatabase.pipe(
+		Effect.flatMap((database) =>
+			database.query((db) =>
+				db
+					.select({ kind: taskEffect.kind, status: taskEffect.status })
+					.from(taskEffect)
+					.where(inArray(taskEffect.taskId, [taskId])),
+			),
+		),
+		Effect.map((rows) => rows.filter((row) => row.kind === "redirect").map((row) => row.status)),
+	);
+
+test("a redirect reaches a helper's running turn once", () => {
+	const taken: string[] = [];
+	const helper = steerableHelper((message) =>
+		Effect.sync(() => {
+			taken.push(message.text);
+			return true;
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					const sent = yield* Effect.all([redirect(invoke, taskId), redirect(invoke, taskId)], {
+						concurrency: "unbounded",
+					});
+					expect(sent).toEqual([
+						{ taskId, delivery: "steered" },
+						{ taskId, delivery: "steered" },
+					]);
+					expect(taken).toHaveLength(1);
+					expect(taken[0]).toContain("Use the new API");
+					const tasks = yield* Orchestrator;
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs", "user")).toBe("Sent.");
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs", "user")).toBe("Sent.");
+					expect(taken).toHaveLength(2);
+
+					yield* Deferred.succeed(helper.gate, undefined);
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					expect(done.result).toBe("first");
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "steered" });
+					expect(yield* redirect(invoke, taskId, "late")).toContain("Only a working task");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+					expect(yield* deliveryRows(taskId)).toEqual(["steered", "steered"]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect that loses the race with the turn's end gets its own turn before the task completes", () => {
+	const arrived = Deferred.makeUnsafe<void>();
+	const refuse = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(() =>
+		Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(refuse)), Effect.as(false)),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					const sending = yield* redirect(invoke, taskId).pipe(Effect.forkChild);
+					yield* Deferred.await(arrived);
+					yield* Deferred.succeed(helper.gate, undefined);
+					yield* until(
+						sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""),
+						(s) => s?.status === "idle",
+					);
+					// Other tools still answer while the send is open, and the ended turn does not complete the task.
+					yield* delegate(invoke, "other").pipe(Effect.timeout("2 seconds"));
+					yield* until(store.list(workspaceId), (rows) =>
+						rows.some((t) => t.agent === "codex" && !t.conversation && t.status === "awaitingApproval"),
+					);
+					expect((yield* store.get(taskId)).status).toBe("running");
+					yield* Deferred.succeed(refuse, undefined);
+					expect(yield* Fiber.join(sending)).toEqual({ taskId, delivery: "queued" });
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					expect(done.result).toBe("corrected");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+					expect(yield* deliveryRows(taskId)).toEqual(["sent"]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("redirects during startup and during an approval wait, leave the approval open and then reach the turn", () => {
+	const taken: string[] = [];
+	const starting = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(
+		(message) =>
+			Effect.sync(() => {
+				taken.push(message.text);
+				return true;
+			}),
+		(commandWithApproval.turns[0] ?? []).filter((event) => event.type === "approval.requested"),
+	);
+	const claude: AgentAdapter = {
+		...helper.claude,
+		startSession: (input) => Deferred.await(starting).pipe(Effect.andThen(helper.claude.startSession(input))),
+	};
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const tasks = yield* Orchestrator;
+					const taskId = yield* delegateHelper(invoke);
+					yield* until(store.get(taskId), (t) => t.status === "starting" && !!t.sessionId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					yield* Deferred.succeed(starting, undefined);
+					const child = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval");
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs")).toBe("Queued.");
+					yield* Effect.sleep("300 millis");
+					expect(taken).toEqual([]);
+					expect((yield* store.get(taskId)).status).toBe("awaitingApproval");
+					yield* sessions.respondToApproval(child.sessionId ?? "", "0", "allowOnce");
+					yield* until(
+						Effect.sync(() => taken.length),
+						(count) => count === 2,
+					);
+					expect(taken[0]).toContain("Use the new API");
+					expect(taken[1]).toContain("Also check the docs");
+					yield* Deferred.succeed(helper.gate, undefined);
+					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("first");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			claude,
+		),
+	);
+}, 30000);
+
+test("a redirect whose arrival is unknown is uncertain and never sent again by itself", () => {
+	let attempts = 0;
+	const helper = steerableHelper(() =>
+		Effect.suspend(() => {
+			attempts++;
+			return Effect.fail(new AgentProcessError({ message: "No answer in time.", cause: null }));
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
+					yield* Deferred.succeed(helper.gate, undefined);
+					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("first");
+					expect(attempts).toBe(1);
+					expect(yield* redirectsIn(child.sessionId)).toEqual([]);
+					expect((yield* (yield* Orchestrator).inbox(taskId)).map((d) => [d.kind, d.status])).toEqual([
+						["redirect", "uncertain"],
+					]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a restart in the middle of a redirect reports it uncertain instead of sending it again", () => {
+	const arrived = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(() => Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Effect.never)));
+	return runInTempDir((dir) =>
+		Effect.gen(function* () {
+			const data = join(dir, "data");
+			const taskId = yield* delegationHarness(
+				dir,
+				({ invoke }) =>
+					Effect.gen(function* () {
+						const id = yield* delegateHelper(invoke);
+						yield* helperAtWork(id);
+						yield* redirect(invoke, id).pipe(Effect.forkChild);
+						yield* Deferred.await(arrived);
+						return id;
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				data,
+				undefined,
+				helper.claude,
+			);
+			yield* withServices(data)(
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const child = yield* until(store.get(taskId), (t) => t.status !== "running");
+					expect(child.status).toBe("interrupted");
+					expect(child.result).toContain("follow-up");
+					expect(yield* deliveryRows(taskId)).toEqual(["uncertain"]);
+					yield* Effect.sleep("300 millis");
+					expect(yield* redirectsIn(child.sessionId)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			);
+		}),
+	);
+}, 30000);

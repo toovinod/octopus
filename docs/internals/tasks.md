@@ -44,6 +44,17 @@ It describes the moment of delegation. If Git cannot list those changes, the chi
 
 The default [turn lifecycle](../../apps/daemon/src/agents/makeAgentSession.ts) has no idle cutoff. A caller may provide an explicit watchdog policy. A wait RPC timeout ends only the wait.
 
+### Redirect a working helper
+
+`task_redirect` and the `redirect` control send a message into a helper's running turn. `task_message` still waits for the turn to end.
+A redirect is accepted only while the task is `starting`, `running` or `awaitingApproval`.
+
+- The message is saved as a `redirect` delivery before anything is sent, and the request's receipt holds that delivery's ID. A repeated request reports the same delivery and never sends twice.
+- `steer` in the Orchestrator sends it through `SessionService.steerMessage`, which never queues in the session, so a message that still waits is always in SQLite. The orchestrator lock is held only to claim and to settle the delivery.
+- `steered` means the agent took it during the turn. `queued` means it still waits: the turn is starting, waits on the user or has ended. Reconciliation tries again while the turn runs, and otherwise gives the message its own turn before the task can complete.
+- `uncertain` means the send failed without an answer, or the daemon stopped during it. It is never sent again by itself. The user settles it with `resolveDelivery`.
+- A redirect never answers an approval, a plan or a question, and never replaces one.
+
 ### What a review covers
 
 A review covers one commit, recorded as `startCommit` when the reviewer's checkout is ready.

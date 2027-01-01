@@ -150,6 +150,13 @@ export interface AgentSessionHandle {
 			readonly discard?: Effect.Effect<void>;
 		},
 	): Effect.Effect<"steered" | "queued", SendMessageError>;
+	// Sends the text into the running turn and never queues it. "unavailable" means the agent did not get it: no turn
+	// can take it, or one waits on the user, whose approval, plan or question it leaves open. "uncertain" means it may
+	// have arrived. prepare runs just before the agent gets it, and its failure means nothing was sent.
+	steerMessage(
+		message: UserMessage,
+		prepare: Effect.Effect<void, AgentError>,
+	): Effect.Effect<"steered" | "unavailable" | "uncertain", AgentError>;
 	changeQueuedMessage(
 		id: string,
 		change: { kind: "edit"; text: string } | { kind: "delete" | "steer" },

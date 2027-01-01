@@ -385,6 +385,30 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 						Queue.offerUnsafe(inbox, { message, beforeTurn, authorize, discard: options?.discard ?? Effect.void });
 						return "queued" as const;
 					}).pipe(Semaphore.withPermit(sendLock)),
+				steerMessage: (message, prepare) =>
+					Effect.gen(function* () {
+						const turn = yield* Ref.get(currentTurn);
+						if (!capabilities.steerWhileRunning || Option.isNone(turn) || turn.value.phase !== "running")
+							return "unavailable" as const;
+						const open = Effect.map(
+							Deferred.isDone(turn.value.done),
+							(ended) => !ended && !waitingOnUser() && events.state._tag === "Open",
+						);
+						if (!(yield* open)) return "unavailable" as const;
+						yield* prepare;
+						// The turn can end or ask the user something while the message is prepared.
+						if (!(yield* open)) return "unavailable" as const;
+						const taken = yield* driver.steerTurn(message).pipe(
+							// The agent answered and refused it. Any other failure leaves open whether it arrived.
+							Effect.catchTag("AgentProtocolError", (error) =>
+								Effect.logWarning("The agent refused a steer", error).pipe(Effect.as(false)),
+							),
+							Effect.catch((error) => Effect.logWarning("A steer may not have arrived", error).pipe(Effect.as(null))),
+						);
+						if (taken === false) return "unavailable" as const;
+						if (taken === null || !(yield* recordMessage(message))) return "uncertain" as const;
+						return "steered" as const;
+					}).pipe(Semaphore.withPermit(sendLock)),
 				changeQueuedMessage: (id, change) =>
 					Effect.gen(function* () {
 						// Restore the queue before yielding to the driver. The consumer rechecks entry identity under sendLock.
