@@ -27,6 +27,7 @@ import type {
 import {
 	copyThread,
 	answerQuestion,
+	isFolderWorkspace,
 	openDialog,
 	openWorkspaceFile,
 	respondToApproval,
@@ -61,6 +62,21 @@ const OUTCOME_LABELS: Record<ApprovalOutcome, string> = {
 	allowForSession: "Allowed for this chat",
 	deny: "Denied",
 	cancelled: "Cancelled",
+};
+
+const RevertButton = ({ sessionId, messageId }: { readonly sessionId: string; readonly messageId: string }) => {
+	const folder = useAppState((current) => isFolderWorkspace(current, current.sessions[sessionId]?.workspaceId));
+	return folder ? null : (
+		<Button
+			variant="ghost"
+			size="xs"
+			className="text-muted-foreground "
+			onClick={() => openDialog({ kind: "revert", sessionId, messageId })}
+		>
+			<Undo2Icon />
+			Revert to here
+		</Button>
+	);
 };
 
 // One entry of the chat timeline. Memoized: during streaming only the growing message re-renders.
@@ -110,17 +126,7 @@ export const ChatItemView = memo(
 								<GitForkIcon />
 								Fork here
 							</Button>
-							{!item.messageId.startsWith("copy:") && (
-								<Button
-									variant="ghost"
-									size="xs"
-									className="text-muted-foreground "
-									onClick={() => openDialog({ kind: "revert", sessionId, messageId: item.messageId })}
-								>
-									<Undo2Icon />
-									Revert to here
-								</Button>
-							)}
+							{!item.messageId.startsWith("copy:") && <RevertButton sessionId={sessionId} messageId={item.messageId} />}
 						</div>
 					</div>
 				);

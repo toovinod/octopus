@@ -100,6 +100,7 @@ import { AgentProbeSettings } from "./AgentProbeSettings.ts";
 import { unsentNotice } from "../agents/makeAgentSession.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import { SessionEvent } from "@repo/contracts/SessionEvent";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
 import { LoginProfile } from "../agents/AgentAdapter.ts";
@@ -767,6 +768,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						path: workspace.path,
 						status: workspace.status,
 						projectTrusted: project.trusted,
+						projectKind: project.kind,
 						fromFork: workspace.fromFork,
 					})
 					.from(workspace)
@@ -776,7 +778,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			// The foreign key keeps the workspace while a session in it exists.
 			if (target === undefined) return yield* Effect.die("The session's workspace is missing");
 			// Checked again now: the folder may have switched to a fork's branch since, as with `gh pr checkout`.
-			const fromFork = target.status === "active" ? yield* holdsForkCode(target) : target.fromFork;
+			const fromFork = target.status === "active" ? yield* holdsForkCode(target, target.projectKind) : target.fromFork;
 			return { ...target, fromFork, trusted: target.projectTrusted && !fromFork };
 		});
 
@@ -1086,7 +1088,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const saveTurnCheckpoint = Effect.fnUntraced(
 			function* (sessionId: string, messageId: string) {
 				const row = yield* getRow(sessionId);
-				const { path } = yield* workspaceTrust(row.workspaceId);
+				const { path, projectKind } = yield* workspaceTrust(row.workspaceId);
+				if (projectKind === "folder") return;
 				yield* saveCheckpoint(path, checkpointRef(row.workspaceId, sessionId, messageId));
 			},
 			Effect.provide(services),
@@ -1172,6 +1175,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (target.status === "archived") {
 				return yield* new WorkspaceArchivedError({ workspaceId: row.workspaceId });
 			}
+			if (target.projectKind === "folder") return yield* new RequiresGitError({});
 			const checkpoint = yield* findCheckpoint(target.path, checkpointRef(row.workspaceId, sessionId, messageId));
 			if (checkpoint === null) return yield* new CheckpointNotFoundError({ sessionId, messageId });
 			return { row, path: target.path, checkpoint };

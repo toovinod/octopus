@@ -146,11 +146,13 @@ const extraAccess = ({ additionalPermissions, networkApprovalContext }: typeof C
 	].filter(Predicate.isNotNull);
 };
 
-// Set on every thread so the user's own Codex config cannot turn Octopus's approvals off.
+// Set on every thread so the user's own Codex config cannot turn Octopus's approvals off. With `auto_review` there,
+// Codex approved its own edits in read-only mode and Octopus never saw the question.
 const threadPolicy = {
 	approvalPolicy: "on-request",
+	approvalsReviewer: "user",
 	sandbox: "workspace-write",
-} as const satisfies Pick<ThreadStartParams, "approvalPolicy" | "sandbox">;
+} as const satisfies Pick<ThreadStartParams, "approvalPolicy" | "approvalsReviewer" | "sandbox">;
 
 // Codex 0.172.0 trusts a folder for good, in the user's ~/.codex/config.toml, the first time a workspace-write
 // thread starts in it, and then loads the folder's .codex config, hooks and exec policies. Marking the folder

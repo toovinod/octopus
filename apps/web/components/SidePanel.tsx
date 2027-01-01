@@ -13,7 +13,9 @@ import {
 	TerminalIcon,
 } from "lucide-react";
 import { Button } from "@repo/ui/components/button";
-import { type PanelTab, setPanel, useAppState } from "../lib/store.ts";
+import { initializeGit, isFolderWorkspace, type PanelTab, setPanel, useAppState } from "../lib/store.ts";
+import { errorMessage } from "../lib/daemonRuntime.ts";
+import type { Project } from "@repo/contracts/Project";
 import { useState } from "react";
 
 import dynamic from "next/dynamic";
@@ -39,6 +41,7 @@ const TABS: ReadonlyArray<{ readonly value: PanelTab; readonly label: string; re
 	{ value: "run", label: "Project scripts", icon: <PlayIcon /> },
 	{ value: "pr", label: "Pull request", icon: <GitPullRequestIcon /> },
 ];
+const FOLDER_TABS = TABS.filter((item) => item.value !== "diff" && item.value !== "pr");
 
 // A tab mounts the first time it is opened, so panels nobody looks at load nothing. It then stays mounted, so
 // switching keeps terminals, scroll positions and loaded diffs.
@@ -49,12 +52,18 @@ export const SidePanel = () => {
 
 // A visit belongs to one workspace. Switching projects must not attach every previously visited panel.
 function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
-	const { tab, open } = useAppState((current) => current.panel);
+	const panel = useAppState((current) => current.panel);
+	const folder = useAppState((current) => isFolderWorkspace(current, workspaceKey));
+	const tabs = folder ? FOLDER_TABS : TABS;
+	// The chosen tab carries over between workspaces, and this one may not have it.
+	const tab = tabs.some((item) => item.value === panel.tab) ? panel.tab : "home";
+	const open = panel.open;
 	const [opened, setOpened] = useState<ReadonlySet<PanelTab>>(() => new Set());
 	const workspace = useAppState((s) => s.workspaces[workspaceKey]);
+	const project = useAppState((s) => s.projects[workspace?.projectId ?? ""]);
 	if (open && tab !== "home" && !opened.has(tab)) setOpened(new Set([...opened, tab]));
 	if (!workspace) return null;
-	const current = TABS.find((item) => item.value === tab);
+	const current = tabs.find((item) => item.value === tab);
 	return (
 		<aside className="flex h-full min-w-0 flex-col bg-background" aria-label="Workspace tools">
 			{current ? (
@@ -79,6 +88,7 @@ function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
 					<div title={workspace.path} className="mt-1 truncate text-xs text-muted-foreground">
 						{workspace.path}
 					</div>
+					{folder && <p className="mt-3 text-xs text-muted-foreground">No Git</p>}
 					{workspace.branch && (
 						<div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
 							<GitBranch size={14} />
@@ -87,7 +97,7 @@ function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
 					)}
 					<nav className="my-auto py-8" aria-label="Open a tool">
 						<h2 className="mb-2 px-2 text-xs font-medium text-muted-foreground">Open a tool</h2>
-						{TABS.map((item) => (
+						{tabs.map((item) => (
 							<Button
 								key={item.value}
 								variant="ghost"
@@ -99,17 +109,48 @@ function WorkspaceTabs({ workspaceKey }: { readonly workspaceKey: string }) {
 								<ChevronRight className="ml-auto text-muted-foreground" />
 							</Button>
 						))}
+						{folder && project && <InitializeGit project={project} />}
 					</nav>
 				</div>
 			)}
-			{TABS.filter((item) => opened.has(item.value)).map((item) => (
-				<div key={item.value} hidden={tab !== item.value} className="min-h-0 flex-1">
-					<PanelBody tab={item.value} workspaceKey={workspaceKey} />
-				</div>
-			))}
+			{tabs
+				.filter((item) => opened.has(item.value))
+				.map((item) => (
+					<div key={item.value} hidden={tab !== item.value} className="min-h-0 flex-1">
+						<PanelBody tab={item.value} workspaceKey={workspaceKey} />
+					</div>
+				))}
 		</aside>
 	);
 }
+
+const InitializeGit = ({ project }: { readonly project: Project }) => {
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	return (
+		<div className="mt-3 flex flex-col items-start gap-2 rounded-lg border p-2.5 text-xs text-muted-foreground">
+			<p>Changes and pull requests need Git.</p>
+			{error && (
+				<p role="alert" className="text-destructive">
+					{error}
+				</p>
+			)}
+			<Button
+				variant="secondary"
+				size="sm"
+				disabled={busy}
+				onClick={async () => {
+					setBusy(true);
+					setError(null);
+					await initializeGit(project).catch((failure: unknown) => setError(errorMessage(failure)));
+					setBusy(false);
+				}}
+			>
+				Initialize Git
+			</Button>
+		</div>
+	);
+};
 
 const PanelBody = ({ tab, workspaceKey }: { readonly tab: PanelTab; readonly workspaceKey: string }) => {
 	const workspace = useAppState((current) => current.workspaces[workspaceKey]);

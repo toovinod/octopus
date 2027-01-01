@@ -378,14 +378,22 @@ function FileMatches({
 	query: string;
 	open: (path: string) => void;
 }) {
-	const [result, setResult] = useState<{ query: string; paths: readonly string[]; error?: string } | null>(null);
+	const [result, setResult] = useState<{
+		query: string;
+		paths: readonly string[];
+		truncated?: boolean;
+		error?: string;
+	} | null>(null);
 	useEffect(() => {
 		let live = true;
 		const timer = setTimeout(
 			() =>
-				void callDaemon((d) => d.searchFiles({ workspaceId, query })).then(
-					(paths) => {
-						if (live) setResult({ query, paths });
+				void Promise.all([
+					callDaemon((d) => d.searchFiles({ workspaceId, query })),
+					callDaemon((d) => d.getFileIndexStatus({ workspaceId })),
+				]).then(
+					([paths, { truncated }]) => {
+						if (live) setResult({ query, paths, truncated });
 					},
 					(error) => {
 						if (live) setResult({ query, paths: [], error: errorMessage(error) });
@@ -404,11 +412,17 @@ function FileMatches({
 				Finding files…
 			</p>
 		);
+	const cut = result.truncated && (
+		<p className="p-3 text-xs text-muted-foreground">Searching the first 20,000 files.</p>
+	);
 	if (!result.paths.length)
 		return (
-			<p className="p-3 text-xs" role="status">
-				{result.error ?? "No matching files."}
-			</p>
+			<div>
+				<p className="p-3 text-xs" role="status">
+					{result.error ?? "No matching files."}
+				</p>
+				{cut}
+			</div>
 		);
 	return (
 		<div className="min-h-0 flex-1 overflow-auto px-2">
@@ -436,6 +450,7 @@ function FileMatches({
 					</span>
 				</button>
 			))}
+			{cut}
 		</div>
 	);
 }

@@ -10,7 +10,12 @@ export class FileRpcs extends RpcGroup.make(
 	Rpc.make("listDirectory", {
 		payload: { workspaceId: Schema.String, path: Schema.String },
 		success: Schema.Array(FileEntry),
-		error: Schema.Union([WorkspaceNotFoundError, GitTimeoutError, DaemonInternalError]),
+		error: Schema.Union([WorkspaceNotFoundError, FileReadError, GitTimeoutError, DaemonInternalError]),
+	}),
+	Rpc.make("getFileIndexStatus", {
+		payload: { workspaceId: Schema.String },
+		success: Schema.Struct({ truncated: Schema.Boolean }),
+		error: Schema.Union([WorkspaceNotFoundError, FileReadError, DaemonInternalError]),
 	}),
 	Rpc.make("readFile", {
 		payload: { workspaceId: Schema.String, path: Schema.String },
@@ -21,6 +26,6 @@ export class FileRpcs extends RpcGroup.make(
 	Rpc.make("searchFiles", {
 		payload: { workspaceId: Schema.String, query: Schema.String },
 		success: Schema.Array(Schema.String),
-		error: Schema.Union([WorkspaceNotFoundError, GitTimeoutError, DaemonInternalError]),
+		error: Schema.Union([WorkspaceNotFoundError, FileReadError, GitTimeoutError, DaemonInternalError]),
 	}),
 ) {}

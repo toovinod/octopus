@@ -1,3 +1,4 @@
+import { captureSnapshot, matchesSnapshot, uncommittedFiles } from "../checkpoints/workspaceSnapshot.ts";
 import { changesSince, checkpointRef } from "../checkpoints/workspaceCheckpoints.ts";
 import { Context, Effect, FileSystem, Layer, Schema, Semaphore } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
@@ -6,6 +7,7 @@ import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SecureRandom } from "effect/crypto";
 import { runGit } from "../git/runGit.ts";
@@ -17,13 +19,19 @@ export class TaskWorktreeError extends Schema.TaggedError<TaskWorktreeError>()("
 }) {}
 
 type Checkpoint = { readonly sessionId: string; readonly messageId: string };
+// The commits the user saw, and those reviews cover. An empty `reviewed` needs no current review.
+type Approval = {
+	readonly expected?: { readonly source: string; readonly target: string } | undefined;
+	readonly reviewed: readonly string[];
+};
 const refused = (message: string) => new TaskWorktreeError({ message });
 
 const clean = Effect.fn("clean")(function* (path: string) {
-	if (yield* runGit(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]))
+	const status = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+	if (yield* runGit(path, ["--no-optional-locks", ...status]))
 		return yield* refused("Commit or stash all workspace changes before continuing.");
 	const fs = yield* FileSystem.FileSystem;
-	for (const marker of [
+	const markers = [
 		"MERGE_HEAD",
 		"CHERRY_PICK_HEAD",
 		"REVERT_HEAD",
@@ -31,8 +39,9 @@ const clean = Effect.fn("clean")(function* (path: string) {
 		"rebase-apply",
 		"sequencer",
 		"BISECT_START",
-	]) {
-		if (yield* fs.exists(resolve(path, yield* runGit(path, ["rev-parse", "--git-path", marker]))))
+	].flatMap((marker) => ["--git-path", marker]);
+	for (const marker of (yield* runGit(path, ["rev-parse", ...markers])).split("\n")) {
+		if (yield* fs.exists(resolve(path, marker)))
 			return yield* refused("Finish the active Git operation before continuing.");
 	}
 });
@@ -50,6 +59,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 		const inspect = Effect.fn("inspect")(function* (id: string) {
 			const workspace = yield* workspaces.get(id);
 			const project = yield* projects.get(workspace.projectId);
+			if (project.kind === "folder") return yield* refused(new RequiresGitError({}).message);
 			if (
 				workspace.status !== "active" ||
 				!project.trusted ||
@@ -73,8 +83,27 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			)
 				return yield* refused("Choose an Octopus task worktree.");
 		});
+		const snapshot = Effect.fn("TaskWorktrees.snapshot")(
+			function* (workspaceId: string, ref: string, include: readonly string[]) {
+				return yield* captureSnapshot((yield* inspect(workspaceId)).path, ref, include);
+			},
+			(effect, id) =>
+				lock.starting(id, effect).pipe(
+					Effect.catchTag("SnapshotError", (error) => refused(error.message)),
+					Effect.provide(services),
+				),
+		);
+		const uncommitted = Effect.fn("TaskWorktrees.uncommitted")(function* (workspaceId: string) {
+			return yield* uncommittedFiles((yield* inspect(workspaceId)).path);
+		}, Effect.provide(services));
 		const prepare = Effect.fn("TaskWorktrees.prepare")(
-			function* (workspaceId: string, taskId: string, checkpoint: Checkpoint | null, sourceTaskWorkspaceId?: string) {
+			function* (
+				workspaceId: string,
+				taskId: string,
+				checkpoint: Checkpoint | null,
+				sourceTaskWorkspaceId?: string,
+				snapshotCommit?: string,
+			) {
 				const target = yield* inspect(workspaceId);
 				const source = sourceTaskWorkspaceId === undefined ? target : yield* inspect(sourceTaskWorkspaceId);
 				if (sourceTaskWorkspaceId !== undefined) {
@@ -89,7 +118,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					)
 					.digest("hex")
 					.slice(0, 48);
-				const branch = `${checkpoint ? "checkpoint" : "task"}-${key}`;
+				const branch = `${checkpoint || snapshotCommit ? "checkpoint" : "task"}-${key}`;
 				const marker = ownerRef(branch);
 				const ref = `refs/heads/${branch}`;
 				const existing = (yield* workspaces.list(target.projectId)).find((row) => row.branch === branch);
@@ -109,7 +138,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				const tip = yield* readRef(ref);
 				if (tip && tip !== pinned)
 					return yield* refused("The task branch is already in use or changed. Inspect it before retrying.");
-				let start = pinned || source.head;
+				let start = pinned || snapshotCommit || source.head;
 				if (!pinned && checkpoint) {
 					if (![checkpoint.sessionId, checkpoint.messageId].every((part) => /^[a-zA-Z0-9_-]+$/.test(part)))
 						return yield* refused("Invalid checkpoint identifier.");
@@ -141,7 +170,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					.pipe(Effect.onError(() => (tip ? Effect.void : cleanup)));
 				return created.id;
 			},
-			(effect, id, _task, _checkpoint, review?: string) =>
+			(effect, id, _task, _checkpoint, review?: string, _snapshot?: string) =>
 				preparing
 					.withPermit(
 						review === undefined
@@ -177,6 +206,26 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				...files.slice(0, 40).map((file) => JSON.stringify(file.path).slice(0, 160)),
 				...(files.length > 40 ? ["..."] : []),
 			].join("\n");
+		}, Effect.provide(services));
+		const startCommit = Effect.fn("TaskWorktrees.startCommit")(function* (workspaceId: string) {
+			const workspace = yield* inspect(workspaceId);
+			yield* owned(workspace);
+			return yield* runGit(workspace.path, ["rev-parse", "--verify", ownerRef(workspace.branch)]);
+		}, Effect.provide(services));
+		const revisions = Effect.fn("TaskWorktrees.revisions")(function* (sourceId: string, targetId: string) {
+			const [source, target] = yield* Effect.all([inspect(sourceId), inspect(targetId)], { concurrency: 2 });
+			const isClean = yield* clean(source.path).pipe(
+				Effect.as(true),
+				Effect.catchTag("TaskWorktreeError", () => Effect.succeed(false)),
+			);
+			return { source: source.head, target: target.head, clean: isClean };
+		}, Effect.provide(services));
+		const unchangedSince = Effect.fn("TaskWorktrees.unchangedSince")(function* (
+			workspaceId: string,
+			commit: string,
+			include: readonly string[],
+		) {
+			return yield* matchesSnapshot((yield* inspect(workspaceId)).path, commit, include);
 		}, Effect.provide(services));
 		const idle = Effect.fn("idle")(function* (sourceId: string, targetId: string) {
 			for (const id of [sourceId, targetId]) {
@@ -256,7 +305,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
 				return base === source.head
 					? "Already integrated."
-					: `Ready to ${tree ? "merge into" : "fast-forward"} ${target.branch}.`;
+					: `Ready to ${tree ? "merge into" : "fast-forward"} ${target.branch}.${tree ? " The combined result has not been reviewed or tested." : ""}`;
 			},
 			(effect) =>
 				effect.pipe(
@@ -265,9 +314,16 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				),
 		);
 		const integrate = Effect.fn("TaskWorktrees.integrate")(
-			function* (sourceId: string, targetId: string) {
+			function* (sourceId: string, targetId: string, approval: Approval) {
 				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
 				if (base === source.head) return "Already integrated.";
+				const { expected, reviewed } = approval;
+				if (expected && (expected.source !== source.head || expected.target !== target.head))
+					return yield* refused("The branch changed since you checked. Check again.");
+				if (reviewed.length && !reviewed.includes(source.head))
+					return yield* refused(
+						`The review covers ${reviewed.at(-1)?.slice(0, 7)}. This branch is now at ${source.head.slice(0, 7)}, so the newest changes have not been reviewed.`,
+					);
 				let next = source.head;
 				if (tree) {
 					next = yield* runGit(target.path, [
@@ -293,12 +349,25 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				yield* runGit(target.path, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", next]);
 				return `Integrated ${source.branch} into ${target.branch} at ${next}.`;
 			},
-			(effect, a, b) =>
+			(effect, a, b, _approval) =>
 				(a < b ? lock.rewriting(a, lock.rewriting(b, effect)) : lock.rewriting(b, lock.rewriting(a, effect))).pipe(
 					Effect.provide(services),
 				),
 		);
-		return { prepare, changes, integrate, summary, plan, archive, resolutionBase };
+		return {
+			snapshot,
+			uncommitted,
+			startCommit,
+			revisions,
+			unchangedSince,
+			prepare,
+			changes,
+			integrate,
+			summary,
+			plan,
+			archive,
+			resolutionBase,
+		};
 	}),
 }) {
 	static readonly layer = Layer.effect(TaskWorktrees, TaskWorktrees.make);

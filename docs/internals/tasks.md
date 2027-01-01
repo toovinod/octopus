@@ -8,18 +8,50 @@ Use `provider_capabilities` to discover eligible local targets. Discovery alone 
 
 A parent link records lineage. Only children delegated by the current lead session belong to its tool-visible team. A handoff, a manual delegation and a provider's internal subagent are different operations. Never use a parent ID alone as authority to control a child.
 
-| Entry                               | Where the target comes from                                                                                                                               | What happens                                                                                                                                                                 |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Create a team                       | [TaskPanel](../../apps/web/components/TaskPanel.tsx) sends a lead and a worker configuration through [TaskRpcs](../../packages/contracts/src/TaskRpcs.ts) | The daemon creates a queued task. The scheduler starts an attempt later.                                                                                                     |
-| Delegate from chat                  | Trusted conversation or instructed coordinator                                                                                                            | Inherit the provider by default. Select a model, effort and role per child. Codex readers can share the current checkout. Independent writes use isolated committed sources. |
-| User invokes the `delegate` control | A proposal decoded by [Orchestrator](../../apps/daemon/src/orchestration/Orchestrator.ts)                                                                 | The new task has a parent and its own isolation choice. It lacks the lead-session ownership stamp.                                                                           |
-| User hands off a terminal task      | A target, instructions and optional context selections                                                                                                    | A new related task starts with the source role. There is no native session transfer.                                                                                         |
+| Entry                               | Where the target comes from                                                                                                                               | What happens                                                                                                                                                                                                               |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create a team                       | [TaskPanel](../../apps/web/components/TaskPanel.tsx) sends a lead and a worker configuration through [TaskRpcs](../../packages/contracts/src/TaskRpcs.ts) | The daemon creates a queued task. The scheduler starts an attempt later.                                                                                                                                                   |
+| Delegate from chat                  | Trusted conversation or instructed coordinator                                                                                                            | Inherit the provider by default. Select a model, effort and role per child. Codex readers can share the current checkout. Research and review can use a snapshot of it. Independent writes use isolated committed sources. |
+| User invokes the `delegate` control | A proposal decoded by [Orchestrator](../../apps/daemon/src/orchestration/Orchestrator.ts)                                                                 | The new task has a parent and its own isolation choice. It lacks the lead-session ownership stamp.                                                                                                                         |
+| User hands off a terminal task      | A target, instructions and optional context selections                                                                                                    | A new related task starts with the source role. There is no native session transfer.                                                                                                                                       |
 
 Follow [DaemonRpcHandlers](../../apps/daemon/src/rpc/DaemonRpcHandlers.ts) for client entry and [TaskTools](../../apps/daemon/src/agents/TaskTools.ts) for lead entry. The latter rejects unknown fields. `invoke` checks the current lead session and attempt, ownership and permissions. Revalidate those checks after changing delegation or retry. A stale tool registration must never acquire control of a new attempt.
 
 Ordinary trusted chats obtain tools at provider startup. The daemon creates a supervision record on first delegation. Existing sessions with a provider-native tool catalog may need a fresh conversation. [Local routing](../proposals/v2/delegation-audit.md#local-routing-boundary) describes project settings, worker overrides and unsupported routes. Explicitly instructed coordinators receive delegation tools. A shared Codex reader stays in read-only mode. Its checkout is live and can change during analysis.
 
+### Snapshots of uncommitted work
+
+`delegate_task` with `isolation: "snapshot"` gives a `research` or `review` child its own checkout of the lead's uncommitted work.
+[captureSnapshot](../../apps/daemon/src/checkpoints/workspaceSnapshot.ts) saves every change to tracked files, staged or not, plus the untracked files named in `include`.
+It works on a temporary index and writes a hidden commit on top of HEAD, so the lead's files, index and branch stay as they are.
+It refuses ignored files, folders, nested repositories, and paths outside the workspace or behind a symbolic link.
+If files keep changing while Git reads them, the request fails and nothing is saved.
+
+- The snapshot is taken from the lead's execution workspace when it delegates. A queued child does not see later edits.
+- Git reads the files without the orchestrator lock. `invoke` repeats the authorization, ownership and receipt checks before it creates the child.
+- The ref is `refs/octopus/checkpoints/<workspaceId>/snapshots/<key>`, where the key covers the lead session, request ID and payload. A repeated request reuses it, also after a stop between capture and task creation. Archiving the workspace removes it with the checkpoints.
+- The task records `snapshot.commit`. Its branch starts with `checkpoint-`, which integration and source selection refuse.
+- Implementers are refused, because integrating their branch would commit the user's unfinished edits. A snapshot cannot be combined with `sourceTaskId`.
+
+The reply and the task carry `notIncluded` when something was left out.
+For a snapshot it holds the untracked paths (first 40 and a count) and the submodules with uncommitted changes.
+For any other isolated child it holds the changed paths (first 40 and a count) of the checkout the child starts from, which is the source task's checkout when `sourceTaskId` is set.
+It describes the moment of delegation. If Git cannot list those changes, the child is still created and the daemon logs a warning.
+
 The default [turn lifecycle](../../apps/daemon/src/agents/makeAgentSession.ts) has no idle cutoff. A caller may provide an explicit watchdog policy. A wait RPC timeout ends only the wait.
+
+### What a review covers
+
+A review covers one commit, recorded as `startCommit` when the reviewer's checkout is ready.
+Once the review completes, `reviewed` stays set, so a follow-up or a retry cannot hide it.
+
+- `task_status`, `task_result` and `task_wait` add `coverage` for a completed review. It is computed when read and never stored.
+- `current` means the source branch is still at that commit and clean. For a snapshot review it means capturing the same paths again gives the same files.
+- `stale` means the work changed or could not be read. `live` means a shared reader saw files that other work could change.
+- A branch made to resolve conflicts, or to continue reviewed work, carries the source's reviews, which its new commits make stale.
+- `controlTask` with `integrate` refuses work whose reviews are all stale unless `acceptStaleReview` is sent with the `expected` commits. It refuses when either branch moved from `expected`. Work nobody reviewed integrates without a review.
+- `controlTask` with `review` repeats the newest review at the branch's current commit.
+- A project's setup script runs in the reviewer's checkout too. Coverage does not notice tracked files that setup changed there.
 
 ## Trace a change through a reviewer
 

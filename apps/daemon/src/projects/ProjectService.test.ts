@@ -8,6 +8,33 @@ import { runGit } from "../git/runGit.ts";
 import { join } from "node:path";
 
 describe("ProjectService", () => {
+	test("folder project request inside a repository opens its root", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const root = yield* makeTestRepository(join(tempDir, "repo"));
+				const fs = yield* FileSystem.FileSystem;
+				yield* fs.makeDirectory(join(root, "src"));
+				expect(yield* (yield* ProjectService).add(join(root, "src"), false, true)).toMatchObject({
+					kind: "git",
+					path: yield* fs.realPath(root),
+				});
+			}),
+		);
+	});
+
+	test("withoutGit never initializes a repository even when both flags are set", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(path);
+				const projects = yield* ProjectService;
+				expect((yield* projects.add(path, true, true)).kind).toBe("folder");
+				expect(yield* fs.exists(join(path, ".git"))).toBe(false);
+			}),
+		);
+	});
+
 	test("rejects a folder that is not a git repository", async () => {
 		const error = await runServiceTest((tempDir) =>
 			Effect.flatMap(ProjectService, (projects) => Effect.flip(projects.add(tempDir))),
@@ -35,6 +62,22 @@ describe("ProjectService", () => {
 		);
 		expect(result).toEqual(["main", "", "", "untouched", "?? notes.txt"]);
 	});
+	test("initializing a folder whose parent became a repository adds no second project", () =>
+		runServiceTest((dir) =>
+			Effect.gen(function* () {
+				const projects = yield* ProjectService;
+				const fs = yield* FileSystem.FileSystem;
+				const parent = yield* makeTestRepository(join(dir, "parent"));
+				const hidden = join(parent, ".git");
+				yield* fs.rename(hidden, join(dir, "later"));
+				yield* fs.makeDirectory(join(parent, "sub"));
+				yield* projects.add(join(parent, "sub"), false, true);
+				yield* fs.rename(join(dir, "later"), hidden);
+				expect(yield* Effect.isFailure(projects.add(join(parent, "sub"), true))).toBe(true);
+				expect((yield* projects.list).map((row) => row.kind)).toEqual(["folder"]);
+			}),
+		));
+
 	test("refuses to initialize over an existing Git marker", async () => {
 		const result = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

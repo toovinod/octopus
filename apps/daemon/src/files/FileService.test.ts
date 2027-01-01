@@ -5,6 +5,7 @@ import { ProjectService } from "../projects/ProjectService.ts";
 import { runServiceTest } from "../testing/runServiceTest.ts";
 import { describe, expect, test } from "bun:test";
 import { Effect, FileSystem } from "effect";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const createWorkspace = Effect.fn("createWorkspace")(function* (tempDir: string) {
@@ -30,6 +31,72 @@ const createWorkspace = Effect.fn("createWorkspace")(function* (tempDir: string)
 });
 
 describe("FileService", () => {
+	test("folder project reports a cut search index and still lists every file", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const files = yield* FileService;
+				const path = join(tempDir, "many");
+				yield* fs.makeDirectory(path);
+				const project = yield* (yield* ProjectService).add(path, false, true);
+				const { id } = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				for (let i = 0; i <= 20000; i++) writeFileSync(join(path, String(i)), "");
+				expect((yield* files.listDirectory(id, "")).length).toBe(20001);
+				expect(yield* files.getFileIndexStatus(id)).toEqual({ truncated: true });
+			}),
+		);
+	}, 30000);
+	test("folder project keeps working around a folder it cannot read", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const files = yield* FileService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(join(path, "locked"), { recursive: true });
+				yield* fs.writeFileString(join(path, "a.txt"), "a");
+				const project = yield* (yield* ProjectService).add(path, false, true);
+				const { id } = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				yield* fs.chmod(join(path, "locked"), 0o000);
+				yield* Effect.gen(function* () {
+					expect((yield* files.listDirectory(id, "")).map((entry) => entry.name)).toEqual(["locked", "a.txt"]);
+					expect(yield* files.searchFiles(id, "")).toEqual(["a.txt"]);
+					// Opening the locked folder itself says so instead of looking empty.
+					expect(yield* Effect.flip(files.listDirectory(id, "locked"))).toMatchObject({ _tag: "FileReadError" });
+				}).pipe(Effect.ensuring(Effect.orDie(fs.chmod(join(path, "locked"), 0o700))));
+			}),
+		);
+	});
+	test("folder project lists, searches and reads without following links", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const projects = yield* ProjectService;
+				const workspaces = yield* WorkspaceService;
+				const path = join(tempDir, "notes");
+				yield* fs.makeDirectory(path);
+				const project = yield* projects.add(path, false, true);
+				const { id } = yield* workspaces.create({ kind: "inPlace", projectId: project.id });
+
+				const files = yield* FileService;
+				for (const dir of ["src", "src/.git", "node_modules"]) {
+					yield* fs.makeDirectory(join(path, dir));
+					yield* fs.writeFileString(join(path, dir, "notes.txt"), "hello");
+				}
+				yield* fs.symlink(join(path, "src"), join(path, "alias"));
+				yield* fs.symlink(join(path, "src/notes.txt"), join(path, "link"));
+				expect(yield* files.listDirectory(id, "")).toEqual([{ kind: "directory", name: "src", path: "src" }]);
+				expect(yield* files.listDirectory(id, "alias")).toEqual([]);
+				expect(yield* files.listDirectory(id, "src//.")).toEqual([
+					{ kind: "file", name: "notes.txt", path: "src/notes.txt" },
+				]);
+				expect(yield* files.searchFiles(id, "")).toEqual(["src/notes.txt"]);
+				expect(yield* files.readFile(id, "src/notes.txt")).toMatchObject({ text: "hello" });
+
+				expect(yield* fs.exists(join(path, ".git"))).toBe(false);
+			}),
+		);
+	});
+
 	test("lists one folder at a time and skips ignored files", async () => {
 		const result = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

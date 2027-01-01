@@ -19,8 +19,8 @@ import {
 } from "./Workspace.ts";
 import { RunScriptMissingError, ScriptRun, ScriptRunOutput, SetupScriptMissingError } from "./ScriptRun.ts";
 import { GhNotAuthenticatedError, GhNotInstalledError, GitTimeoutError } from "./Git.ts";
+import { ProjectNotFoundError, RequiresGitError } from "./Project.ts";
 import { DaemonInternalError } from "./DaemonInternalError.ts";
-import { ProjectNotFoundError } from "./Project.ts";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { Schema } from "effect";
 
@@ -57,6 +57,7 @@ export class WorkspaceRpcs extends RpcGroup.make(
 		success: Workspace,
 		error: Schema.Union([
 			ProjectNotFoundError,
+			RequiresGitError,
 			WorkspacePathInUseError,
 			BranchAlreadyExistsError,
 			BranchNotFoundError,
@@ -73,13 +74,14 @@ export class WorkspaceRpcs extends RpcGroup.make(
 	Rpc.make("listBranches", {
 		payload: { projectId: Schema.String },
 		success: Schema.Array(Schema.String),
-		error: Schema.Union([ProjectNotFoundError, GitTimeoutError, DaemonInternalError]),
+		error: Schema.Union([ProjectNotFoundError, RequiresGitError, GitTimeoutError, DaemonInternalError]),
 	}),
 	Rpc.make("listOpenPullRequests", {
 		payload: { projectId: Schema.String },
 		success: Schema.Array(OpenPullRequest),
 		error: Schema.Union([
 			ProjectNotFoundError,
+			RequiresGitError,
 			GitHubListError,
 			GhNotInstalledError,
 			GhNotAuthenticatedError,
@@ -92,6 +94,7 @@ export class WorkspaceRpcs extends RpcGroup.make(
 		success: Schema.Array(OpenIssue),
 		error: Schema.Union([
 			ProjectNotFoundError,
+			RequiresGitError,
 			GitHubListError,
 			GhNotInstalledError,
 			GhNotAuthenticatedError,

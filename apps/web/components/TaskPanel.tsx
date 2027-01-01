@@ -4,7 +4,7 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@repo/ui/
 import { AgentMap } from "./AgentMap.tsx";
 import { Maximize2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { Task, TaskInput, TaskEvent, TaskDiagnostics } from "@repo/contracts/TaskRpcs";
+import type { Task, TaskInput, TaskEvent, TaskDiagnostics, TaskIntegration } from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
 import { providers, taskProvider } from "../lib/providers.ts";
 import { AgentKind } from "@repo/contracts/AgentSession";
@@ -17,6 +17,8 @@ const button = "rounded-md border px-2.5 py-1.5 font-medium hover:bg-muted disab
 const primary = `${button} bg-primary text-primary-foreground hover:bg-primary/90`;
 const label = (task: Task) => `${task.prompt.trim().slice(0, 64)} · ${task.id.slice(-6)}`;
 const isActive = (task: Task) => ["queued", "starting", "running", "awaitingApproval", "blocked"].includes(task.status);
+const canIntegrate = (task: Task) =>
+	task.status === "completed" && task.isolated && !!task.executionWorkspaceId && !task.checkpoint && !task.snapshot;
 const status = (task: Task) => (task.status === "awaitingApproval" ? "Needs approval" : task.status);
 type Action =
 	| "resolve"
@@ -25,6 +27,7 @@ type Action =
 	| "retry"
 	| "message"
 	| "integrate"
+	| "review"
 	| "conflicts"
 	| "handoff"
 	| "delegate";
@@ -48,6 +51,22 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 	const graph = taskGraph(tasks);
 	const approvals = tasks.filter((t) => t.status === "awaitingApproval");
 	const current = tasks.find((t) => t.id === selected);
+	const [integration, setIntegration] = useState<{ id: string; value: TaskIntegration } | null>(null);
+	const integrable = visible && connected && current && canIntegrate(current) ? current.id : null;
+	const finishedReviews = tasks.filter((t) => t.role === "review" && t.status === "completed").length;
+	// biome-ignore lint/correctness/useExhaustiveDependencies: a finished review changes what the daemon answers.
+	useEffect(() => {
+		if (!integrable) return;
+		let live = true;
+		callDaemon((d) => d.taskIntegration({ id: integrable })).then(
+			(value) => live && setIntegration({ id: integrable, value }),
+			() => live && setIntegration(null),
+		);
+		return () => {
+			live = false;
+		};
+	}, [integrable, finishedReviews]);
+	const review = integration && integration.id === integrable ? integration.value.review : null;
 	const activeParents = new Set<string>();
 	for (const { task } of [...graph].reverse()) {
 		if (task.parentId && (isActive(task) || activeParents.has(task.id))) activeParents.add(task.parentId);
@@ -229,6 +248,13 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 							>
 								<h3 className="font-semibold">
 									Attempt {current.attempt} · {status(current)}
+									{review?.state === "stale" && <span className="text-attention"> · Review outdated</span>}
+									{review?.state === "current" && (
+										<>
+											{" "}
+											· Reviewed <code>{review.commit.slice(0, 7)}</code>
+										</>
+									)}
 								</h3>
 								<p className="whitespace-pre-wrap">{current.prompt}</p>
 								{(current.sessionId || current.executionWorkspaceId) && (
@@ -285,15 +311,22 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 										))}
 									</details>
 								)}
-								<RunHistory key={current.id} id={current.id} />
+								<RunHistory id={current.id} />
 								<Timeline
 									events={(feed?.events ?? []).filter((event) => event.taskId === current.id)}
 									attempt={current.attempt}
 								/>
 								<Controls
 									hasActiveChildren={activeParents.has(current.id)}
-									key={current.id}
 									task={current}
+									checkIntegration={async () => {
+										let value: TaskIntegration | null = null;
+										await run(async () => {
+											value = await callDaemon((d) => d.taskIntegration({ id: current.id }));
+											setIntegration({ id: current.id, value });
+										});
+										return value;
+									}}
 									control={(action, text = "") =>
 										run(
 											async () =>
@@ -533,15 +566,38 @@ const handoffFields = [
 function Controls({
 	task,
 	control,
+	checkIntegration,
 	hasActiveChildren,
 }: {
+	checkIntegration: () => Promise<TaskIntegration | null>;
 	hasActiveChildren: boolean;
 	task: Task;
 	control: (action: Action, text?: string) => Promise<boolean>;
 }) {
 	const [mode, setMode] = useState<Action | null>(null);
 	const [draft, setDraft] = useState("");
+	const [checked, setChecked] = useState<TaskIntegration | null>(null);
+	// The commits the last "Check conflicts" looked at. Integration is refused if either branch moved since.
+	const [planned, setPlanned] = useState<TaskIntegration | null>(null);
+	// At the same commit the review is outdated only by uncommitted changes, which integration refuses by itself.
+	const stale =
+		mode === "integrate" && checked?.review?.state === "stale" && checked.review.commit !== checked.source
+			? checked.review
+			: null;
 	const active = isActive(task);
+	async function openIntegrate() {
+		if (mode === "integrate") return setMode(null);
+		const value = await checkIntegration();
+		if (!value) return;
+		setChecked(value);
+		setMode("integrate");
+	}
+	async function checkConflicts() {
+		const value = canIntegrate(task) ? await checkIntegration() : null;
+		if (canIntegrate(task) && !value) return;
+		setPlanned(value);
+		await control("conflicts");
+	}
 	function toggle(action: Action) {
 		setMode(mode === action ? null : action);
 		setDraft("");
@@ -578,16 +634,16 @@ function Controls({
 				)}
 				{task.isolated && task.executionWorkspaceId && (
 					<>
-						<button type="button" className={button} onClick={() => void control("conflicts")}>
+						<button type="button" className={button} onClick={() => void checkConflicts()}>
 							Check conflicts
 						</button>
-						{task.status === "completed" && !task.checkpoint && (
+						{canIntegrate(task) && (
 							<button type="button" className={button} onClick={() => toggle("resolve")}>
 								Resolve conflicts…
 							</button>
 						)}
-						{task.status === "completed" && !task.checkpoint && (
-							<button type="button" className={button} onClick={() => toggle("integrate")}>
+						{canIntegrate(task) && (
+							<button type="button" className={button} onClick={() => void openIntegrate()}>
 								Integrate…
 							</button>
 						)}
@@ -620,7 +676,15 @@ function Controls({
 											role: selectedRole(data),
 											isolated: data.has("isolated"),
 										})
-									: draft.trim();
+									: mode === "integrate" && checked
+										? JSON.stringify({
+												expected: {
+													source: (planned ?? checked).source,
+													target: (planned ?? checked).target,
+												},
+												...(stale ? { acceptStaleReview: true } : {}),
+											})
+										: draft.trim();
 						if (await control(mode, text)) setMode(null);
 					}}
 				>
@@ -633,6 +697,11 @@ function Controls({
 						<p>Archive this isolated worktree? It must be clean and integrated. The branch is retained for restore.</p>
 					) : mode === "cancel" ? (
 						<p>Stop this task and all running or queued descendants?</p>
+					) : stale && checked ? (
+						<p>
+							The review covers <code>{stale.commit.slice(0, 7)}</code>. This branch is now at{" "}
+							<code>{checked.source.slice(0, 7)}</code>, so the newest changes have not been reviewed.
+						</p>
 					) : mode === "integrate" ? (
 						<p>Apply this task’s changes to the source workspace? Review conflicts first.</p>
 					) : mode === "handoff" ? (
@@ -667,6 +736,7 @@ function Controls({
 										value="isolated"
 										disabled={
 											!!task.checkpoint ||
+											!!task.snapshot ||
 											!!(
 												task.executionWorkspaceId &&
 												task.executionWorkspaceId !== task.workspaceId &&
@@ -715,9 +785,20 @@ function Controls({
 							</label>
 						</>
 					)}
+					{stale && (
+						<button
+							type="button"
+							className={`${primary} mr-2`}
+							onClick={async () => {
+								if (await control("review")) setMode(null);
+							}}
+						>
+							Review again
+						</button>
+					)}
 					<button
 						type="submit"
-						className={primary}
+						className={stale ? button : primary}
 						disabled={(mode === "delegate" || mode === "message") && !draft.trim()}
 					>
 						{
@@ -725,7 +806,8 @@ function Controls({
 								message: "Send message",
 								handoff: "Confirm handoff",
 								delegate: "Create child",
-								integrate: "Confirm integration",
+								integrate: stale ? "Integrate anyway" : "Confirm integration",
+								review: "Review again",
 								conflicts: "Check",
 								resolve: "Start resolution",
 								cancel: "Confirm cancellation",

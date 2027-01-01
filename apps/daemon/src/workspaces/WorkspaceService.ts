@@ -26,6 +26,7 @@ import { type GitCommandError, type GitSpawnError, runGit } from "../git/runGit.
 import { holdsForkCode, isForkBranch, markForkBranch } from "./forkBranch.ts";
 import { deleteCheckpoints } from "../checkpoints/workspaceCheckpoints.ts";
 import type { CreateWorkspaceInput } from "@repo/contracts/WorkspaceRpcs";
+import { type Project, RequiresGitError } from "@repo/contracts/Project";
 import { project, scriptRun, workspace } from "../database/schema.ts";
 import { TerminalService } from "../terminals/TerminalService.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
@@ -37,7 +38,6 @@ import type { GitTimeoutError } from "@repo/contracts/Git";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
 import { ScriptRunChanges } from "./ScriptRunChanges.ts";
-import type { Project } from "@repo/contracts/Project";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { basename, dirname, join } from "node:path";
 import { WorkspaceLock } from "./WorkspaceLock.ts";
@@ -271,6 +271,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 				let setupRun: ScriptRunRow | null = null;
 				let ownsBranch = false;
 				if (input.kind !== "inPlace") {
+					if (owner.kind === "folder") return yield* new RequiresGitError({});
 					const plan = yield* planWorktree(owner, input);
 					ownsBranch = plan.ownsBranch;
 					// Keyed by project id: two repositories can share a folder name. The UI shows the workspace name.
@@ -292,14 +293,14 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					};
 					setupRun = plan.fromFork || owner.setupScript === null ? null : yield* newSetupRun(id);
 				} else {
-					const current = yield* runGit(owner.path, ["branch", "--show-current"]);
+					const current = owner.kind === "folder" ? null : yield* runGit(owner.path, ["branch", "--show-current"]);
 					row = {
 						...base,
 						name: owner.name,
 						kind: "inPlace",
 						path: owner.path,
 						// An empty answer means a detached HEAD.
-						branch: current === "" ? "HEAD" : current,
+						branch: current === "" ? "HEAD" : (current ?? ""),
 						baseBranch: owner.defaultBranch,
 					};
 				}
@@ -331,36 +332,48 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					// Never block the RPC on the script.
 					yield* startSetupScript(setupRun.id, owner.setupScript, row.path);
 				}
-				return yield* withForkState(row);
+				return yield* withForkState(row, owner.kind);
 			}, Effect.provide(services));
 
 			// What a new workspace can start from, read from the project's repository and its GitHub remote.
+			const repositoryPath = Effect.fnUntraced(function* (projectId: string) {
+				const owner = yield* projects.get(projectId);
+				if (owner.kind === "folder") return yield* new RequiresGitError({});
+				return owner.path;
+			});
 			const listProjectBranches = Effect.fn("WorkspaceService.listProjectBranches")(function* (projectId: string) {
-				return yield* listBranches((yield* projects.get(projectId)).path);
+				return yield* listBranches(yield* repositoryPath(projectId));
 			}, Effect.provide(services));
 
 			const listProjectPullRequests = Effect.fn("WorkspaceService.listProjectPullRequests")(function* (
 				projectId: string,
 			) {
-				return yield* listOpenPullRequests((yield* projects.get(projectId)).path);
+				return yield* listOpenPullRequests(yield* repositoryPath(projectId));
 			}, Effect.provide(services));
 
 			const listProjectIssues = Effect.fn("WorkspaceService.listProjectIssues")(function* (projectId: string) {
-				return yield* listOpenIssues((yield* projects.get(projectId)).path);
+				return yield* listOpenIssues(yield* repositoryPath(projectId));
 			}, Effect.provide(services));
 
-			const get = Effect.fn("WorkspaceService.get")(function* (workspaceId: string) {
-				const [row] = yield* database.query((db) => db.select().from(workspace).where(eq(workspace.id, workspaceId)));
+			const getWithProjectKind = Effect.fn("WorkspaceService.getWithProjectKind")(function* (workspaceId: string) {
+				const [row] = yield* database.query((db) =>
+					db
+						.select({ current: workspace, projectKind: project.kind })
+						.from(workspace)
+						.innerJoin(project, eq(workspace.projectId, project.id))
+						.where(eq(workspace.id, workspaceId)),
+				);
 				if (row === undefined) {
 					return yield* new WorkspaceNotFoundError({ workspaceId });
 				}
-				return new Workspace(row);
+				return { current: new Workspace(row.current), projectKind: row.projectKind };
 			});
+			const get = (workspaceId: string) => getWithProjectKind(workspaceId).pipe(Effect.map(({ current }) => current));
 
 			// What the UI is sent. An active workspace's folder may have switched to a fork's branch since it was made, as
 			// with `gh pr checkout` in an in-place workspace, so its fork state is read again.
-			const withForkState = (row: WorkspaceRow) =>
-				(row.status === "active" ? holdsForkCode(row) : Effect.succeed(row.fromFork)).pipe(
+			const withForkState = (row: WorkspaceRow, projectKind: Project["kind"]) =>
+				(row.status === "active" ? holdsForkCode(row, projectKind) : Effect.succeed(row.fromFork)).pipe(
 					Effect.map((fromFork) => new Workspace({ ...row, fromFork })),
 					Effect.provide(services),
 				);
@@ -368,10 +381,21 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 			const list = (projectId: string) =>
 				database
 					.query((db) =>
-						db.select().from(workspace).where(eq(workspace.projectId, projectId)).orderBy(asc(workspace.createdAt)),
+						db
+							.select({ current: workspace, projectKind: project.kind })
+							.from(workspace)
+							.innerJoin(project, eq(workspace.projectId, project.id))
+							.where(eq(workspace.projectId, projectId))
+							.orderBy(asc(workspace.createdAt)),
 					)
 					// Each active workspace runs a few git commands, so a long list does not start them all at once.
-					.pipe(Effect.flatMap((rows) => Effect.forEach(rows, withForkState, { concurrency: 8 })));
+					.pipe(
+						Effect.flatMap((rows) =>
+							Effect.forEach(rows, ({ current, projectKind }) => withForkState(current, projectKind), {
+								concurrency: 8,
+							}),
+						),
+					);
 
 			const cancelScripts = Effect.fn("WorkspaceService.cancelScripts")(function* (
 				workspaceId: string,
@@ -482,12 +506,13 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 						);
 						yield* sessions.deleteWorkspaceAttachments(workspaceId);
 						// Checkpoints keep old copies of files alive in git, so they go with the workspace.
-						const { path: repository } = yield* projects
+						const owner = yield* projects
 							.get(current.projectId)
 							.pipe(Effect.catchTag("ProjectNotFoundError", Effect.die));
-						yield* deleteCheckpoints(repository, workspaceId).pipe(
-							Effect.catch((cause) => Effect.logWarning("Could not delete the workspace's checkpoints", cause)),
-						);
+						if (owner.kind === "git")
+							yield* deleteCheckpoints(owner.path, workspaceId).pipe(
+								Effect.catch((cause) => Effect.logWarning("Could not delete the workspace's checkpoints", cause)),
+							);
 						const runs = yield* listScriptRuns(workspaceId);
 						for (const run of runs) {
 							outputs.delete(run.id);
@@ -510,9 +535,9 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 			// on active paths forbids, so that is checked first and again when the row flips.
 			const unarchive = Effect.fn("WorkspaceService.unarchive")(
 				function* (workspaceId: string) {
-					const current = yield* get(workspaceId);
+					const { current, projectKind } = yield* getWithProjectKind(workspaceId);
 					if (current.status === "active") {
-						return yield* withForkState(current);
+						return yield* withForkState(current, projectKind);
 					}
 					if (yield* isPathActive(current.path)) {
 						return yield* new WorkspacePathInUseError({ path: current.path });
@@ -585,7 +610,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					if (setupRun !== null && owner.setupScript !== null) {
 						yield* startSetupScript(setupRun.id, owner.setupScript, current.path);
 					}
-					return yield* withForkState(yield* get(workspaceId));
+					return yield* withForkState(yield* get(workspaceId), owner.kind);
 				},
 				(effect, workspaceId) => workspaceLock.restoring(workspaceId, effect),
 				Semaphore.withPermit(archiveLock),
@@ -859,6 +884,16 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					if (!(yield* fs.exists(path)) || (yield* fs.realPath(dirname(path))) !== realFolder) continue;
 					// Rows hold the path Octopus made, which git may list with symlinks resolved.
 					if (ownedPaths.has(join(owner.id, basename(path)))) continue;
+					// Git writes a worktree's index last, so one without it was cut off while being made. Nothing ran in it, and
+					// git keeps it locked.
+					const index = yield* runGit(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+					if (!(yield* fs.exists(index)) && (yield* fs.exists(join(dirname(index), "locked")))) {
+						yield* runGit(owner.path, ["worktree", "remove", "--force", "--force", path]);
+						yield* Effect.logWarning("Removed a worktree that git never finished making").pipe(
+							Effect.annotateLogs({ path }),
+						);
+						continue;
+					}
 					// Unrecorded directories may still contain user work, including ignored files.
 					if (yield* runGit(path, ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"])) continue;
 					yield* runGit(owner.path, ["worktree", "remove", path]);
@@ -877,6 +912,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 				);
 				const ownedPaths = new Set(owned.map((row) => join(row.projectId, basename(row.path))));
 				for (const owner of yield* projects.list) {
+					if (owner.kind === "folder") continue;
 					// Per project, so one whose folder is gone does not keep the others' orphans.
 					const giveUp = (cause: unknown) =>
 						Effect.logError("Could not look for worktrees that no workspace owns", cause).pipe(
@@ -902,6 +938,7 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 
 			return {
 				create,
+				getWithProjectKind,
 				get,
 				list,
 				listProjectBranches,

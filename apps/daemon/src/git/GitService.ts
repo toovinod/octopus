@@ -46,6 +46,7 @@ import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { resolveBranchRef } from "../workspaces/createWorktree.ts";
 import { readWorkspaceFile } from "../files/readWorkspaceFile.ts";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
+import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import { leavesRoot } from "../files/leavesRoot.ts";
 import { runGit, runGitCapped } from "./runGit.ts";
@@ -165,7 +166,8 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 
 		// An archived worktree folder is gone, and an archived in-place workspace should stay untouched.
 		const activeWorkspace = Effect.fnUntraced(function* (workspaceId: string) {
-			const current = yield* workspaces.get(workspaceId);
+			const { current, projectKind } = yield* workspaces.getWithProjectKind(workspaceId);
+			if (projectKind === "folder") return yield* new RequiresGitError({});
 			if (current.status === "archived") {
 				return yield* new WorkspaceArchivedError({ workspaceId });
 			}
@@ -182,6 +184,14 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 		const findMergeBase = Effect.fnUntraced(function* (current: Workspace) {
 			const fallBack = (reason: string, cause?: unknown) =>
 				Effect.logWarning(reason, cause).pipe(Effect.annotateLogs({ workspaceId: current.id }), Effect.as("HEAD"));
+			// A repository just initialized has no commit, so everything in it is new.
+			const hasCommit = yield* runGit(current.path, ["rev-parse", "--verify", "--quiet", "HEAD"]).pipe(
+				Effect.as(true),
+				Effect.catchTag("GitCommandError", (error) =>
+					error.exitCode === 1 ? Effect.succeed(false) : Effect.fail(error),
+				),
+			);
+			if (!hasCommit) return yield* runGit(current.path, ["hash-object", "-t", "tree", "/dev/null"]);
 			// A bare name misses a base branch that only origin has, as when the workspace was made from it.
 			const base = yield* resolveBranchRef(current.path, current.baseBranch);
 			if (base === null) {

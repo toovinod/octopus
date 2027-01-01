@@ -16,6 +16,26 @@ import { runGit } from "../git/runGit.ts";
 import { join } from "node:path";
 
 describe("workspace checkpoints", () => {
+	test("saves an edit of the same size made in the same second as the last commit", async () => {
+		const saved = await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const repo = yield* makeTestRepository(join(tempDir, "repo"));
+				// Git compares file times by the second here, so start early in one.
+				yield* Effect.sleep(1000 - (Date.now() % 1000));
+				yield* fs.writeFileString(join(repo, "README.md"), "old\n");
+				yield* runGit(repo, ["add", "README.md"]);
+				yield* fs.writeFileString(join(repo, "README.md"), "new\n");
+				// The checkpoint is taken later, when the copied index would look newer than the edit.
+				yield* Effect.sleep(1100);
+				const ref = checkpointRef("workspace-1", "session-1", "message-1");
+				yield* saveCheckpoint(repo, ref);
+				return yield* runGit(repo, ["show", `${ref}:README.md`]);
+			}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+		);
+		expect(saved.trim()).toBe("new");
+	});
+
 	test("saves the files, lists what changed since, and puts them back without touching git's own state", async () => {
 		const result = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

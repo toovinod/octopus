@@ -1,4 +1,7 @@
+import type { Project } from "@repo/contracts/Project";
 import { runGit } from "../git/runGit.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Effect } from "effect";
 
 // A branch holding a fork's code keeps that mark in the repository's own git config, which code in a
@@ -68,10 +71,15 @@ const countAsFork = (path: string) => (cause: unknown) =>
 // Whether a workspace holds a fork's code: stored when it was made, or seen now on its checked-out branch, as
 // after `gh pr checkout` in an in-place workspace. When git cannot tell, it counts as a fork's, so a fork's code
 // never gets the project's trust or hooks by accident.
-export const holdsForkCode = Effect.fn("holdsForkCode")(function* (workspace: {
-	readonly fromFork: boolean;
-	readonly path: string;
-}) {
+export const holdsForkCode = Effect.fn("holdsForkCode")(function* (
+	workspace: {
+		readonly fromFork: boolean;
+		readonly path: string;
+	},
+	projectKind: Project["kind"] = "git",
+) {
+	// Someone can still run git in a folder project, so its branch counts once a repository is there.
+	if (projectKind === "folder" && !existsSync(join(workspace.path, ".git"))) return false;
 	if (workspace.fromFork) return true;
 	const giveUp = countAsFork(workspace.path);
 	return yield* isForkCheckout(workspace.path).pipe(

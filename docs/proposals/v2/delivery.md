@@ -81,6 +81,13 @@ Current slice — project labels exercise the durable path over authenticated lo
 
 ### M05 — Revision-safe workspaces
 
+**Current slice local.** See the [design](../../superpowers/specs/2027-01-01-m05-safe-workspaces-design.md) and [what a review covers](../../internals/tasks.md#what-a-review-covers).
+Readers can get a snapshot of uncommitted work, folders open without Git, and integration is bound to the commits that were checked and reviewed.
+Real Git and SQLite tests cover a moved branch, conflicting children, a checkout and a merge killed midway, and outdated reviews.
+Live with Codex CLI 0.180.0 and Claude Code 2.1.358: snapshot reviews passed in both directions, both CLIs answered in a folder without Git, and Codex read-only mode denied a direct edit, a shell write and a write through a symbolic link.
+That last run first exposed a user setting, `approvals_reviewer = "auto_review"`, that let Codex approve its own edit. Octopus now overrides it.
+Still open: the "verify candidate" step (test the merged result before it reaches the branch), managed isolation for A23, secondary tool writes for A10, and native rollback.
+
 - [ ] After M02 extend orchestration/TaskWorktrees.ts, workspaces/WorkspaceLock.ts and git/GitService.ts. Add CheckoutClaims, ArtifactManifest and IntegrationPlan. Persist source hashes, checkpoints, ownership markers, conflicts, independent review verdicts and effect receipts.
 - RPC adds prepare, inspect, verify candidate and approved apply. Client identifies the actual checkout, stale reviews and dirty-file exclusions. Preserve existing file-only restore. Gate combined native rollback by capability.
 - Update projects/ProjectService.ts to open folders without Git. Add WorkspaceProof and SnapshotManifest. Persist source generation and enforcement evidence. Expose preview and stale-review status. Require A08–11 and A23 including managed isolation.

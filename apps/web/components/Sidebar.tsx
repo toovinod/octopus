@@ -174,7 +174,9 @@ const ProjectMenuItems = ({
 	readonly Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator;
 }) => (
 	<>
-		<Item onSelect={() => openDialog({ kind: "newWorkspace", projectId: project.id })}>New workspace…</Item>
+		{project.kind === "git" && (
+			<Item onSelect={() => openDialog({ kind: "newWorkspace", projectId: project.id })}>New workspace…</Item>
+		)}
 		{workspaces.map((w) => (
 			<Item key={w.id} onSelect={() => selectWorkspace(w.id)}>
 				Open {workspaceLabel(w)}

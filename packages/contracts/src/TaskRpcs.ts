@@ -39,6 +39,12 @@ export const TaskInput = Schema.Struct({
 	checkpoint: Schema.NullOr(Schema.Struct({ sessionId: Schema.String, messageId: Schema.String })),
 });
 export type TaskInput = typeof TaskInput.Type;
+// What a snapshot of uncommitted work left out. Only the first untracked paths are listed.
+export const SnapshotOmitted = Schema.Struct({
+	untracked: Schema.Array(Schema.String),
+	untrackedCount: Schema.Int,
+	submodules: Schema.Array(Schema.String),
+});
 export const Task = Schema.Struct({
 	...TaskInput.fields,
 	providerInstanceId: Schema.optionalKey(Schema.String),
@@ -47,6 +53,17 @@ export const Task = Schema.Struct({
 	conversation: Schema.optionalKey(Schema.Boolean),
 	effort: Schema.optionalKey(Schema.String),
 	sharedRead: Schema.optionalKey(Schema.Boolean),
+	// The commit this task's own checkout began from. A review covers exactly that commit.
+	startCommit: Schema.optionalKey(Schema.String),
+	// Set when a review of a fixed commit first completes. A later follow-up or retry never clears it.
+	reviewed: Schema.optionalKey(Schema.Boolean),
+	snapshot: Schema.optionalKey(
+		Schema.Struct({ commit: Schema.String, workspaceId: Schema.String, include: Schema.Array(Schema.String) }),
+	),
+	// Uncommitted work that this task's checkout lacks, as found when it was delegated.
+	notIncluded: Schema.optionalKey(
+		Schema.Union([SnapshotOmitted, Schema.Struct({ changed: Schema.Array(Schema.String), changedCount: Schema.Int })]),
+	),
 	worktreeOutcome: Schema.optionalKey(Schema.NullOr(Schema.Literals(["integrated", "archived"]))),
 	delegatedBySessionId: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),
@@ -120,6 +137,18 @@ export const TaskDelivery = Schema.Struct({
 	createdAt: Schema.String,
 });
 export type TaskDelivery = typeof TaskDelivery.Type;
+// What an integration would apply now, and whether its newest review covers it. No review leaves `review` null.
+export const TaskIntegration = Schema.Struct({
+	source: Schema.String,
+	target: Schema.String,
+	review: Schema.NullOr(Schema.Struct({ state: Schema.Literals(["current", "stale"]), commit: Schema.String })),
+});
+export type TaskIntegration = typeof TaskIntegration.Type;
+// Sent as the text of an integrate action. Integration is refused if either branch moved from `expected`.
+export const IntegrateOptions = Schema.Struct({
+	expected: Schema.optionalKey(Schema.Struct({ source: Schema.String, target: Schema.String })),
+	acceptStaleReview: Schema.optionalKey(Schema.Boolean),
+});
 export class TaskRpcs extends RpcGroup.make(
 	Rpc.make("createTask", { payload: TaskInput, success: Task, error: TaskError }),
 	Rpc.make("taskDiagnostics", {
@@ -137,6 +166,7 @@ export class TaskRpcs extends RpcGroup.make(
 		success: Schema.Void,
 		error: TaskError,
 	}),
+	Rpc.make("taskIntegration", { payload: { id: Schema.String }, success: TaskIntegration, error: TaskError }),
 	Rpc.make("taskOrigin", {
 		payload: { sessionId: Schema.String },
 		success: Schema.NullOr(Schema.Struct({ workspaceId: Schema.String, taskId: Schema.String, attempt: Schema.Int })),
@@ -163,6 +193,7 @@ export class TaskRpcs extends RpcGroup.make(
 				"conflicts",
 				"handoff",
 				"delegate",
+				"review",
 			]),
 			text: Schema.String,
 		},

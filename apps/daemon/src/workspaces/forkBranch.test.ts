@@ -158,6 +158,18 @@ describe("isForkCheckout with branch names and marks git reads its own way", () 
 });
 
 describe("holdsForkCode", () => {
+	test("checks a folder project that gained a repository outside Octopus", async () => {
+		const states = await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const before = yield* holdsForkCode({ fromFork: false, path: tempDir }, "folder");
+				yield* runGit(tempDir, ["init", "--initial-branch=feature"]);
+				yield* runGit(tempDir, ["config", "branch.feature.remote", "https://example.com/fork.git"]);
+				return [before, yield* holdsForkCode({ fromFork: false, path: tempDir }, "folder")];
+			}),
+		);
+		expect(states).toEqual([false, true]);
+	});
+
 	test("counts a folder git cannot read as a fork's", async () => {
 		const fork = await runInTempDir((tempDir) => holdsForkCode({ fromFork: false, path: join(tempDir, "missing") }));
 		expect(fork).toBe(true);
