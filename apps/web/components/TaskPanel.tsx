@@ -311,14 +311,13 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 										))}
 									</details>
 								)}
-								<RunHistory key={current.id} id={current.id} />
+								<RunHistory id={current.id} />
 								<Timeline
 									events={(feed?.events ?? []).filter((event) => event.taskId === current.id)}
 									attempt={current.attempt}
 								/>
 								<Controls
 									hasActiveChildren={activeParents.has(current.id)}
-									key={current.id}
 									task={current}
 									checkIntegration={async () => {
 										let value: TaskIntegration | null = null;
