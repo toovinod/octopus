@@ -185,6 +185,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (deliveries.some((d) => d.status === "dispatching" && d.kind === "launch"))
 				return yield* finish(task, "interrupted", "Unconfirmed dispatch. Inspect session before retrying.");
 			const claimed = deliveries.filter((d) => d.status === "dispatching");
+			let lostMessage = false;
 			if (claimed.length) {
 				// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
 				// Without it the provider may still have received it, so it is reported rather than sent again.
@@ -195,6 +196,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					const found = generation !== null && sent.some((text) => text.includes(`(delivery ${generation})`));
 					const ids = claimed.filter((d) => d.generation === generation).map((d) => d.id);
 					yield* store.mark(ids, found ? "sent" : "uncertain", ["dispatching"]);
+					if (!found) lostMessage ||= claimed.some((d) => d.generation === generation && d.kind === "message");
 				}
 				deliveries = yield* store.pendingFor(task.id, task.attempt);
 			}
@@ -263,6 +265,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			}
 			if (restarting && coordinator(task) && session.status !== "idle")
 				return yield* finish(task, "interrupted", "Lead interrupted. Review child outcomes before retrying.");
+			// The last completed turn ran before the follow-up, so its reply must not pass as the answer to it.
+			if (lostMessage)
+				return yield* finish(
+					task,
+					"interrupted",
+					"A follow-up may not have reached the session. Inspect it before retrying.",
+				);
 			let cursor: number | null = null;
 			let reply: string | undefined;
 			let last: { result: import("@repo/contracts/AgentEvent").TurnResult } | undefined;
@@ -1151,8 +1160,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					store.get(taskId).pipe(
 						Effect.andThen(store.inbox(taskId)),
 						Effect.map((rows) =>
-							rows.map(({ id, sender, completionId, status, generation, createdAt }) => ({
+							rows.map(({ id, kind, sender, completionId, status, generation, createdAt }) => ({
 								id,
+								kind: kind as TaskDelivery["kind"],
 								sender,
 								completionId,
 								status: status as TaskDelivery["status"],

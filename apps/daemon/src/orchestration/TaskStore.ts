@@ -267,7 +267,7 @@ export const makeTaskStore = Effect.gen(function* () {
 				.where(
 					and(
 						eq(taskEffect.taskId, taskId),
-						eq(taskEffect.kind, "result"),
+						inArray(taskEffect.kind, ["result", "message"]),
 						inArray(taskEffect.status, ["pending", "dispatching", "retained", "uncertain"]),
 					),
 				)

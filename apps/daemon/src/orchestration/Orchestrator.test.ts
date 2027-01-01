@@ -486,3 +486,54 @@ test(
 		),
 	30000,
 );
+
+test(
+	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const childId = yield* delegationHarness(
+					dir,
+					({ invoke }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const id = yield* delegate(invoke, "a");
+							yield* finishChild(id);
+							// The daemon stops after claiming the follow-up, before the worker's session records it.
+							const child = yield* store.get(id);
+							yield* store.save(child, { status: "running", result: "" }, "message", "", [
+								{
+									id: "lost-message",
+									taskId: id,
+									attempt: child.attempt,
+									kind: "message",
+									sender: child.parentId,
+									body: "Also check the tests",
+									status: "dispatching",
+									generation: "g-lost",
+									createdAt: child.updatedAt,
+								},
+							]);
+							return id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const tasks = yield* Orchestrator;
+						const child = yield* until(store.get(childId), (t) => t.status !== "running");
+						expect(child.status).toBe("interrupted");
+						expect(child.result).toContain("follow-up");
+						expect((yield* tasks.inbox(childId)).map((d) => [d.id, d.kind, d.status])).toEqual([
+							["lost-message", "message", "uncertain"],
+						]);
+						yield* tasks.resolveDelivery("lost-message", "dismiss");
+						expect(yield* tasks.inbox(childId)).toEqual([]);
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
+);
