@@ -21,7 +21,10 @@ export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 					if ((yield* sessions.registry.list(input)).revision !== registry.revision)
 						return yield* new RegistryError({ code: "RevisionConflict" });
 					return { registry, agents };
-				}),
+				}).pipe(
+					// Checking an account can itself record a new sign-in, so read once more before calling it a conflict.
+					Effect.retry({ times: 1, while: (error) => error.code === "RevisionConflict" }),
+				),
 			listAgents: () => sessions.listAgents.pipe(orInternalError("list agents")),
 			setAgentApiKey: ({ agent, apiKey }) =>
 				sessions.setApiKey(agent, apiKey).pipe(orInternalError("save the API key")),

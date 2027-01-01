@@ -360,7 +360,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Sessions made before modes existed have none stored and keep the agent's default.
 		const defaultMode = (agent: AgentKind) => adapters[agent].capabilities.modes[0] ?? "ask";
-		const toSession = (row: SessionRow) => new AgentSession({ ...row, mode: row.mode ?? defaultMode(row.agent) });
+		// Chats from before provider accounts have no instance. They belong to the built-in one for their billing.
+		const instanceOf = (row: Pick<SessionRow, "agent" | "authMode" | "providerInstanceId">) =>
+			row.providerInstanceId ?? profileId(row.agent, row.authMode);
+		const toSession = (row: SessionRow) =>
+			new AgentSession({ ...row, providerInstanceId: instanceOf(row), mode: row.mode ?? defaultMode(row.agent) });
 
 		const getRow = Effect.fn("SessionService.getRow")(function* (sessionId: string) {
 			const [row] = yield* database.query((db) => db.select().from(agentSession).where(eq(agentSession.id, sessionId)));
@@ -734,7 +738,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const presence = yield* readSetting(keySetting(agent));
 			if (presence === "no")
 				return yield* new AgentUnavailableError({ agent, availability: { status: "needsApiKey" } });
-			const slot = credentialSlot(agent, providerInstanceId ?? profileId(agent, authMode));
+			const slot = credentialSlot(agent, instanceOf({ agent, authMode, providerInstanceId }));
 			if (!slot)
 				return yield* new AgentUnavailableError({
 					agent,
@@ -867,7 +871,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			row: Pick<SessionRow, "agent" | "model" | "effort" | "providerInstanceId" | "authMode">,
 			runtimeAuth?: AgentAuth,
 		) {
-			const id = row.providerInstanceId ?? profileId(row.agent, row.authMode);
+			// Listing an API key's models needs the key itself. Starting the agent reads it and checks the selection then.
+			if (row.authMode === "apiKey" && !runtimeAuth) return;
+			const id = instanceOf(row);
 			const auth: AgentAuth = {
 				mode: "subscription",
 				...(named(id)
@@ -980,7 +986,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 
 				const created: Runtime = {
-					instanceKey: `${row.providerInstanceId ?? profileId(row.agent, row.authMode)}@${row.providerAuthEpoch ?? 0}`,
+					instanceKey: `${instanceOf(row)}@${row.providerAuthEpoch ?? 0}`,
 					priorConversation: history,
 					pendingResume: history ? { nativeSessionId: null } : undefined,
 					sessionId: row.id,
@@ -1496,10 +1502,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				const binding = yield* taskBinding(sessionId);
 				if (binding?.sharedRead && settings.mode !== "readOnly")
 					return yield* new ProviderChangeError({ message: "Shared readers require read-only access." });
-				if (
-					agent !== undefined &&
-					(agent !== row.agent || (instance !== undefined && instance !== row.providerInstanceId))
-				) {
+				if (agent !== undefined && (agent !== row.agent || (instance !== undefined && instance !== instanceOf(row)))) {
 					const current = runtimes.get(sessionId);
 					if (isBusy(row.status) || (current && (isBusy(current.status) || current.outstanding > 0))) {
 						return yield* new ProviderChangeError({

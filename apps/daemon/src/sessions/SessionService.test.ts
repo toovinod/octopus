@@ -2398,6 +2398,65 @@ describe("SessionService", () => {
 		);
 	});
 
+	test("changing the model of a chat from before provider accounts keeps its native session", async () => {
+		await runServiceTest((tempDir) =>
+			Effect.gen(function* () {
+				const sessions = yield* SessionService;
+				const session = yield* addSession(tempDir);
+				yield* (yield* LocalDatabase).query((db) =>
+					db
+						.update(agentSession)
+						.set({ nativeSessionId: "native", providerInstanceId: null, providerAuthEpoch: null })
+						.where(eq(agentSession.id, session.id)),
+				);
+				expect((yield* sessions.list(session.workspaceId))[0]?.providerInstanceId).toBe("codex:subscription");
+				yield* sessions.updateSettings(
+					session.id,
+					{ model: "replay", effort: "high", mode: session.mode },
+					"codex",
+					"codex",
+					"codex:subscription",
+				);
+				const [row] = yield* (yield* LocalDatabase).query((db) =>
+					db.select().from(agentSession).where(eq(agentSession.id, session.id)),
+				);
+				expect(row).toMatchObject({ nativeSessionId: "native", effort: "high" });
+			}),
+		);
+	});
+
+	test("API key chats do not need a CLI sign-in to start or change model", async () => {
+		const codex: AgentAdapter = {
+			...makeReplayAdapter(commandWithApproval),
+			listModels: (auth) =>
+				auth.mode === "apiKey"
+					? makeReplayAdapter(commandWithApproval).listModels(auth)
+					: Effect.fail(new AgentProtocolError({ message: "Not signed in", cause: null })),
+		};
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					yield* sessions.setApiKey("codex", Redacted.make("test-key"));
+					const workspace = yield* addWorkspace(tempDir);
+					const session = yield* sessions.create({
+						workspaceId: workspace.id,
+						agent: "codex",
+						model: "replay",
+						effort: null,
+						providerInstanceId: "codex:apiKey",
+					});
+					yield* sessions.updateSettings(session.id, { model: "replay", effort: "high", mode: session.mode });
+					yield* sessions.sendMessage(session.id, "hi", [], false);
+					yield* waitForStatus(session.id, "awaitingApproval");
+				}),
+			),
+		);
+	});
+
 	test("an agent that never answers its probe is reported, not waited on", async () => {
 		const claude: AgentAdapter = {
 			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),

@@ -49,7 +49,7 @@ If Octopus cannot tell whether a wake reached the provider, it says so instead o
 5. **Restart.**
    The wake message carries its generation ID.
    If the lead's history contains that user message, the claim becomes `delivered`.
-   Otherwise the claim becomes `uncertain`: shown in `task_status` and `taskInbox`, never resent automatically, and the lead is no longer failed for it.
+   Otherwise the claim becomes `uncertain`: shown in `task_status` and `taskInbox`, never resent automatically, and the lead is no longer failed for it while it has other work. With nothing else to do it is interrupted, so a turn from before the result does not pass as its answer.
    Verified in makeAgentSession: the user message is emitted just before the provider call but persisted asynchronously, so its absence after a crash cannot prove the provider never received it.
 6. **Provider switch.**
    Verified in SessionService: switching an ordinary chat's provider keeps the Octopus session ID, and task sessions reject in-place switches.
