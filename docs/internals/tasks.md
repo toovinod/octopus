@@ -23,6 +23,8 @@ A lead's `task_cancel` stops the whole delegated subtree, including queued and s
 
 `task_retry` requires a `taskId` and a fresh `requestId`. Optional `text` gives instructions for the new attempt. The reply lists the lead's helpers that failed solely because of this task in `failedDependents`. Retry those separately. Reusing the same request and payload returns the original reply.
 
+A lead in plan or read-only mode cannot retry, message or redirect an implementation helper, because that would authorize edits. It can still stop one.
+
 ### Snapshots of uncommitted work
 
 `delegate_task` with `isolation: "snapshot"` gives a `research` or `review` child its own checkout of the lead's uncommitted work.

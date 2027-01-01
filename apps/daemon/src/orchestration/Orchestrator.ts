@@ -1467,13 +1467,20 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (!child) return yield* rejectTask("Unknown child.");
 							if (name === "task_cancel")
 								return yield* control(child.id, "cancel", "", lead.sessionId, input.requestId ? command : undefined);
+							// The same limit as for starting a writer, since a chat can enter plan mode after it delegated one.
+							if (
+								(name === "task_retry" || name === "task_message" || name === "task_redirect") &&
+								child.role !== "research" &&
+								child.role !== "review"
+							) {
+								const session = yield* sessions.findSession(
+									lead.executionWorkspaceId ?? lead.workspaceId,
+									lead.sessionId,
+								);
+								if (session?.mode === "readOnly" || session?.mode === "plan")
+									return yield* rejectTask("Read-only sessions cannot authorize edits.");
+							}
 							if (name === "task_retry") {
-								// The same limit as for starting a writer, since a chat can enter plan mode after it delegated one.
-								if (!("attempt" in caller) && child.role !== "research" && child.role !== "review") {
-									const session = yield* sessions.findSession(caller.workspaceId, caller.id);
-									if (session?.mode === "readOnly" || session?.mode === "plan")
-										return yield* rejectTask("Read-only sessions cannot authorize edits.");
-								}
 								const failedDependents = rows
 									.filter((row) => row.status === "failed" && row.failedDependencyId === child.id)
 									.map((row) => row.id);

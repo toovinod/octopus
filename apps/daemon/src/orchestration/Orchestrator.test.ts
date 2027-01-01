@@ -1559,7 +1559,7 @@ test("a redirect the agent refuses is asked once, then gets its own turn", () =>
 	);
 }, 30000);
 
-test("a redirect the task never took is reported, and a chat in plan mode cannot retry a writer", () => {
+test("a redirect the task never took is reported, and a chat in plan mode cannot direct a writer", () => {
 	const helper = steerableHelper(() => Effect.succeed(false));
 	return runInTempDir((dir) =>
 		delegationHarness(
@@ -1579,8 +1579,18 @@ test("a redirect the task never took is reported, and a chat in plan mode cannot
 					const setMode = (mode: "plan" | "ask") =>
 						database.query((db) => db.update(agentSession).set({ mode }).where(eq(agentSession.id, lead)));
 					yield* setMode("plan");
-					const refused = yield* callTask(invoke, "task_retry", { taskId, requestId: "planning" });
-					expect(refused.text).toContain("Read-only sessions cannot authorize edits");
+					const cannotEdit = "Read-only sessions cannot authorize edits";
+					const text = "Edit it";
+					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "planning" })).text).toContain(cannotEdit);
+					// A message to a finished writer would start it again, and a redirect would steer a working one.
+					for (const [name, status] of [
+						["task_message", "completed"],
+						["task_redirect", "running"],
+					] as const) {
+						yield* store.save(yield* store.get(taskId), { status });
+						expect((yield* callTask(invoke, name, { taskId, requestId: name, text })).text).toContain(cannotEdit);
+						yield* store.save(yield* store.get(taskId), { status: "cancelled" });
+					}
 					yield* setMode("ask");
 					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "asking" })).success).toBe(true);
 					expect(yield* sessions.findSession((yield* store.get(taskId)).workspaceId, lead)).toMatchObject({
