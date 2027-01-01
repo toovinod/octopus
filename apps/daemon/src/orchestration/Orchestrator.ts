@@ -51,6 +51,16 @@ const coordinator = (t: Task) =>
 	!!t.team || (!t.delegatedBySessionId && !t.parentId && t.role !== "review" && t.role !== "research");
 const terminal = (task: Task) => ["completed", "failed", "cancelled", "interrupted"].includes(task.status);
 const note = (task: Task, text: string) => [...task.messages, text.slice(0, 8000)].slice(-24);
+// Bounds one wake or one read, so a burst of large results cannot flood the lead's context.
+const DELIVERY_BYTES = 16384;
+const resultBody = (task: Task) =>
+	JSON.stringify({
+		child: task.id,
+		role: task.role,
+		status: task.status,
+		attempt: task.attempt,
+		result: task.result.slice(-7000),
+	});
 const publicError = (error: unknown) =>
 	error instanceof TaskError || error instanceof TaskWorktreeError
 		? error
@@ -123,13 +133,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		) {
 			const updatedAt = yield* nowIso;
 			const parent = task.parentId ? yield* store.get(task.parentId) : undefined;
-			const body = JSON.stringify({
-				child: task.id,
-				role: task.role,
-				status,
-				attempt: task.attempt,
-				result: result.slice(-7000),
-			});
+			const body = resultBody({ ...task, status, result });
 			// Every lead-delegated result is kept. Only a live lead that still owns the child is woken for it.
 			const deliver = parent && !terminal(parent) && parent.sessionId && task.delegatedBySessionId === parent.sessionId;
 			yield* store.commit(
@@ -185,7 +189,6 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (deliveries.some((d) => d.status === "dispatching" && d.kind === "launch"))
 				return yield* finish(task, "interrupted", "Unconfirmed dispatch. Inspect session before retrying.");
 			const claimed = deliveries.filter((d) => d.status === "dispatching");
-			let lostMessage = false;
 			if (claimed.length) {
 				// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
 				// Without it the provider may still have received it, so it is reported rather than sent again.
@@ -194,22 +197,38 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				);
 				for (const generation of new Set(claimed.map((d) => d.generation))) {
 					const found = generation !== null && sent.some((text) => text.includes(`(delivery ${generation})`));
-					const ids = claimed.filter((d) => d.generation === generation).map((d) => d.id);
-					yield* store.mark(ids, found ? "sent" : "uncertain", ["dispatching"]);
-					if (!found) lostMessage ||= claimed.some((d) => d.generation === generation && d.kind === "message");
+					const rows = claimed.filter((d) => d.generation === generation);
+					// The last completed turn ran before a lost follow-up, so its reply must not pass as the answer to it.
+					// Finishing also marks the follow-up uncertain, in one commit, so a second stop cannot separate the two.
+					if (
+						!found &&
+						rows.some((d) => d.kind === "message") &&
+						!deliveries.some((d) => d.status === "pending") &&
+						!(coordinator(task) && (yield* owned(task)).some((row) => !terminal(row) && row.status !== "blocked"))
+					)
+						return yield* finish(
+							task,
+							"interrupted",
+							"A follow-up may not have reached the session. Inspect it before retrying.",
+						);
+					yield* store.mark(
+						rows.map((d) => d.id),
+						found ? "sent" : "uncertain",
+						["dispatching"],
+					);
 				}
 				deliveries = yield* store.pendingFor(task.id, task.attempt);
 			}
 			if (session.status === "idle") {
 				if (restarting && coordinator(task) && !task.conversation)
 					yield* tools.register(session.id, (name, args) => invoke(task, name, args));
-				// One wake per generation, bounded so a burst of large results cannot flood the lead's next turn.
+				// One bounded wake per generation.
 				const pending: typeof deliveries = [];
 				let size = 0;
 				for (const d of deliveries) {
 					if (d.kind === "launch" || d.status !== "pending") continue;
-					size += d.body.length;
-					if (pending.length && size > 16384) break;
+					size += Buffer.byteLength(d.body);
+					if (pending.length && size > DELIVERY_BYTES) break;
 					pending.push(d);
 				}
 				if (pending.length) {
@@ -265,13 +284,6 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			}
 			if (restarting && coordinator(task) && session.status !== "idle")
 				return yield* finish(task, "interrupted", "Lead interrupted. Review child outcomes before retrying.");
-			// The last completed turn ran before the follow-up, so its reply must not pass as the answer to it.
-			if (lostMessage)
-				return yield* finish(
-					task,
-					"interrupted",
-					"A follow-up may not have reached the session. Inspect it before retrying.",
-				);
 			let cursor: number | null = null;
 			let reply: string | undefined;
 			let last: { result: import("@repo/contracts/AgentEvent").TurnResult } | undefined;
@@ -1091,13 +1103,33 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (name === "task_wait" && child.status === "awaitingApproval")
 								return JSON.stringify({ ...summary(child), needsInput: true });
 							if (name === "task_wait" && !terminal(child) && (yield* Clock.currentTimeMillis) < until) return null;
-							const undelivered = (yield* store.inbox(lead.id)).filter((d) => d.sender === child.id);
+							const undelivered = yield* store.undelivered(lead.id, child.id);
 							if ((name === "task_result" || name === "task_wait") && terminal(child)) {
 								// Consumes this child's unclaimed results, including ones kept while the lead was stopped.
 								// An unfinished child's earlier results stay for automatic delivery.
-								const ids = undelivered.map((d) => d.id);
-								if (ids.length) yield* store.mark(ids, "observed", ["pending", "retained"]);
-								return JSON.stringify({ ...summary(child), result: child.result.slice(-12000) });
+								const unread = undelivered.filter((d) => d.status === "pending" || d.status === "retained");
+								// A follow-up replaces the child's answer, so answers from before it are returned here too.
+								const latest = resultBody(child);
+								const earlier: typeof unread = [];
+								let size = 0;
+								for (const d of unread.filter((d) => d.body !== latest)) {
+									size += Buffer.byteLength(d.body);
+									if (earlier.length && size > DELIVERY_BYTES) break;
+									earlier.push(d);
+								}
+								const read = unread.filter((d) => d.body === latest || earlier.includes(d));
+								if (read.length)
+									yield* store.mark(
+										read.map((d) => d.id),
+										"observed",
+										["pending", "retained"],
+									);
+								return JSON.stringify({
+									...summary(child),
+									result: child.result.slice(-12000),
+									...(earlier.length ? { earlierResults: earlier.map((d) => d.body) } : {}),
+									...(read.length < unread.length ? { unreadResults: unread.length - read.length } : {}),
+								});
 							}
 							const uncertainDeliveries = undelivered.filter((d) => d.status === "uncertain").length;
 							return JSON.stringify(uncertainDeliveries ? { ...summary(child), uncertainDeliveries } : summary(child));

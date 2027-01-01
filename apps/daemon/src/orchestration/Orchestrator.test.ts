@@ -488,6 +488,48 @@ test(
 );
 
 test(
+	"reading a child returns its earlier unread answers and keeps what does not fit",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const child = yield* delegate(invoke, "a");
+					yield* finishChild(child);
+					const lead = yield* leadTask(workspaceId);
+					// Answers from before a follow-up, which the lead has not read.
+					yield* store.save(
+						lead,
+						{},
+						"updated",
+						"",
+						["first", "second", "third"].map((id) => ({
+							id,
+							taskId: lead.id,
+							attempt: lead.attempt,
+							kind: "result",
+							sender: child,
+							body: id + "x".repeat(7000),
+							status: "pending",
+							completionId: id,
+							createdAt: `2026-01-01T00:00:0${["first", "second", "third"].indexOf(id)}.000Z`,
+						})),
+					);
+					const read = JSON.parse((yield* callTask(invoke, "task_result", { taskId: child })).text);
+					expect(read.status).toBe("completed");
+					expect(read.earlierResults.map((body: string) => body.replace(/x+$/, ""))).toEqual(["first", "second"]);
+					expect(read.unreadResults).toBe(1);
+					expect((yield* store.inbox(lead.id)).map((d) => d.id)).toEqual(["third"]);
+					const again = JSON.parse((yield* callTask(invoke, "task_result", { taskId: child })).text);
+					expect(again.earlierResults).toHaveLength(1);
+					expect(yield* store.inbox(lead.id)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
 	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
 	() =>
 		runInTempDir((dir) =>

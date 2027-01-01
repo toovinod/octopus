@@ -138,7 +138,7 @@ const inboxFixture = (dir: string) =>
 		return { store, running, result };
 	});
 
-test("terminal lead retains pending results and marks claimed ones uncertain", () =>
+test("a terminal task retains pending results and marks claimed wakes uncertain", () =>
 	runServiceTest((dir) =>
 		Effect.gen(function* () {
 			const { store, running, result } = yield* inboxFixture(dir);
@@ -146,13 +146,21 @@ test("terminal lead retains pending results and marks claimed ones uncertain", (
 				result("waiting", "pending"),
 				{ ...result("claimed", "dispatching"), generation: "g1" },
 				{ ...result("note", "pending", null), kind: "message" },
+				{ ...result("sending", "dispatching", null), kind: "message", generation: "g2" },
+				{ ...result("start", "dispatching", null), kind: "launch" },
 			]);
 			yield* store.save(yield* store.get(running.id), { status: "cancelled" });
 			const statuses = Object.fromEntries(
 				(yield* store.diagnostics(running.id, null)).dispatches.map((d) => [`${d.kind}:${d.status}`, d.count]),
 			);
-			expect(statuses).toEqual({ "result:retained": 1, "result:uncertain": 1, "message:closed": 1 });
-			expect((yield* store.inbox(running.id)).map((row) => row.id).sort()).toEqual(["claimed", "waiting"]);
+			expect(statuses).toEqual({
+				"result:retained": 1,
+				"result:uncertain": 1,
+				"message:closed": 1,
+				"message:uncertain": 1,
+				"launch:closed": 1,
+			});
+			expect((yield* store.inbox(running.id)).map((row) => row.id).sort()).toEqual(["claimed", "sending", "waiting"]);
 		}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 	));
 
