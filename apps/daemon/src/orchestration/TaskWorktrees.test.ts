@@ -4,7 +4,7 @@ import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
-import { Effect, FileSystem, Layer } from "effect";
+import { Effect, Fiber, FileSystem, Layer } from "effect";
 import { TaskWorktrees } from "./TaskWorktrees.ts";
 import { SecureRandom } from "effect/crypto";
 import { dirname, join } from "node:path";
@@ -252,5 +252,39 @@ test("a final merge cut off midway keeps the branch where it was and says what t
 			expect(refused.message).toContain("Commit or stash");
 			expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(before);
 			expect(yield* runGit(child.path, ["status", "--porcelain"])).toBe("");
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("many checkouts start together, and a slow repository does not hold up another project", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, fs } = yield* fixture(dir);
+			const projects = yield* ProjectService;
+			const other = yield* projects.add(yield* makeTestRepository(join(dir, "other")));
+			yield* projects.setTrust(other.id, true);
+			const elsewhere = yield* workspaces.create({ kind: "inPlace", projectId: other.id });
+			yield* addSlowFile(target.path);
+			// Every checkout of this project waits here until the gate opens.
+			const gate = join(dir, "gate");
+			yield* runGit(target.path, [
+				"config",
+				"filter.slow.smudge",
+				`sh -c 'while [ ! -e "${gate}" ]; do sleep 0.02; done; cat'`,
+			]);
+			const burst = yield* Effect.all(
+				[
+					...Array.from({ length: 12 }, (_, i) => tasks.prepare(target.id, `job ${i}`, null)),
+					// A workspace the user makes meanwhile.
+					workspaces
+						.create({ kind: "worktree", projectId: target.projectId, name: "mine" })
+						.pipe(Effect.map((row) => row.id)),
+				],
+				{ concurrency: "unbounded" },
+			).pipe(Effect.forkChild);
+			yield* tasks.prepare(elsewhere.id, "lone", null).pipe(Effect.timeout("3 seconds"));
+			yield* fs.writeFileString(gate, "");
+			const ids = yield* Fiber.join(burst);
+			expect(new Set(ids).size).toBe(13);
+			for (const id of ids) expect(yield* runGit((yield* workspaces.get(id)).path, ["status", "--porcelain"])).toBe("");
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));

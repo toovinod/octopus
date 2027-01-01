@@ -3,6 +3,7 @@ import {
 	IntegrateOptions,
 	TaskRole,
 	TaskError,
+	waitingFor,
 	type Task,
 	type TaskInput,
 	type TaskDelivery,
@@ -1222,7 +1223,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								yield* notify;
 								return delegated(child);
 							}
+							const reason = (t: Task) => {
+								const waiting = waitingFor(t, [...rows, current]);
+								return waiting
+									? { waitingFor: { reason: waiting.kind, taskIds: waiting.tasks.map((other) => other.id) } }
+									: {};
+							};
 							const summary = (t: Task) => ({
+								...reason(t),
 								taskId: t.id,
 								status: t.status,
 								role: t.role,

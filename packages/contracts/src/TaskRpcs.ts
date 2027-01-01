@@ -87,6 +87,24 @@ export const Task = Schema.Struct({
 	updatedAt: Schema.String,
 });
 export type Task = typeof Task.Type;
+// Why a queued task has not started: unfinished dependencies, or else the task that is using its checkout.
+export const waitingFor = (
+	task: Task,
+	tasks: readonly Task[],
+): { readonly kind: "tasks" | "workspace"; readonly tasks: readonly Task[] } | null => {
+	if (task.status !== "queued") return null;
+	const unfinished = tasks.filter((other) => task.dependsOn.includes(other.id) && other.status !== "completed");
+	if (unfinished.length) return { kind: "tasks", tasks: unfinished };
+	const checkout = (row: Task) => row.executionWorkspaceId ?? (row.isolated ? null : row.workspaceId);
+	const workspaceId = task.sharedRead ? null : checkout(task);
+	const holder = tasks.find(
+		(other) =>
+			workspaceId !== null &&
+			checkout(other) === workspaceId &&
+			["starting", "running", "awaitingApproval"].includes(other.status),
+	);
+	return holder ? { kind: "workspace", tasks: [holder] } : null;
+};
 export class TaskError extends Schema.TaggedError<TaskError>()("TaskError", { message: Schema.String }) {}
 export const TaskEvent = Schema.Struct({
 	id: Schema.String,

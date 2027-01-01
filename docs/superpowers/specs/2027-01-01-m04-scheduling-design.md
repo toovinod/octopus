@@ -49,8 +49,9 @@ The daemon computes one reason when a task is read and never stores it: waiting 
 
 ### Waits that cannot end
 
-Creating such a task is refused, with a message that names the task it would wait for.
-Reproduce each case first. If one cannot happen, leave it out.
+Neither case can happen, so nothing is refused.
+A lead waits only for children it delegated itself, and those cannot name the lead as a dependency or share its checkout as writers.
+A test creates both of the user's cases under a running lead and sees each one start.
 
 ### Fairness
 

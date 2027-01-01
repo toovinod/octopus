@@ -2,6 +2,7 @@ import { addBranchWorktree, refExists, resolveBranchRef } from "./createWorktree
 import { WorktreeCreateError, WorktreeRemoveError } from "@repo/contracts/Workspace";
 import { KeepThroughShutdown } from "../processes/ProcessRegistry.ts";
 import { Array as Arr, Effect, FileSystem } from "effect";
+import { runWorktreeGit } from "./runWorktreeGit.ts";
 import { runGit } from "../git/runGit.ts";
 import { join } from "node:path";
 
@@ -78,7 +79,7 @@ export const addArchivedWorktree = Effect.fn("addArchivedWorktree")(function* (o
 		yield* addBranchWorktree({ repositoryPath, worktreePath, branch });
 		return false;
 	}
-	yield* runGit(repositoryPath, ["worktree", "add", "--detach", worktreePath, kept]).pipe(
+	yield* runWorktreeGit(repositoryPath, ["worktree", "add", "--detach", worktreePath, kept]).pipe(
 		Effect.catchTag("GitCommandError", (cause) =>
 			Effect.logError("git worktree add failed", cause).pipe(
 				Effect.andThen(Effect.fail(new WorktreeCreateError({ branch }))),
@@ -94,7 +95,7 @@ export const dropArchiveHeadBranch = Effect.fn("dropArchiveHeadBranch")(function
 	repositoryPath: string,
 	workspaceId: string,
 ) {
-	yield* runGit(repositoryPath, ["branch", "-D", archiveHeadBranch(workspaceId)]);
+	yield* runWorktreeGit(repositoryPath, ["branch", "-D", archiveHeadBranch(workspaceId)]);
 });
 
 const keepDetachedCommits = Effect.fn("keepDetachedCommits")(function* (worktreePath: string, workspaceId: string) {
@@ -164,7 +165,7 @@ export const removeWorktree = Effect.fn("removeWorktree")(
 		}
 		// Forced, since git refuses any worktree with submodules otherwise. The caller has already checked for
 		// unsaved work, or stashed it. A locked worktree still refuses.
-		yield* runGit(repositoryPath, ["worktree", "remove", "--force", worktreePath]).pipe(
+		yield* runWorktreeGit(repositoryPath, ["worktree", "remove", "--force", worktreePath]).pipe(
 			// On any failure, not just git's refusal: the workspace stays active, so its changes go back into its folder.
 			Effect.onError(() =>
 				stashChanges
@@ -250,9 +251,9 @@ export const discardWorktree = Effect.fn("discardWorktree")(
 		readonly branch: string | null;
 	}) {
 		const { repositoryPath, worktreePath, branch } = options;
-		yield* runGit(repositoryPath, ["worktree", "remove", "--force", worktreePath]);
+		yield* runWorktreeGit(repositoryPath, ["worktree", "remove", "--force", worktreePath]);
 		if (branch !== null) {
-			yield* runGit(repositoryPath, ["branch", "-D", branch]);
+			yield* runWorktreeGit(repositoryPath, ["branch", "-D", branch]);
 		}
 		yield* Effect.logWarning("Removed the worktree of a workspace that could not be saved").pipe(
 			Effect.annotateLogs({ worktreePath, branch }),
