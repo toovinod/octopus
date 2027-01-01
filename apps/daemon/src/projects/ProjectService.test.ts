@@ -62,6 +62,22 @@ describe("ProjectService", () => {
 		);
 		expect(result).toEqual(["main", "", "", "untouched", "?? notes.txt"]);
 	});
+	test("initializing a folder whose parent became a repository adds no second project", () =>
+		runServiceTest((dir) =>
+			Effect.gen(function* () {
+				const projects = yield* ProjectService;
+				const fs = yield* FileSystem.FileSystem;
+				const parent = yield* makeTestRepository(join(dir, "parent"));
+				const hidden = join(parent, ".git");
+				yield* fs.rename(hidden, join(dir, "later"));
+				yield* fs.makeDirectory(join(parent, "sub"));
+				yield* projects.add(join(parent, "sub"), false, true);
+				yield* fs.rename(join(dir, "later"), hidden);
+				expect(yield* Effect.isFailure(projects.add(join(parent, "sub"), true))).toBe(true);
+				expect((yield* projects.list).map((row) => row.kind)).toEqual(["folder"]);
+			}),
+		));
+
 	test("refuses to initialize over an existing Git marker", async () => {
 		const result = await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

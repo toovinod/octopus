@@ -40,6 +40,19 @@ It describes the moment of delegation. If Git cannot list those changes, the chi
 
 The default [turn lifecycle](../../apps/daemon/src/agents/makeAgentSession.ts) has no idle cutoff. A caller may provide an explicit watchdog policy. A wait RPC timeout ends only the wait.
 
+### What a review covers
+
+A review covers one commit, recorded as `startCommit` when the reviewer's checkout is ready.
+Once the review completes, `reviewed` stays set, so a follow-up or a retry cannot hide it.
+
+- `task_status`, `task_result` and `task_wait` add `coverage` for a completed review. It is computed when read and never stored.
+- `current` means the source branch is still at that commit and clean. For a snapshot review it means capturing the same paths again gives the same files.
+- `stale` means the work changed or could not be read. `live` means a shared reader saw files that other work could change.
+- A branch made to resolve conflicts, or to continue reviewed work, carries the source's reviews, which its new commits make stale.
+- `controlTask` with `integrate` refuses work whose reviews are all stale unless `acceptStaleReview` is sent with the `expected` commits. It refuses when either branch moved from `expected`. Work nobody reviewed integrates without a review.
+- `controlTask` with `review` repeats the newest review at the branch's current commit.
+- A project's setup script runs in the reviewer's checkout too. Coverage does not notice tracked files that setup changed there.
+
 ## Trace a change through a reviewer
 
 1. The first delegation creates a conversation root lazily. TaskStore records the child before the scheduler checks dependencies, cancellation and workspace ownership. No team setup or worker count is required.

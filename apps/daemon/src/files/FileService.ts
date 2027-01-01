@@ -50,8 +50,8 @@ const walkFolder = Effect.fn("walkFolder")(function* (root: string) {
 		);
 		for (const entry of entries) {
 			const path = join(directory, entry.name);
+			if ((entry.isDirectory() ? directories : paths).length === FOLDER_FILE_LIMIT) return { paths, truncated: true };
 			if (entry.isDirectory()) directories.push(path);
-			else if (paths.length === FOLDER_FILE_LIMIT) return { paths, truncated: true };
 			else paths.push(path);
 		}
 	}
@@ -96,8 +96,9 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 				current: { path: root },
 				projectKind,
 			} = yield* workspaces.getWithProjectKind(workspaceId);
-			const directory = path.replace(/^\/+|\/+$/g, "");
-			if (leavesRoot(normalize(directory))) {
+			const trimmed = normalize(path.replace(/^\/+|\/+$/g, ""));
+			const directory = trimmed === "." ? "" : trimmed;
+			if (leavesRoot(directory)) {
 				return [];
 			}
 			if (projectKind === "folder") {

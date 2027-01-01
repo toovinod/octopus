@@ -31,8 +31,10 @@ const savedSnapshot = Effect.fn("savedSnapshot")(function* (worktree: string, re
 	return { commit, omitted: omitted.value };
 });
 
-const untrackedFiles = (worktree: string, env: Record<string, string>) =>
-	runGit(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], env).pipe(Effect.map(splitNul));
+const untrackedFiles = (worktree: string, env: Record<string, string>, paths: readonly string[] = []) =>
+	runGit(worktree, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths], env).pipe(
+		Effect.map(splitNul),
+	);
 
 // The named paths Git does not track yet. Git's own list decides, as it holds no ignored file, no folder and
 // nothing behind a symbolic link or inside a nested repository.
@@ -47,7 +49,7 @@ const pathsToAdd = Effect.fn("pathsToAdd")(function* (
 	for (const [index, path] of paths.entries())
 		if (path === "" || path === ".." || path.startsWith("../"))
 			return yield* refused(`Cannot include ${JSON.stringify(include[index])}: it is outside the workspace.`);
-	const untracked = new Set(yield* untrackedFiles(worktree, env));
+	const untracked = new Set(yield* untrackedFiles(worktree, env, literal));
 	const tracked = new Set(
 		splitNul(yield* runGit(worktree, ["ls-files", "--stage", "-z", "--", ...literal], env))
 			.filter((entry) => !entry.startsWith("160000 "))

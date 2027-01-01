@@ -595,7 +595,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		const withCoverage = Effect.fnUntraced(function* (id: string, reply: string) {
 			// A conversation with no tasks yet answers without checking the ID.
 			const review = yield* store.get(id).pipe(Effect.catchTag("TaskError", () => Effect.succeed(null)));
-			if (!review || review.role !== "review" || review.status !== "completed") return reply;
+			if (review?.role !== "review" || review.status !== "completed") return reply;
 			const source = review.sourceTaskId ? yield* store.get(review.sourceTaskId) : undefined;
 			const fixed = review.snapshot
 				? trees.unchangedSince(review.snapshot.workspaceId, review.snapshot.commit, review.snapshot.include)
@@ -848,7 +848,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					return next.id;
 				}
 				case "resolve": {
-					if (task.status !== "completed" || !task.executionWorkspaceId || !task.isolated || task.checkpoint)
+					if (
+						task.status !== "completed" ||
+						!task.executionWorkspaceId ||
+						!task.isolated ||
+						task.checkpoint ||
+						task.snapshot
+					)
 						return yield* rejectTask("Choose a completed isolated task.");
 					const target = yield* trees.resolutionBase(task.executionWorkspaceId, task.workspaceId);
 					const next = yield* store.create({

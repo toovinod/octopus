@@ -77,6 +77,16 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 			const [existing] = yield* database.query((db) =>
 				db.select().from(project).where(eq(project.path, repositoryPath)),
 			);
+			if (initialize && !withoutGit && existing?.kind !== "folder") {
+				// A parent that became a repository since would be added beside this folder's project, which would stay as it was.
+				const folder = yield* fs.realPath(path).pipe(Effect.mapError(() => new ProjectFolderNotFoundError({ path })));
+				if (folder !== repositoryPath) {
+					const added = yield* database.query((db) =>
+						db.$count(project, and(eq(project.path, folder), eq(project.kind, "folder"))),
+					);
+					if (added > 0) return yield* new ProjectAlreadyAddedError({ path: folder });
+				}
+			}
 			if (existing?.kind === "folder" && initialize && !withoutGit && repository !== null) {
 				const defaultBranch = yield* detectDefaultBranch(repository);
 				const branch = (yield* runGit(repository, ["branch", "--show-current"])) || "HEAD";

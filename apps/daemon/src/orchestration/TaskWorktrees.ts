@@ -27,10 +27,11 @@ type Approval = {
 const refused = (message: string) => new TaskWorktreeError({ message });
 
 const clean = Effect.fn("clean")(function* (path: string) {
-	if (yield* runGit(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]))
+	const status = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+	if (yield* runGit(path, ["--no-optional-locks", ...status]))
 		return yield* refused("Commit or stash all workspace changes before continuing.");
 	const fs = yield* FileSystem.FileSystem;
-	for (const marker of [
+	const markers = [
 		"MERGE_HEAD",
 		"CHERRY_PICK_HEAD",
 		"REVERT_HEAD",
@@ -38,8 +39,9 @@ const clean = Effect.fn("clean")(function* (path: string) {
 		"rebase-apply",
 		"sequencer",
 		"BISECT_START",
-	]) {
-		if (yield* fs.exists(resolve(path, yield* runGit(path, ["rev-parse", "--git-path", marker]))))
+	].flatMap((marker) => ["--git-path", marker]);
+	for (const marker of (yield* runGit(path, ["rev-parse", ...markers])).split("\n")) {
+		if (yield* fs.exists(resolve(path, marker)))
 			return yield* refused("Finish the active Git operation before continuing.");
 	}
 });
@@ -211,7 +213,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			return yield* runGit(workspace.path, ["rev-parse", "--verify", ownerRef(workspace.branch)]);
 		}, Effect.provide(services));
 		const revisions = Effect.fn("TaskWorktrees.revisions")(function* (sourceId: string, targetId: string) {
-			const { source, target } = yield* pair(sourceId, targetId);
+			const [source, target] = yield* Effect.all([inspect(sourceId), inspect(targetId)], { concurrency: 2 });
 			const isClean = yield* clean(source.path).pipe(
 				Effect.as(true),
 				Effect.catchTag("TaskWorktreeError", () => Effect.succeed(false)),

@@ -43,6 +43,28 @@ const foundJson = JSON.stringify({
 });
 
 describe("GitService diff", () => {
+	test("a folder that just became a repository shows its files as new", () =>
+		runServiceTest((dir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const projects = yield* ProjectService;
+				const path = join(dir, "notes");
+				yield* fs.makeDirectory(path);
+				yield* fs.writeFileString(join(path, "a.txt"), "a\n");
+				const project = yield* projects.add(path, false, true);
+				const workspace = yield* (yield* WorkspaceService).create({ kind: "inPlace", projectId: project.id });
+				yield* projects.add(path, true);
+				const git = yield* GitService;
+				yield* fs.writeFileString(join(path, "b.txt"), "b\n");
+				yield* runGit(path, ["add", "b.txt"]);
+				const { files } = yield* git.getWorkspaceDiff(workspace.id);
+				expect(files.map((file) => [file.path, file.status]).sort()).toEqual([
+					["a.txt", "untracked"],
+					["b.txt", "added"],
+				]);
+			}),
+		));
+
 	test("folder project rejects Git actions before running Git or gh", async () => {
 		await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

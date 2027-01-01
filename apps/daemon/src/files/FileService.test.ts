@@ -86,6 +86,9 @@ describe("FileService", () => {
 				yield* fs.symlink(join(path, "src/notes.txt"), join(path, "link"));
 				expect(yield* files.listDirectory(id, "")).toEqual([{ kind: "directory", name: "src", path: "src" }]);
 				expect(yield* files.listDirectory(id, "alias")).toEqual([]);
+				expect(yield* files.listDirectory(id, "src//.")).toEqual([
+					{ kind: "file", name: "notes.txt", path: "src/notes.txt" },
+				]);
 				expect(yield* files.searchFiles(id, "")).toEqual(["src/notes.txt"]);
 				expect(yield* files.readFile(id, "src/notes.txt")).toMatchObject({ text: "hello" });
 

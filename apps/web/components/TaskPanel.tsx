@@ -578,7 +578,13 @@ function Controls({
 	const [mode, setMode] = useState<Action | null>(null);
 	const [draft, setDraft] = useState("");
 	const [checked, setChecked] = useState<TaskIntegration | null>(null);
-	const stale = mode === "integrate" && checked?.review?.state === "stale" ? checked.review : null;
+	// The commits the last "Check conflicts" looked at. Integration is refused if either branch moved since.
+	const [planned, setPlanned] = useState<TaskIntegration | null>(null);
+	// At the same commit the review is outdated only by uncommitted changes, which integration refuses by itself.
+	const stale =
+		mode === "integrate" && checked?.review?.state === "stale" && checked.review.commit !== checked.source
+			? checked.review
+			: null;
 	const active = isActive(task);
 	async function openIntegrate() {
 		if (mode === "integrate") return setMode(null);
@@ -586,6 +592,12 @@ function Controls({
 		if (!value) return;
 		setChecked(value);
 		setMode("integrate");
+	}
+	async function checkConflicts() {
+		const value = canIntegrate(task) ? await checkIntegration() : null;
+		if (canIntegrate(task) && !value) return;
+		setPlanned(value);
+		await control("conflicts");
 	}
 	function toggle(action: Action) {
 		setMode(mode === action ? null : action);
@@ -623,15 +635,15 @@ function Controls({
 				)}
 				{task.isolated && task.executionWorkspaceId && (
 					<>
-						<button type="button" className={button} onClick={() => void control("conflicts")}>
+						<button type="button" className={button} onClick={() => void checkConflicts()}>
 							Check conflicts
 						</button>
-						{task.status === "completed" && !task.checkpoint && (
+						{canIntegrate(task) && (
 							<button type="button" className={button} onClick={() => toggle("resolve")}>
 								Resolve conflicts…
 							</button>
 						)}
-						{task.status === "completed" && !task.checkpoint && (
+						{canIntegrate(task) && (
 							<button type="button" className={button} onClick={() => void openIntegrate()}>
 								Integrate…
 							</button>
@@ -667,7 +679,10 @@ function Controls({
 										})
 									: mode === "integrate" && checked
 										? JSON.stringify({
-												expected: { source: checked.source, target: checked.target },
+												expected: {
+													source: (planned ?? checked).source,
+													target: (planned ?? checked).target,
+												},
 												...(stale ? { acceptStaleReview: true } : {}),
 											})
 										: draft.trim();
@@ -722,6 +737,7 @@ function Controls({
 										value="isolated"
 										disabled={
 											!!task.checkpoint ||
+											!!task.snapshot ||
 											!!(
 												task.executionWorkspaceId &&
 												task.executionWorkspaceId !== task.workspaceId &&

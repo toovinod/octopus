@@ -184,6 +184,14 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 		const findMergeBase = Effect.fnUntraced(function* (current: Workspace) {
 			const fallBack = (reason: string, cause?: unknown) =>
 				Effect.logWarning(reason, cause).pipe(Effect.annotateLogs({ workspaceId: current.id }), Effect.as("HEAD"));
+			// A repository just initialized has no commit, so everything in it is new.
+			const hasCommit = yield* runGit(current.path, ["rev-parse", "--verify", "--quiet", "HEAD"]).pipe(
+				Effect.as(true),
+				Effect.catchTag("GitCommandError", (error) =>
+					error.exitCode === 1 ? Effect.succeed(false) : Effect.fail(error),
+				),
+			);
+			if (!hasCommit) return yield* runGit(current.path, ["hash-object", "-t", "tree", "/dev/null"]);
 			// A bare name misses a base branch that only origin has, as when the workspace was made from it.
 			const base = yield* resolveBranchRef(current.path, current.baseBranch);
 			if (base === null) {
