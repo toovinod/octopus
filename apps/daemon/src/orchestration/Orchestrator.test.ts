@@ -853,3 +853,124 @@ test(
 		),
 	30000,
 );
+
+const coverageOf = (invoke: TaskInvoke, taskId: string) =>
+	Effect.forEach(["task_status", "task_result", "task_wait"], (name) =>
+		callTask(invoke, name, { taskId }).pipe(Effect.map((r) => JSON.parse(r.text).coverage as string | undefined)),
+	).pipe(
+		Effect.map((seen) => {
+			expect(new Set(seen).size).toBe(1);
+			return seen[0];
+		}),
+	);
+
+test(
+	"a review covers one commit, turns stale when the work moves and blocks integration until accepted or renewed",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const store = yield* makeTaskStore;
+					const tasks = yield* Orchestrator;
+					const workspaces = yield* WorkspaceService;
+					const target = yield* workspaces.get(workspaceId);
+					const child = Effect.fnUntraced(function* (requestId: string, extra: object) {
+						const sent = yield* callTask(invoke, "delegate_task", { requestId, prompt: requestId, ...extra });
+						expect(sent.success).toBe(true);
+						const id: string = JSON.parse(sent.text).taskId;
+						yield* finishChild(id);
+						return id;
+					});
+					const commit = Effect.fnUntraced(function* (id: string, text: string) {
+						const { path } = yield* workspaces.get((yield* store.get(id)).executionWorkspaceId ?? "");
+						yield* fs.writeFileString(join(path, `${id}.txt`), text);
+						yield* runGit(path, ["add", "."]);
+						yield* runGit(path, ["commit", "-m", text]);
+						return yield* runGit(path, ["rev-parse", "HEAD"]);
+					});
+					const work = yield* child("work", { role: "implementation" });
+					const plain = yield* child("plain", { role: "implementation" });
+					const one = yield* commit(work, "one");
+					yield* commit(plain, "plain");
+					expect((yield* tasks.integration(work)).review).toBe(null);
+					const review = yield* child("review", { role: "review", sourceTaskId: work });
+					expect((yield* store.get(review)).startCommit).toBe(one);
+					expect(yield* coverageOf(invoke, review)).toBe("current");
+					expect((yield* tasks.integration(work)).review).toEqual({ state: "current", commit: one });
+
+					const two = yield* commit(work, "two");
+					expect(yield* coverageOf(invoke, review)).toBe("stale");
+					const now = yield* tasks.integration(work);
+					expect(now).toMatchObject({ source: two, review: { state: "stale", commit: one } });
+
+					yield* (yield* SessionService).stop(lead);
+					const expected = { source: now.source, target: now.target };
+					const refused = yield* Effect.flip(tasks.control(work, "integrate", JSON.stringify({ expected })));
+					expect(refused.message).toContain("have not been reviewed");
+					expect(yield* Effect.isFailure(tasks.control(work, "integrate", ""))).toBe(true);
+					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(now.target);
+
+					const again = yield* tasks.control(work, "review", "", "again");
+					expect(yield* tasks.control(work, "review", "", "again")).toBe(again);
+					yield* finishChild(again);
+					expect(yield* store.get(again)).toMatchObject({ role: "review", prompt: "review", startCommit: two });
+					expect((yield* tasks.integration(work)).review).toEqual({ state: "current", commit: two });
+					yield* tasks.control(work, "integrate", JSON.stringify({ expected }));
+					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(two);
+
+					const three = yield* commit(work, "three");
+					yield* tasks.control(work, "integrate", JSON.stringify({ acceptStaleReview: true }));
+					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(three);
+					// Work nobody reviewed integrates as before.
+					expect(yield* tasks.control(plain, "integrate", "")).toContain("Integrated");
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	60000,
+);
+
+test(
+	"a snapshot review turns stale after a captured file changes and a shared review is live",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+					const write = (name: string, text: string) => fs.writeFileString(join(path, name), text);
+					yield* write("README.md", "draft\n");
+					yield* write("notes.txt", "named\n");
+					const review = Effect.fnUntraced(function* (requestId: string, extra: object) {
+						const sent = yield* callTask(invoke, "delegate_task", {
+							requestId,
+							role: "review",
+							prompt: "review",
+							...extra,
+						});
+						expect(sent.success).toBe(true);
+						const id: string = JSON.parse(sent.text).taskId;
+						yield* finishChild(id);
+						return id;
+					});
+					const snapshot = yield* review("snapshot", { isolation: "snapshot", include: ["notes.txt"] });
+					const shared = yield* review("shared", { isolation: "shared" });
+					expect(yield* coverageOf(invoke, shared)).toBe("live");
+					expect(yield* coverageOf(invoke, snapshot)).toBe("current");
+					const status = yield* runGit(path, ["status", "--porcelain"]);
+					yield* write("unrelated.txt", "not captured\n");
+					expect(yield* coverageOf(invoke, snapshot)).toBe("current");
+					yield* write("notes.txt", "edited\n");
+					expect(yield* coverageOf(invoke, snapshot)).toBe("stale");
+					yield* write("notes.txt", "named\n");
+					expect(yield* coverageOf(invoke, snapshot)).toBe("current");
+					yield* fs.remove(join(path, "notes.txt"));
+					expect(yield* coverageOf(invoke, snapshot)).toBe("stale");
+					yield* write("notes.txt", "named\n");
+					yield* fs.remove(join(path, "unrelated.txt"));
+					expect(yield* runGit(path, ["status", "--porcelain"])).toBe(status);
+				}),
+			),
+		),
+	60000,
+);

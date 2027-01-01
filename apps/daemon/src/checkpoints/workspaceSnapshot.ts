@@ -85,6 +85,34 @@ const changedSubmodules = Effect.fn("changedSubmodules")(function* (worktree: st
 	});
 });
 
+const writeCapturedTree = Effect.fn("writeCapturedTree")(function* (
+	worktree: string,
+	include: readonly string[],
+	env: Record<string, string>,
+) {
+	yield* runGit(worktree, ["add", "--update"], env);
+	const added = include.length ? yield* pathsToAdd(worktree, include, env) : [];
+	if (added.length) yield* runGit(worktree, ["add", "--", ...added], env);
+	return yield* runGit(worktree, ["write-tree"], env);
+});
+
+// Whether capturing the same paths now would give the same files as the snapshot.
+export const matchesSnapshot = Effect.fn("matchesSnapshot")(function* (
+	worktree: string,
+	commit: string,
+	include: readonly string[],
+) {
+	const fs = yield* FileSystem.FileSystem;
+	const temporary = yield* gitPath(worktree, `octopus-index-${yield* newId}`);
+	const tree = yield* copyIndex(worktree, temporary).pipe(
+		Effect.andThen(writeCapturedTree(worktree, include, { GIT_INDEX_FILE: temporary })),
+		// A named file that is gone can no longer be captured.
+		Effect.catchTag("SnapshotError", () => Effect.succeed(null)),
+		Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))),
+	);
+	return tree === (yield* runGit(worktree, ["rev-parse", "--verify", `${commit}^{tree}`]));
+});
+
 // Saves every change to tracked files and the named untracked ones as a commit on HEAD, without touching the
 // files, the index or the branch. Once the ref exists its commit is returned unchanged.
 export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
@@ -100,13 +128,8 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 	const { head, tree, omitted } = yield* Effect.gen(function* () {
 		yield* copyIndex(worktree, temporary);
 		const capture = Effect.gen(function* () {
-			yield* runGit(worktree, ["add", "--update"], env);
-			const added = include.length ? yield* pathsToAdd(worktree, include, env) : [];
-			if (added.length) yield* runGit(worktree, ["add", "--", ...added], env);
-			return {
-				head: yield* runGit(worktree, ["rev-parse", "--verify", "HEAD"]),
-				tree: yield* runGit(worktree, ["write-tree"], env),
-			};
+			const tree = yield* writeCapturedTree(worktree, include, env);
+			return { head: yield* runGit(worktree, ["rev-parse", "--verify", "HEAD"]), tree };
 		});
 		const same = (a: Effect.Success<typeof capture>, b: Effect.Success<typeof capture>) =>
 			a.head === b.head && a.tree === b.tree;

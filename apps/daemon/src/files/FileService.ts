@@ -17,8 +17,6 @@ export const SEARCH_FILES_LIMIT = 50;
 
 const FOLDER_FILE_LIMIT = 20_000;
 
-const isHidden = (name: string) => name === ".git" || name === "node_modules";
-
 const isCode = (error: unknown, codes: readonly string[]) =>
 	error instanceof Error && "code" in error && codes.includes(String(error.code));
 

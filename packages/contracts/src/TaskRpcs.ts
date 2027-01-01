@@ -53,7 +53,11 @@ export const Task = Schema.Struct({
 	conversation: Schema.optionalKey(Schema.Boolean),
 	effort: Schema.optionalKey(Schema.String),
 	sharedRead: Schema.optionalKey(Schema.Boolean),
-	snapshot: Schema.optionalKey(Schema.Struct({ commit: Schema.String })),
+	// The commit this task's own checkout began from. A review covers exactly that commit.
+	startCommit: Schema.optionalKey(Schema.String),
+	snapshot: Schema.optionalKey(
+		Schema.Struct({ commit: Schema.String, workspaceId: Schema.String, include: Schema.Array(Schema.String) }),
+	),
 	// Uncommitted work that this task's checkout lacks, as found when it was delegated.
 	notIncluded: Schema.optionalKey(
 		Schema.Union([SnapshotOmitted, Schema.Struct({ changed: Schema.Array(Schema.String), changedCount: Schema.Int })]),
@@ -131,6 +135,18 @@ export const TaskDelivery = Schema.Struct({
 	createdAt: Schema.String,
 });
 export type TaskDelivery = typeof TaskDelivery.Type;
+// What an integration would apply now, and whether its newest review covers it. No review leaves `review` null.
+export const TaskIntegration = Schema.Struct({
+	source: Schema.String,
+	target: Schema.String,
+	review: Schema.NullOr(Schema.Struct({ state: Schema.Literals(["current", "stale"]), commit: Schema.String })),
+});
+export type TaskIntegration = typeof TaskIntegration.Type;
+// Sent as the text of an integrate action. Integration is refused if either branch moved from `expected`.
+export const IntegrateOptions = Schema.Struct({
+	expected: Schema.optionalKey(Schema.Struct({ source: Schema.String, target: Schema.String })),
+	acceptStaleReview: Schema.optionalKey(Schema.Boolean),
+});
 export class TaskRpcs extends RpcGroup.make(
 	Rpc.make("createTask", { payload: TaskInput, success: Task, error: TaskError }),
 	Rpc.make("taskDiagnostics", {
@@ -148,6 +164,7 @@ export class TaskRpcs extends RpcGroup.make(
 		success: Schema.Void,
 		error: TaskError,
 	}),
+	Rpc.make("taskIntegration", { payload: { id: Schema.String }, success: TaskIntegration, error: TaskError }),
 	Rpc.make("taskOrigin", {
 		payload: { sessionId: Schema.String },
 		success: Schema.NullOr(Schema.Struct({ workspaceId: Schema.String, taskId: Schema.String, attempt: Schema.Int })),
@@ -174,6 +191,7 @@ export class TaskRpcs extends RpcGroup.make(
 				"conflicts",
 				"handoff",
 				"delegate",
+				"review",
 			]),
 			text: Schema.String,
 		},

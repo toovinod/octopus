@@ -1,4 +1,4 @@
-import { captureSnapshot, uncommittedFiles } from "../checkpoints/workspaceSnapshot.ts";
+import { captureSnapshot, matchesSnapshot, uncommittedFiles } from "../checkpoints/workspaceSnapshot.ts";
 import { changesSince, checkpointRef } from "../checkpoints/workspaceCheckpoints.ts";
 import { Context, Effect, FileSystem, Layer, Schema, Semaphore } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
@@ -19,6 +19,11 @@ export class TaskWorktreeError extends Schema.TaggedError<TaskWorktreeError>()("
 }) {}
 
 type Checkpoint = { readonly sessionId: string; readonly messageId: string };
+// The commits the user saw, and those reviews cover. An empty `reviewed` needs no current review.
+type Approval = {
+	readonly expected?: { readonly source: string; readonly target: string } | undefined;
+	readonly reviewed: readonly string[];
+};
 const refused = (message: string) => new TaskWorktreeError({ message });
 
 const clean = Effect.fn("clean")(function* (path: string) {
@@ -200,6 +205,26 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				...(files.length > 40 ? ["..."] : []),
 			].join("\n");
 		}, Effect.provide(services));
+		const startCommit = Effect.fn("TaskWorktrees.startCommit")(function* (workspaceId: string) {
+			const workspace = yield* inspect(workspaceId);
+			yield* owned(workspace);
+			return yield* runGit(workspace.path, ["rev-parse", "--verify", ownerRef(workspace.branch)]);
+		}, Effect.provide(services));
+		const revisions = Effect.fn("TaskWorktrees.revisions")(function* (sourceId: string, targetId: string) {
+			const { source, target } = yield* pair(sourceId, targetId);
+			const isClean = yield* clean(source.path).pipe(
+				Effect.as(true),
+				Effect.catchTag("TaskWorktreeError", () => Effect.succeed(false)),
+			);
+			return { source: source.head, target: target.head, clean: isClean };
+		}, Effect.provide(services));
+		const unchangedSince = Effect.fn("TaskWorktrees.unchangedSince")(function* (
+			workspaceId: string,
+			commit: string,
+			include: readonly string[],
+		) {
+			return yield* matchesSnapshot((yield* inspect(workspaceId)).path, commit, include);
+		}, Effect.provide(services));
 		const idle = Effect.fn("idle")(function* (sourceId: string, targetId: string) {
 			for (const id of [sourceId, targetId]) {
 				if ((yield* sessions.list(id)).some((s) => s.status === "running" || s.status === "awaitingApproval"))
@@ -278,7 +303,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
 				return base === source.head
 					? "Already integrated."
-					: `Ready to ${tree ? "merge into" : "fast-forward"} ${target.branch}.`;
+					: `Ready to ${tree ? "merge into" : "fast-forward"} ${target.branch}.${tree ? " The combined result has not been reviewed or tested." : ""}`;
 			},
 			(effect) =>
 				effect.pipe(
@@ -287,9 +312,16 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				),
 		);
 		const integrate = Effect.fn("TaskWorktrees.integrate")(
-			function* (sourceId: string, targetId: string) {
+			function* (sourceId: string, targetId: string, approval: Approval) {
 				const { source, target, base, tree } = yield* readiness(sourceId, targetId);
 				if (base === source.head) return "Already integrated.";
+				const { expected, reviewed } = approval;
+				if (expected && (expected.source !== source.head || expected.target !== target.head))
+					return yield* refused("The branch changed since you checked. Check again.");
+				if (reviewed.length && !reviewed.includes(source.head))
+					return yield* refused(
+						`The review covers ${reviewed.at(-1)?.slice(0, 7)}. This branch is now at ${source.head.slice(0, 7)}, so the newest changes have not been reviewed.`,
+					);
 				let next = source.head;
 				if (tree) {
 					next = yield* runGit(target.path, [
@@ -315,12 +347,25 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				yield* runGit(target.path, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", next]);
 				return `Integrated ${source.branch} into ${target.branch} at ${next}.`;
 			},
-			(effect, a, b) =>
+			(effect, a, b, _approval) =>
 				(a < b ? lock.rewriting(a, lock.rewriting(b, effect)) : lock.rewriting(b, lock.rewriting(a, effect))).pipe(
 					Effect.provide(services),
 				),
 		);
-		return { snapshot, uncommitted, prepare, changes, integrate, summary, plan, archive, resolutionBase };
+		return {
+			snapshot,
+			uncommitted,
+			startCommit,
+			revisions,
+			unchangedSince,
+			prepare,
+			changes,
+			integrate,
+			summary,
+			plan,
+			archive,
+			resolutionBase,
+		};
 	}),
 }) {
 	static readonly layer = Layer.effect(TaskWorktrees, TaskWorktrees.make);

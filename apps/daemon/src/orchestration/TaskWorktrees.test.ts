@@ -41,7 +41,7 @@ test("branches from committed HEAD or the selected checkpoint without changing d
 			expect(yield* runGit(second.path, ["show", "HEAD:README.md"])).toBe("checkpoint");
 			expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
 
-			expect(yield* Effect.isFailure(tasks.integrate(second.id, target.id))).toBe(true);
+			expect(yield* Effect.isFailure(tasks.integrate(second.id, target.id, { reviewed: [] }))).toBe(true);
 			expect(yield* runGit(target.path, ["show", "HEAD:README.md"])).toBe("later");
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));
@@ -55,13 +55,13 @@ test("reports overlapping dirty paths and preserves conflicting branches", () =>
 			for (const child of [a, b]) {
 				yield* write(child.path, child.id);
 				expect(yield* tasks.changes(child.id, target.id)).toEqual(["README.md"]);
-				expect(yield* Effect.isFailure(tasks.integrate(child.id, target.id))).toBe(true);
+				expect(yield* Effect.isFailure(tasks.integrate(child.id, target.id, { reviewed: [] }))).toBe(true);
 				yield* runGit(child.path, ["commit", "-am", "task"]);
 			}
-			yield* tasks.integrate(a.id, target.id);
+			yield* tasks.integrate(a.id, target.id, { reviewed: [] });
 			expect(yield* tasks.plan(b.id, target.id)).toContain("conflicts");
 			expect(yield* tasks.resolutionBase(b.id, target.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
-			expect(yield* Effect.isFailure(tasks.integrate(b.id, target.id))).toBe(true);
+			expect(yield* Effect.isFailure(tasks.integrate(b.id, target.id, { reviewed: [] }))).toBe(true);
 			expect(yield* fs.readFileString(join(target.path, "README.md"))).toBe(a.id);
 			expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
 			expect(yield* fs.readFileString(join(b.path, "README.md"))).toBe(b.id);
@@ -80,10 +80,43 @@ test("integrates independent commits once and keeps both histories", () =>
 			yield* write(target.path, "independent");
 			yield* runGit(target.path, ["commit", "-am", "target"]);
 			expect(yield* tasks.plan(child.id, target.id)).toContain("Ready");
-			yield* tasks.integrate(child.id, target.id);
+			yield* tasks.integrate(child.id, target.id, { reviewed: [] });
 			expect(yield* runGit(target.path, ["show", "HEAD:new file"])).toBe("task");
 			expect(yield* runGit(target.path, ["show", "HEAD:README.md"])).toBe("independent");
-			expect(yield* tasks.integrate(child.id, target.id)).toBe("Already integrated.");
+			expect(yield* tasks.integrate(child.id, target.id, { reviewed: [] })).toBe("Already integrated.");
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));
+
+test("integration is bound to the commits that were checked and reviewed", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces, write, fs } = yield* fixture(dir);
+			const child = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
+			expect(yield* tasks.startCommit(child.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
+			const commit = Effect.fnUntraced(function* (text: string) {
+				yield* write(child.path, text);
+				yield* runGit(child.path, ["commit", "-am", text]);
+				return yield* tasks.revisions(child.id, target.id);
+			});
+			const first = yield* commit("one");
+			const second = yield* commit("two");
+			const before = yield* runGit(target.path, ["rev-parse", "HEAD"]);
+			const index = yield* runGit(target.path, ["write-tree"]);
+			const moved = yield* Effect.flip(tasks.integrate(child.id, target.id, { expected: first, reviewed: [] }));
+			expect(moved.message).toContain("The branch changed since you checked.");
+			const stale = yield* Effect.flip(tasks.integrate(child.id, target.id, { reviewed: [first.source] }));
+			expect(stale.message).toContain(first.source.slice(0, 7));
+			expect(stale.message).toContain(second.source.slice(0, 7));
+			yield* write(target.path, "target moved");
+			yield* runGit(target.path, ["commit", "-am", "target"]);
+			expect(yield* Effect.isFailure(tasks.integrate(child.id, target.id, { expected: second, reviewed: [] }))).toBe(
+				true,
+			);
+			yield* runGit(target.path, ["reset", "--hard", before]);
+			expect(yield* runGit(target.path, ["write-tree"])).toBe(index);
+			expect(yield* fs.readFileString(join(target.path, "README.md"))).not.toBe("two");
+			yield* tasks.integrate(child.id, target.id, { expected: second, reviewed: [first.source, second.source] });
+			expect(yield* fs.readFileString(join(target.path, "README.md"))).toBe("two");
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));
 

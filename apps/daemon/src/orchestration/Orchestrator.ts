@@ -1,5 +1,6 @@
 import {
 	HandoffTarget,
+	IntegrateOptions,
 	TaskRole,
 	TaskError,
 	type Task,
@@ -48,6 +49,7 @@ const proposal = Schema.Struct({
 	isolated: Schema.Boolean,
 });
 const decodeTarget = Schema.decodeUnknownEffect(Schema.fromJsonString(HandoffTarget));
+const decodeIntegrate = Schema.decodeUnknownEffect(Schema.fromJsonString(IntegrateOptions));
 const decodeProposal = Schema.decodeUnknownEffect(Schema.fromJsonString(proposal));
 const coordinator = (t: Task) =>
 	!!t.team || (!t.delegatedBySessionId && !t.parentId && t.role !== "review" && t.role !== "research");
@@ -330,12 +332,18 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							task.snapshot?.commit,
 						)
 					: task.workspaceId);
+			const startCommit = task.isolated ? yield* trees.startCommit(executionWorkspaceId) : undefined;
 			const ready = yield* lock.withPermit(
 				Effect.gen(function* () {
 					const current = yield* store.get(task.id);
 					if (current.attempt !== task.attempt || (current.status !== "starting" && current.status !== "cancelled"))
 						return false;
-					yield* store.save(current, { executionWorkspaceId }, "workspace.ready", executionWorkspaceId);
+					yield* store.save(
+						current,
+						{ executionWorkspaceId, ...(startCommit ? { startCommit } : {}) },
+						"workspace.ready",
+						executionWorkspaceId,
+					);
 					return current.status === "starting";
 				}),
 			);
@@ -557,6 +565,46 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			);
 			yield* notify;
 		});
+		// Completed reviews of this task's branch, oldest first. A branch that resolves conflicts of reviewed work also
+		// carries that work's reviews, which its new commits make stale.
+		const reviewsOf = Effect.fnUntraced(function* (task: Task) {
+			const rows = yield* store.list(task.workspaceId);
+			const byId = new Map(rows.map((row) => [row.id, row]));
+			const branches = new Set<string | null>();
+			for (let current: Task | undefined = task; current && !branches.has(current.executionWorkspaceId); ) {
+				branches.add(current.executionWorkspaceId);
+				current = byId.get(current.sourceTaskId ?? "");
+			}
+			return rows
+				.flatMap((row) => (row.startCommit ? [{ ...row, startCommit: row.startCommit }] : []))
+				.filter(
+					(row) =>
+						row.role === "review" &&
+						row.status === "completed" &&
+						row.sourceTaskId &&
+						branches.has(byId.get(row.sourceTaskId)?.executionWorkspaceId ?? ""),
+				);
+		});
+		// Whether a finished review still covers the work it read. A shared reader saw live files, so never a fixed version.
+		const withCoverage = Effect.fnUntraced(function* (id: string, reply: string) {
+			const review = yield* store.get(id);
+			if (review.role !== "review" || review.status !== "completed") return reply;
+			const source = review.sourceTaskId ? yield* store.get(review.sourceTaskId) : undefined;
+			const fixed = review.snapshot
+				? trees.unchangedSince(review.snapshot.workspaceId, review.snapshot.commit, review.snapshot.include)
+				: source?.executionWorkspaceId
+					? trees
+							.revisions(source.executionWorkspaceId, review.workspaceId)
+							.pipe(Effect.map((now) => now.clean && now.source === review.startCommit))
+					: undefined;
+			if (!fixed && !review.sharedRead) return reply;
+			const coverage = fixed
+				? (yield* fixed.pipe(Effect.catch(() => Effect.succeed(false))))
+					? "current"
+					: "stale"
+				: "live";
+			return JSON.stringify({ ...JSON.parse(reply), coverage });
+		});
 		const control = Effect.fn("Orchestrator.control")(function* (
 			id: string,
 			action: string,
@@ -765,6 +813,33 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					);
 					return "Message delivered.";
 				}
+				case "review": {
+					const previous = (yield* reviewsOf(task)).at(-1);
+					if (task.status !== "completed" || !previous)
+						return yield* rejectTask("Choose completed work that was reviewed before.");
+					const next = yield* store.create(
+						{
+							agent: previous.agent,
+							model: previous.model,
+							...(previous.effort ? { effort: previous.effort } : {}),
+							...(previous.billing ? { billing: previous.billing } : {}),
+							...(previous.providerInstanceId ? { providerInstanceId: previous.providerInstanceId } : {}),
+							role: "review",
+							prompt: previous.prompt,
+							isolated: true,
+							checkpoint: null,
+							workspaceId: task.workspaceId,
+							parentId: id,
+							sourceTaskId: id,
+							dependsOn: [],
+						},
+						null,
+						[],
+						command,
+					);
+					yield* notify;
+					return next.id;
+				}
 				case "resolve": {
 					if (task.status !== "completed" || !task.executionWorkspaceId || !task.isolated || task.checkpoint)
 						return yield* rejectTask("Choose a completed isolated task.");
@@ -815,7 +890,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							)
 								return yield* rejectTask("Wait for active agents before integrating.");
 						}
-						const result = yield* trees.integrate(source, task.workspaceId);
+						const { expected, acceptStaleReview } = text
+							? yield* decodeIntegrate(text).pipe(Effect.mapError(() => rejectTask("Invalid integration options.")))
+							: {};
+						const reviewed = acceptStaleReview ? [] : (yield* reviewsOf(task)).map((row) => row.startCommit);
+						const result = yield* trees.integrate(source, task.workspaceId, { expected, reviewed });
 						yield* lock.withPermit(
 							Effect.gen(function* () {
 								const latest = yield* store.get(id);
@@ -1081,7 +1160,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 												)
 												.pipe(
 													Effect.map(({ commit, omitted }) => ({
-														snapshot: { commit },
+														snapshot: {
+															commit,
+															workspaceId: lead.executionWorkspaceId ?? lead.workspaceId,
+															include: input.include ?? [],
+														},
 														...(omitted.untrackedCount || omitted.submodules.length ? { notIncluded: omitted } : {}),
 													})),
 												)
@@ -1130,6 +1213,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								role: t.role,
 								attempt: t.attempt,
 								assignment: t.prompt.slice(0, 300),
+								...(t.startCommit ? { startCommit: t.startCommit } : {}),
 							});
 							if (name === "task_list" || (!input.taskId && name === "task_status"))
 								return JSON.stringify(rows.map(summary));
@@ -1183,7 +1267,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						captured = yield* result;
 						continue;
 					}
-					if (result !== null) return result;
+					if (typeof result === "string")
+						return input.taskId && ["task_status", "task_result", "task_wait"].includes(name)
+							? yield* withCoverage(input.taskId, result)
+							: result;
 					const remaining = until - (yield* Clock.currentTimeMillis);
 					yield* PubSub.take(changes).pipe(Effect.timeoutOption(Math.max(0, remaining)));
 				}
@@ -1234,6 +1321,23 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			create: (input: TaskInput) => guard(lock.withPermit(create(input))),
 			list: (id: string) => guard(store.list(id)),
 			diagnostics: (id: string, before: number | null) => guard(store.diagnostics(id, before)),
+			integration: (id: string) =>
+				guard(
+					Effect.gen(function* () {
+						const task = yield* store.get(id);
+						if (!task.executionWorkspaceId || task.executionWorkspaceId === task.workspaceId)
+							return yield* rejectTask("Requires a separate task worktree.");
+						const now = yield* trees.revisions(task.executionWorkspaceId, task.workspaceId);
+						const reviews = yield* reviewsOf(task);
+						const current = now.clean && reviews.some((row) => row.startCommit === now.source);
+						const commit = current ? now.source : reviews.at(-1)?.startCommit;
+						return {
+							source: now.source,
+							target: now.target,
+							review: commit ? { state: current ? ("current" as const) : ("stale" as const), commit } : null,
+						};
+					}),
+				),
 			origin: (sessionId: string) => guard(store.origin(sessionId)),
 			inbox: (taskId: string) =>
 				guard(
