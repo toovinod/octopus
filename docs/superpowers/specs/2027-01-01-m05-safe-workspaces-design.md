@@ -92,11 +92,11 @@ No new sandbox is built here.
 
 ## Interface changes that need design approval first
 
-Nothing visible is built until each has an approved mockup.
+All three mockups were approved on 2027-01-01.
 
 - Add project: an "Open without Git" choice beside the current initialize offer.
-- Folder projects: Git panels hidden or explained.
-- Task panel: the covered commit and a "stale review" label, and "Integrate anyway" beside the refusal.
+- Folder projects: Diff and Pull request leave the tool list, and one line explains why beside an "Initialize Git" button.
+- Task panel: "Reviewed <commit>" or "Review outdated" beside the status. The refusal names both commits and offers "Review again", "Integrate anyway" and "Dismiss".
 
 The refusal in 3.3 ships together with its button, so the user is never stuck without a way forward.
 
