@@ -530,6 +530,81 @@ test(
 );
 
 test(
+	"restart with an unconfirmed child result does not pass the lead's earlier turn as its answer",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const leadId = yield* delegationHarness(
+					dir,
+					({ invoke, lead, workspaceId }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const child = yield* delegate(invoke, "a");
+							yield* until(store.get(child), (t) => t.status === "awaitingApproval");
+							yield* (yield* SessionService).respondToApproval(lead, "0", "allowOnce");
+							yield* until(
+								SessionService.pipe(Effect.flatMap((s) => s.findSession(workspaceId, lead))),
+								(s) => s?.status === "idle",
+							);
+							// The child is done and its result was claimed when the daemon stopped.
+							yield* store.save(yield* store.get(child), { status: "completed", result: "found it" });
+							const row = yield* leadTask(workspaceId);
+							yield* store.save(row, { status: "running" }, "running", "", [
+								{
+									id: "lost-result",
+									taskId: row.id,
+									attempt: row.attempt,
+									kind: "result",
+									sender: child,
+									body: "found it",
+									status: "dispatching",
+									completionId: "lost-result",
+									generation: "g-lost",
+									createdAt: row.updatedAt,
+								},
+							]);
+							return row.id;
+						}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const lead = yield* until(store.get(leadId), (t) => t.status !== "running");
+						expect(lead.status).toBe("interrupted");
+						expect(lead.result).toContain("child result");
+						expect((yield* store.inbox(leadId)).map((d) => [d.id, d.status])).toEqual([["lost-result", "uncertain"]]);
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"delegation honors an exact account whose billing differs from the lead's",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+					const reply = yield* callTask(invoke, "delegate_task", {
+						requestId: "metered",
+						role: "research",
+						prompt: "read",
+						providerInstanceId: "codex:apiKey",
+					});
+					expect(reply).toMatchObject({ success: true });
+					const child = yield* store.get(JSON.parse(reply.text).taskId);
+					expect(child).toMatchObject({ providerInstanceId: "codex:apiKey", billing: "apiKey" });
+				}),
+			),
+		),
+	30000,
+);
+
+test(
 	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
 	() =>
 		runInTempDir((dir) =>

@@ -1,9 +1,10 @@
 import { TEST_ORIGIN, TEST_TOKEN, testDaemonConfig } from "../testing/testDaemonConfig.ts";
 import { Effect, Exit, Fiber, FileSystem, Layer, Logger, Redacted, Stream } from "effect";
+import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
 import { SLOW_TO_STOP, waitForFile } from "../testing/processTesting.ts";
 import { testProcessRegistry } from "../testing/testProcessRegistry.ts";
+import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
-import { testAgentServices } from "../testing/testAgentServices.ts";
 import packageJson from "../../package.json" with { type: "json" };
 import { DaemonClient } from "@repo/contracts/DaemonClient";
 import { BunServices } from "@effect/platform-bun";
@@ -16,6 +17,7 @@ import { join } from "node:path";
 const runWithDaemon = <A, E>(
 	program: (baseUrl: string, tempDir: string) => Effect.Effect<A, E, BunServices.BunServices>,
 	loggers: ReadonlyArray<Logger.Logger<unknown, void>> = [],
+	agents = testAgentServices(),
 ) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystem.FileSystem;
@@ -25,9 +27,7 @@ const runWithDaemon = <A, E>(
 			return yield* program(HttpServer.formatAddress(address), tempDir);
 		}).pipe(
 			Effect.provide(
-				DaemonServer.pipe(
-					Layer.provide([testDaemonConfig(join(tempDir, "data")), testAgentServices(), testProcessRegistry]),
-				),
+				DaemonServer.pipe(Layer.provide([testDaemonConfig(join(tempDir, "data")), agents, testProcessRegistry])),
 			),
 			Effect.provide(Logger.layer(loggers, { mergeWithExisting: true })),
 		);
@@ -138,6 +138,27 @@ describe("DaemonServer", () => {
 				yield* applied("clear").pipe(Effect.timeout("2 seconds"));
 				expect((yield* client.decisionProjection(scope)).label).toBeNull();
 			}).pipe(withClient(baseUrl)),
+		);
+	});
+
+	test("lists accounts on the first read after the CLI signed in to another account", async () => {
+		let account = "alice";
+		const codex = {
+			...makeReplayAdapter(commandWithApproval),
+			checkAuth: () => Effect.sync(() => ({ status: "loggedIn" as const, account })),
+		};
+		await runWithDaemon(
+			(baseUrl) =>
+				Effect.gen(function* () {
+					const client = yield* DaemonClient;
+					const scope = { version: 2, projectId: null };
+					const before = yield* client.providerCapabilities(scope);
+					account = "bob";
+					const after = yield* client.providerCapabilities(scope);
+					expect(after.registry.revision).toBe(before.registry.revision + 1);
+				}).pipe(withClient(baseUrl)),
+			[],
+			testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
 		);
 	});
 

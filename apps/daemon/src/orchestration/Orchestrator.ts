@@ -195,28 +195,24 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				const sent = (yield* sessions.history(session.id, null, 200)).flatMap(({ event }) =>
 					event.type === "user.message" ? [event.text] : [],
 				);
-				for (const generation of new Set(claimed.map((d) => d.generation))) {
-					const found = generation !== null && sent.some((text) => text.includes(`(delivery ${generation})`));
-					const rows = claimed.filter((d) => d.generation === generation);
-					// The last completed turn ran before a lost follow-up, so its reply must not pass as the answer to it.
-					// Finishing also marks the follow-up uncertain, in one commit, so a second stop cannot separate the two.
-					if (
-						!found &&
-						rows.some((d) => d.kind === "message") &&
-						!deliveries.some((d) => d.status === "pending") &&
-						!(coordinator(task) && (yield* owned(task)).some((row) => !terminal(row) && row.status !== "blocked"))
-					)
-						return yield* finish(
-							task,
-							"interrupted",
-							"A follow-up may not have reached the session. Inspect it before retrying.",
-						);
-					yield* store.mark(
-						rows.map((d) => d.id),
-						found ? "sent" : "uncertain",
-						["dispatching"],
+				const arrived = (d: (typeof claimed)[number]) =>
+					d.generation !== null && sent.some((text) => text.includes(`(delivery ${d.generation})`));
+				const ids = (rows: typeof claimed) => rows.map((d) => d.id);
+				yield* store.mark(ids(claimed.filter(arrived)), "sent", ["dispatching"]);
+				const lost = claimed.filter((d) => !arrived(d));
+				// The last completed turn ran before a lost wake, so its reply must not pass as the answer to it.
+				// Finishing also marks the wake uncertain, in one commit, so a second stop cannot separate the two.
+				if (
+					lost.length &&
+					!deliveries.some((d) => d.status === "pending") &&
+					!(coordinator(task) && (yield* owned(task)).some((row) => !terminal(row) && row.status !== "blocked"))
+				)
+					return yield* finish(
+						task,
+						"interrupted",
+						`A ${lost.some((d) => d.kind === "message") ? "follow-up" : "child result"} may not have reached the session. Inspect it before retrying.`,
 					);
-				}
+				yield* store.mark(ids(lost), "uncertain", ["dispatching"]);
 				deliveries = yield* store.pendingFor(task.id, task.attempt);
 			}
 			if (session.status === "idle") {
@@ -994,18 +990,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								const inherited = agent === current.agent ? sourceSession.providerInstanceId : undefined;
 								const target =
 									input.providerInstanceId === `${agent}:default` ? inherited : (input.providerInstanceId ?? inherited);
-								const billing = target?.startsWith(`${agent}:subscription:`)
-									? "subscription"
-									: agent === current.agent
-										? sourceSession.authMode
-										: yield* sessions.authModeOf(agent);
+								const selected =
+									target ??
+									`${agent}:${agent === current.agent ? sourceSession.authMode : yield* sessions.authModeOf(agent)}`;
 								const registry = yield* sessions.registry
 									.list({ version: 2, projectId })
 									.pipe(Effect.mapError(() => new TaskError({ message: "Provider registry unavailable." })));
-								const instance = registry.instances.find(
-									(p) => p.agent === agent && p.id === (target ?? `${agent}:${billing}`) && p.billing === billing,
-								);
+								const instance = registry.instances.find((p) => p.agent === agent && p.id === selected);
 								if (!instance?.enabled) return yield* rejectTask("Provider not enabled for this project.");
+								const { billing } = instance;
 								if (agent !== current.agent && billing === "apiKey" && input.providerInstanceId !== instance.id)
 									return yield* rejectTask("Select the metered provider instance explicitly before delegating.");
 								if (
