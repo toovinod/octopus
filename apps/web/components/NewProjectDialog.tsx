@@ -92,25 +92,24 @@ const ExistingFolder = () => {
 	const [offer, setOffer] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
+	const open = async (git?: "initialize" | "withoutGit") => {
+		setBusy(true);
+		await addProject(path.trim(), git).then(
+			(project) => added(project.id),
+			(failure: unknown) => {
+				const canChoose = !git && errorTag(failure) === "NotAGitRepositoryError";
+				setOffer(canChoose);
+				setError(canChoose ? null : errorMessage(failure));
+			},
+		);
+		setBusy(false);
+	};
 	return (
 		<form
 			className="flex flex-col gap-3"
-			onSubmit={async (event) => {
+			onSubmit={(event) => {
 				event.preventDefault();
-				setBusy(true);
-				await addProject(path.trim(), offer).then(
-					(project) => added(project.id),
-					(failure: unknown) => {
-						const canInit = !offer && errorTag(failure) === "NotAGitRepositoryError";
-						setOffer(canInit);
-						setError(
-							canInit
-								? "This folder needs local Git history. Initialize it without adding files or connecting to GitHub?"
-								: errorMessage(failure),
-						);
-					},
-				);
-				setBusy(false);
+				void open(offer ? "initialize" : undefined);
 			}}
 		>
 			<FolderField
@@ -123,10 +122,26 @@ const ExistingFolder = () => {
 					setPath(next);
 				}}
 			/>
+			{offer && (
+				<div role="status">
+					<p className="text-sm">This folder has no Git history.</p>
+					<p className="text-xs text-muted-foreground">
+						Without Git you can chat, browse files and use the terminal. Diffs, undo, worktrees and pull requests need
+						Git.
+					</p>
+				</div>
+			)}
 			{error === null ? null : <p className="text-xs text-destructive">{error}</p>}
-			<Button type="submit" variant="default" className="self-end" disabled={busy || path.trim() === ""}>
-				{offer ? "Initialize locally and open" : "Open folder"}
-			</Button>
+			<div className="flex flex-wrap justify-end gap-2">
+				{offer && (
+					<Button variant="secondary" disabled={busy} onClick={() => void open("withoutGit")}>
+						Open without Git
+					</Button>
+				)}
+				<Button type="submit" variant="default" disabled={busy || path.trim() === ""}>
+					{offer ? "Initialize Git and open" : "Open folder"}
+				</Button>
+			</div>
 		</form>
 	);
 };

@@ -445,11 +445,23 @@ export const sessionTitle = (session: AgentSession) =>
 
 // Projects
 
-export const addProject = async (path: string, initialize = false) => {
-	const project = await callDaemon((daemon) => daemon.addProject({ path, ...(initialize ? { initialize } : {}) }));
+export const addProject = async (path: string, git?: "initialize" | "withoutGit") => {
+	const project = await callDaemon((daemon) => daemon.addProject({ path, ...(git ? { [git]: true } : {}) }));
 	setState((current) => ({ projects: { ...current.projects, [project.id]: project } }));
 	return project;
 };
+
+// Turns a folder project into a Git project in place. Its workspaces gain a branch, so they are read again.
+export const initializeGit = async (project: Project) => {
+	await addProject(project.path, "initialize");
+	const workspaces = await callDaemon((daemon) => daemon.listWorkspaces({ projectId: project.id }));
+	setState((current) => ({
+		workspaces: { ...current.workspaces, ...Object.fromEntries(workspaces.map((w) => [w.id, w])) },
+	}));
+};
+
+export const isFolderWorkspace = (current: AppState, workspaceId: string | undefined) =>
+	current.projects[current.workspaces[workspaceId ?? ""]?.projectId ?? ""]?.kind === "folder";
 
 export const createProject = async (parentPath: string, name: string) => {
 	const project = await callDaemon((daemon) => daemon.createProject({ parentPath, name }));

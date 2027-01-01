@@ -43,12 +43,14 @@ const useCommands = (): ReadonlyArray<PaletteCommand> => {
 		};
 		return [
 			{ id: "thread", group: "Actions", label: "New thread", run: startCurrentThread },
-			...Object.values(projects).map((project) => ({
-				id: `workspace:${project.id}`,
-				group: "Actions",
-				label: `New workspace in ${project.name}`,
-				run: () => openDialog({ kind: "newWorkspace", projectId: project.id }),
-			})),
+			...Object.values(projects)
+				.filter((project) => project.kind === "git")
+				.map((project) => ({
+					id: `workspace:${project.id}`,
+					group: "Actions",
+					label: `New workspace in ${project.name}`,
+					run: () => openDialog({ kind: "newWorkspace", projectId: project.id }),
+				})),
 			{ id: "project", group: "Actions", label: "Add a project", run: () => openDialog({ kind: "newProject" }) },
 			{
 				id: "panel",
