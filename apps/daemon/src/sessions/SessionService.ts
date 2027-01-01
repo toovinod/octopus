@@ -1161,6 +1161,27 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
 
+		// Unlike sendMessage with steer, a message the turn cannot take is not queued here, so its caller can keep it
+		// safely across a restart. An agent that is not running is never started for it.
+		const steerMessage = Effect.fn("SessionService.steerMessage")(
+			function* (sessionId: string, id: string, text: string) {
+				const row = yield* getRow(sessionId);
+				const runtime = runtimes.get(sessionId);
+				if (runtime === undefined || runtime.ending) return "unavailable" as const;
+				const prepare = saveTurnCheckpoint(sessionId, id).pipe(
+					Effect.andThen(verifyBinding(row)),
+					Effect.mapError(
+						() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+					),
+					Effect.asVoid,
+				);
+				return yield* runtime.handle
+					.steerMessage({ id, text, images: [] }, prepare)
+					.pipe(Effect.mapError(toUnavailable(runtime.agent)));
+			},
+			(effect, sessionId) => withProcessLock(sessionId, effect),
+		);
+
 		const listCommands = Effect.fn("SessionService.listCommands")(
 			function* (sessionId: string) {
 				const runtime = yield* ensureRuntime(sessionId);
@@ -2023,6 +2044,8 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				),
 			sendMessage: (...args: Parameters<typeof sendMessage>) =>
 				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, sendMessage(...args))),
+			steerMessage: (...args: Parameters<typeof steerMessage>) =>
+				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, steerMessage(...args))),
 			// It can start the agent, so like sendMessage it may not race an archive.
 			listCommands: (sessionId: string) =>
 				Effect.flatMap(getRow(sessionId), (row) => workspaceLock.starting(row.workspaceId, listCommands(sessionId))),

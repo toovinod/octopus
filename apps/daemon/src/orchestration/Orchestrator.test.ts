@@ -1,23 +1,23 @@
+import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
+import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
-import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
+import { Deferred, Effect, Fiber, FileSystem, Schedule } from "effect";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
+import { agentSession, taskEffect } from "../database/schema.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
-import type { AgentAdapter } from "../agents/AgentAdapter.ts";
-import { Effect, Fiber, FileSystem, Schedule } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { waitingFor } from "@repo/contracts/TaskRpcs";
-import { taskEffect } from "../database/schema.ts";
 import { Orchestrator } from "./Orchestrator.ts";
+import { eq, inArray, sql } from "drizzle-orm";
 import { makeTaskStore } from "./TaskStore.ts";
 import { SecureRandom } from "effect/crypto";
 import { runGit } from "../git/runGit.ts";
 import { expect, test } from "bun:test";
-import { inArray } from "drizzle-orm";
 import { join } from "node:path";
 
 test("startup delivers a pending follow-up even if the first turn finished while starting", () =>
@@ -153,6 +153,8 @@ const delegationHarness = <A, E>(
 	}) => Effect.Effect<A, E, import("../testing/runServiceTest.ts").Services>,
 	data = join(dir, "data"),
 	git = true,
+	claude: AgentAdapter = makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
+	childShutdown?: Effect.Effect<void>,
 ) => {
 	const tools: (TaskInvoke | undefined)[] = [];
 	const base = makeReplayAdapter({
@@ -164,12 +166,14 @@ const delegationHarness = <A, E>(
 		capabilities: { ...base.capabilities, modes: [...base.capabilities.modes, "readOnly"] },
 		startSession(input) {
 			tools.push(input.taskInvoke);
-			return base.startSession(input);
+			return childShutdown && tools.length === 2
+				? Effect.addFinalizer(() => childShutdown).pipe(Effect.andThen(base.startSession(input)))
+				: base.startSession(input);
 		},
 	};
 	return withServices(
 		data,
-		testAgentServices({ codex, claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }) }),
+		testAgentServices({ codex, claude }),
 	)(
 		Effect.gen(function* () {
 			const projects = yield* ProjectService;
@@ -191,7 +195,11 @@ const delegationHarness = <A, E>(
 };
 const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, timeout = "5 seconds" as const) =>
 	read.pipe(Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: done }), Effect.timeout(timeout));
-const delegate = (invoke: TaskInvoke, requestId: string, extra: { dependsOn?: string[] } = {}) =>
+const delegate = (
+	invoke: TaskInvoke,
+	requestId: string,
+	extra: { dependsOn?: string[]; coordinate?: boolean; isolation?: "isolated"; effort?: string } = {},
+) =>
 	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}`, ...extra }).pipe(
 		Effect.map((r) => {
 			if (!r.success) throw Error(r.text);
@@ -211,6 +219,189 @@ const finishChild = (taskId: string) =>
 			(t) => t?.status === "completed",
 		);
 	}).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+test(
+	"lead retry waits for shutdown, keeps files and reports only failed dependents once",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const stopping = yield* Deferred.make<void>();
+				const release = yield* Deferred.make<void>();
+				yield* delegationHarness(
+					dir,
+					({ invoke }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const fs = yield* FileSystem.FileSystem;
+							const taskId = yield* delegate(invoke, "worker", { isolation: "isolated", effort: "high" });
+							const old = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval");
+							const { path } = yield* (yield* WorkspaceService).get(old.executionWorkspaceId ?? "");
+							yield* fs.writeFileString(join(path, "progress"), "partial");
+							const dependent = yield* delegate(invoke, "blocked", { dependsOn: [taskId] });
+							const stop = callTask(invoke, "task_cancel", { taskId, requestId: "stop" });
+							expect((yield* stop).success).toBe(true);
+							yield* Deferred.await(stopping).pipe(Effect.timeout("5 seconds"));
+							yield* until(store.get(dependent), (t) => t.status === "failed");
+							const args = { taskId, requestId: "again", text: "Continue from progress" };
+							const response = yield* callTask(invoke, "task_retry", args);
+							expect(response.success).toBe(true);
+							expect(JSON.parse(response.text)).toEqual({ taskId, status: "queued", failedDependents: [dependent] });
+							// A different checkout starts while this one is held by the old session.
+							const other = yield* delegate(invoke, "other");
+							yield* until(store.get(other), (t) => t.status === "awaitingApproval");
+							expect((yield* store.get(taskId)).status).toBe("queued");
+							yield* Deferred.succeed(release, undefined);
+							const next = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval");
+							expect(next.attempt).toBe(old.attempt + 1);
+							expect(next.sessionId).not.toBe(old.sessionId);
+							expect((yield* stop).success).toBe(true);
+							expect((yield* store.get(taskId)).status).toBe("awaitingApproval");
+							expect(next.executionWorkspaceId).toBe(old.executionWorkspaceId);
+							expect([
+								next.agent,
+								next.providerInstanceId,
+								next.providerAuthEpoch,
+								next.billing,
+								next.model,
+								next.effort,
+							]).toEqual([
+								old.agent,
+								old.providerInstanceId,
+								old.providerAuthEpoch,
+								old.billing,
+								old.model,
+								old.effort,
+							]);
+							expect(yield* fs.readFileString(join(path, "progress"))).toBe("partial");
+							const history = yield* (yield* SessionService).history(next.sessionId ?? "", null, 100);
+							expect(history.some(({ event }) => event.type === "user.message" && event.text.includes(args.text))).toBe(
+								true,
+							);
+							expect((yield* store.get(dependent)).status).toBe("failed");
+							expect(
+								(yield* callTask(invoke, "task_retry", { taskId: dependent, requestId: "retry-dependent" })).success,
+							).toBe(true);
+							expect((yield* store.get(dependent)).status).toBe("queued");
+							yield* (yield* Orchestrator).control(taskId, "cancel", "");
+							expect(yield* callTask(invoke, "task_retry", args)).toEqual(response);
+							expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "after-user" })).success).toBe(false);
+							expect((yield* store.get(taskId)).status).toBe("cancelled");
+							expect(yield* (yield* Orchestrator).control(taskId, "retry", "")).toBe("Queued.");
+							yield* until(store.get(taskId), (t) => t.status === "awaitingApproval" && t.attempt === 3);
+						}).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.provide(SecureRandom.layerWebCrypto)),
+					undefined,
+					true,
+					undefined,
+					Deferred.succeed(stopping, undefined).pipe(Effect.andThen(Deferred.await(release))),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"lead retries an interrupted helper but a user stop through its parent stays in force",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const taskId = yield* delegate(invoke, "helper");
+					const task = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval");
+					yield* sessions.interrupt(task.sessionId ?? "");
+					yield* until(store.get(taskId), (t) => t.status === "interrupted");
+					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "retry" })).success).toBe(true);
+					yield* until(store.get(taskId), (t) => t.status === "awaitingApproval" && t.attempt === 2);
+					yield* (yield* Orchestrator).control(task.parentId ?? "", "cancel", "");
+					expect((yield* store.get(taskId)).cancelledBySessionId).toBeNull();
+					// Resume the same conversation so the tool reaches the ownership and cancellation checks.
+					yield* until(sessions.findSession(workspaceId, lead), (s) => s?.status === "interrupted");
+					yield* sessions.sendMessage(lead, "continue", [], false);
+					yield* until(sessions.findSession(workspaceId, lead), (s) => s?.status === "awaitingApproval");
+					const denied = yield* callTask(invoke, "task_retry", { taskId, requestId: "retry-again" });
+					expect(denied.success).toBe(false);
+					expect(denied.text).toContain("Only the user");
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
+
+test(
+	"lead stop protects a nested user task and cancels two levels of helpers including queued work",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke, tools }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const tasks = yield* Orchestrator;
+					const coordinator = Effect.fnUntraced(function* (parent: TaskInvoke, key: string, index: number) {
+						const id = yield* delegate(parent, key, { coordinate: true });
+						yield* until(store.get(id), (t) => t.status === "awaitingApproval");
+						const child = tools[index];
+						if (!child) return yield* Effect.die("Missing coordinator");
+						return { id, child };
+					});
+					const one = yield* coordinator(invoke, "one", 1);
+					const two = yield* coordinator(one.child, "two", 2);
+					const three = yield* delegate(two.child, "three");
+					yield* until(store.get(three), (t) => t.status === "awaitingApproval");
+					const waiting = yield* delegate(two.child, "waiting", { dependsOn: [three] });
+					const manual = yield* tasks.control(
+						two.id,
+						"delegate",
+						JSON.stringify({ agent: "codex", model: "replay", prompt: "Keep this running", isolated: false }),
+					);
+					const stop = callTask(invoke, "task_cancel", { taskId: one.id });
+					const refused = yield* stop;
+					expect(refused.success).toBe(false);
+					expect(refused.text).toContain(manual);
+					expect(refused.text).toContain("Keep this running");
+					expect((yield* store.get(three)).status).toBe("awaitingApproval");
+					yield* tasks.control(manual, "cancel", "");
+					// What the user's task delegated stays the user's after that task ended.
+					const { id: usersHelper } = yield* store.create(
+						{
+							workspaceId: (yield* store.get(manual)).workspaceId,
+							agent: "codex",
+							model: "replay",
+							prompt: "The user's helper",
+							parentId: manual,
+							dependsOn: [three],
+							isolated: false,
+							checkpoint: null,
+						},
+						"session-of-the-users-task",
+					);
+					expect((yield* stop).text).toContain(usersHelper);
+					yield* tasks.control(usersHelper, "cancel", "");
+					// A stop that fails halfway, here at the last task it writes, must not leave some of them stopped.
+					const database = yield* LocalDatabase;
+					yield* database.query((db) =>
+						db.run(
+							sql.raw(
+								`create trigger blockStop before update on task when new.status = 'cancelled' and new.id = '${one.id}' begin select raise(abort, 'stop here'); end`,
+							),
+						),
+					);
+					expect((yield* stop).success).toBe(false);
+					expect((yield* store.get(three)).status).toBe("awaitingApproval");
+					expect((yield* store.get(waiting)).status).toBe("queued");
+					yield* database.query((db) => db.run(sql.raw("drop trigger blockStop")));
+					expect((yield* stop).success).toBe(true);
+					expect((yield* store.inbox(two.id)).map((d) => d.status)).toEqual(["retained", "retained"]);
+					for (const id of [one.id, two.id, three, waiting]) expect((yield* store.get(id)).status).toBe("cancelled");
+					expect((yield* store.get(waiting)).attempt).toBe(0);
+					expect(
+						(yield* callTask(two.child, "delegate_task", { requestId: "late", role: "research", prompt: "late" }))
+							.success,
+					).toBe(false);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			),
+		),
+	30000,
+);
 
 test(
 	"results for a stopped lead are retained and readable",
@@ -813,47 +1004,57 @@ test(
 	30000,
 );
 
-test(
-	"capturing leaves other task tools responsive and rechecks the lead before creating the child",
-	() =>
-		runInTempDir((dir) =>
-			delegationHarness(dir, ({ invoke, lead, workspaceId }) =>
-				Effect.gen(function* () {
-					const fs = yield* FileSystem.FileSystem;
-					const { path } = yield* (yield* WorkspaceService).get(workspaceId);
-					// Git waits in this filter while it reads the file, until the test opens the gate.
-					const reading = join(dir, "reading");
-					const gate = join(dir, "gate");
-					yield* fs.writeFileString(join(path, ".gitattributes"), "slow.txt filter=slow\n");
-					yield* fs.writeFileString(join(path, "slow.txt"), "one\n");
-					yield* runGit(path, ["add", "."]);
-					yield* runGit(path, ["commit", "-m", "slow"]);
-					yield* fs.writeFileString(join(path, "slow.txt"), "changed\n");
-					yield* runGit(path, [
-						"config",
-						"filter.slow.clean",
-						`touch '${reading}'; while [ ! -e '${gate}' ]; do sleep 0.02; done; cat`,
-					]);
-					const pending = yield* callTask(invoke, "delegate_task", {
-						requestId: "slow",
-						role: "review",
-						prompt: "review",
-						isolation: "snapshot",
-					}).pipe(Effect.forkChild);
-					yield* until(fs.exists(reading), (there) => there);
-					const listed = yield* callTask(invoke, "task_list", {}).pipe(Effect.timeout("2 seconds"));
-					expect(listed.text).toBe("[]");
-					yield* (yield* SessionService).stop(lead);
-					yield* fs.writeFileString(gate, "");
-					const refused = yield* Fiber.join(pending);
-					expect(refused.success).toBe(false);
-					expect(refused.text).toContain("Inactive conversation");
-					expect((yield* (yield* Orchestrator).list(workspaceId)).filter((t) => t.role === "review")).toEqual([]);
-				}),
+for (const nested of [false, true])
+	test(
+		`capturing rechecks the stopped ${nested ? "helper" : "conversation"} before creating the child`,
+		() =>
+			runInTempDir((dir) =>
+				delegationHarness(dir, ({ invoke, lead, workspaceId, tools }) =>
+					Effect.gen(function* () {
+						const helper = nested ? yield* delegate(invoke, "helper", { coordinate: true }) : undefined;
+						if (helper)
+							yield* until((yield* Orchestrator).list(workspaceId), (rows) =>
+								rows.some((t) => t.id === helper && t.status === "awaitingApproval"),
+							);
+						const caller = helper ? tools[1] : invoke;
+						if (!caller) return yield* Effect.die("Missing lead");
+						if (helper) yield* delegate(caller, "already-running");
+						const fs = yield* FileSystem.FileSystem;
+						const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+						// Git waits in this filter while it reads the file, until the test opens the gate.
+						const reading = join(dir, "reading");
+						const gate = join(dir, "gate");
+						yield* fs.writeFileString(join(path, ".gitattributes"), "slow.txt filter=slow\n");
+						yield* fs.writeFileString(join(path, "slow.txt"), "one\n");
+						yield* runGit(path, ["add", "."]);
+						yield* runGit(path, ["commit", "-m", "slow"]);
+						yield* fs.writeFileString(join(path, "slow.txt"), "changed\n");
+						yield* runGit(path, [
+							"config",
+							"filter.slow.clean",
+							`touch '${reading}'; while [ ! -e '${gate}' ]; do sleep 0.02; done; cat`,
+						]);
+						const pending = yield* callTask(caller, "delegate_task", {
+							requestId: "slow",
+							role: "review",
+							prompt: "review",
+							isolation: "snapshot",
+						}).pipe(Effect.forkChild);
+						yield* until(fs.exists(reading), (there) => there);
+						const listed = yield* callTask(caller, "task_list", {}).pipe(Effect.timeout("2 seconds"));
+						expect(JSON.parse(listed.text)).toHaveLength(helper ? 1 : 0);
+						if (helper) yield* callTask(invoke, "task_cancel", { taskId: helper });
+						else yield* (yield* SessionService).stop(lead);
+						yield* fs.writeFileString(gate, "");
+						const refused = yield* Fiber.join(pending);
+						expect(refused.success).toBe(false);
+						expect(refused.text).toContain(helper ? "Inactive lead" : "Inactive conversation");
+						expect((yield* (yield* Orchestrator).list(workspaceId)).filter((t) => t.role === "review")).toEqual([]);
+					}),
+				),
 			),
-		),
-	30000,
-);
+		30000,
+	);
 
 const coverageOf = (invoke: TaskInvoke, taskId: string) =>
 	Effect.forEach(["task_status", "task_result", "task_wait"], (name) =>
@@ -1097,3 +1298,343 @@ test(
 		),
 	30000,
 );
+
+// A Claude helper whose first turn replays `opening`, then stays open until `gate` is opened. Each message after it
+// gets the reply "corrected" in a turn of its own.
+const steerableHelper = (steerTurn: ReplayControl["steerTurn"], opening: AgentEvent[] = []) => {
+	const gate = Deferred.makeUnsafe<void>();
+	const claude = makeReplayAdapter(
+		{
+			kind: "claude",
+			nativeSessionId: "helper",
+			turns: [
+				[...opening, { type: "message.completed", itemId: "working", text: "working" }, ...reply("first")],
+				reply("corrected"),
+			],
+		},
+		{
+			steerTurn,
+			beforeEvent: (event) =>
+				event.type === "message.completed" && event.text === "first" ? Deferred.await(gate) : Effect.void,
+		},
+	);
+	return { claude, gate };
+};
+const delegateHelper = (invoke: TaskInvoke) =>
+	callTask(invoke, "delegate_task", {
+		requestId: "helper",
+		role: "research",
+		agent: "claude",
+		model: "replay",
+		prompt: "read",
+	}).pipe(Effect.map((r) => (JSON.parse(r.text) as { taskId: string }).taskId));
+// The task runs as soon as its prompt is sent, the turn only once the agent works on it.
+const helperAtWork = (taskId: string) =>
+	Effect.gen(function* () {
+		const store = yield* makeTaskStore;
+		const child = yield* until(store.get(taskId), (t) => t.status === "running" && !!t.sessionId);
+		yield* until((yield* SessionService).history(child.sessionId ?? "", null, 100), (rows) =>
+			rows.some(({ event }) => event.type === "message.completed"),
+		);
+		return child;
+	}).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+const redirect = (invoke: TaskInvoke, taskId: string, requestId = "redirect") =>
+	callTask(invoke, "task_redirect", { taskId, text: "Use the new API", requestId }).pipe(
+		Effect.map((r) => (r.success ? JSON.parse(r.text) : r.text)),
+	);
+const redirectsIn = (sessionId: string | null) =>
+	leadMessages(sessionId ?? "").pipe(Effect.map((texts) => texts.filter((text) => text.includes("Use the new API"))));
+const deliveryRows = (taskId: string) =>
+	LocalDatabase.pipe(
+		Effect.flatMap((database) =>
+			database.query((db) =>
+				db
+					.select({ kind: taskEffect.kind, status: taskEffect.status })
+					.from(taskEffect)
+					.where(inArray(taskEffect.taskId, [taskId])),
+			),
+		),
+		Effect.map((rows) => rows.filter((row) => row.kind === "redirect").map((row) => row.status)),
+	);
+
+test("a redirect reaches a helper's running turn once", () => {
+	const taken: string[] = [];
+	const helper = steerableHelper((message) =>
+		Effect.sync(() => {
+			taken.push(message.text);
+			return true;
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					const sent = yield* Effect.all([redirect(invoke, taskId), redirect(invoke, taskId)], {
+						concurrency: "unbounded",
+					});
+					expect(sent).toEqual([
+						{ taskId, delivery: "steered" },
+						{ taskId, delivery: "steered" },
+					]);
+					expect(taken).toHaveLength(1);
+					expect(taken[0]).toContain("Use the new API");
+					const tasks = yield* Orchestrator;
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs", "user")).toBe("Sent.");
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs", "user")).toBe("Sent.");
+					expect(taken).toHaveLength(2);
+
+					yield* Deferred.succeed(helper.gate, undefined);
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					expect(done.result).toBe("first");
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "steered" });
+					expect(yield* redirect(invoke, taskId, "late")).toContain("Only a working task");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+					expect(yield* deliveryRows(taskId)).toEqual(["steered", "steered"]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect that loses the race with the turn's end gets its own turn before the task completes", () => {
+	const arrived = Deferred.makeUnsafe<void>();
+	const refuse = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(() =>
+		Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(refuse)), Effect.as(false)),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke, workspaceId }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					const sending = yield* redirect(invoke, taskId).pipe(Effect.forkChild);
+					yield* Deferred.await(arrived);
+					yield* Deferred.succeed(helper.gate, undefined);
+					yield* until(
+						sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""),
+						(s) => s?.status === "idle",
+					);
+					// Other tools still answer while the send is open, and the ended turn does not complete the task.
+					yield* delegate(invoke, "other").pipe(Effect.timeout("2 seconds"));
+					yield* until(store.list(workspaceId), (rows) =>
+						rows.some((t) => t.agent === "codex" && !t.conversation && t.status === "awaitingApproval"),
+					);
+					expect((yield* store.get(taskId)).status).toBe("running");
+					yield* Deferred.succeed(refuse, undefined);
+					expect(yield* Fiber.join(sending)).toEqual({ taskId, delivery: "queued" });
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					expect(done.result).toBe("corrected");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+					expect(yield* deliveryRows(taskId)).toEqual(["sent"]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("redirects during startup and during an approval wait, leave the approval open and then reach the turn", () => {
+	const taken: string[] = [];
+	const starting = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(
+		(message) =>
+			Effect.sync(() => {
+				taken.push(message.text);
+				return true;
+			}),
+		(commandWithApproval.turns[0] ?? []).filter((event) => event.type === "approval.requested"),
+	);
+	const claude: AgentAdapter = {
+		...helper.claude,
+		startSession: (input) => Deferred.await(starting).pipe(Effect.andThen(helper.claude.startSession(input))),
+	};
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const tasks = yield* Orchestrator;
+					const taskId = yield* delegateHelper(invoke);
+					yield* until(store.get(taskId), (t) => t.status === "starting" && !!t.sessionId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					yield* Deferred.succeed(starting, undefined);
+					const child = yield* until(store.get(taskId), (t) => t.status === "awaitingApproval");
+					expect(yield* tasks.control(taskId, "redirect", "Also check the docs")).toBe("Queued.");
+					yield* Effect.sleep("300 millis");
+					expect(taken).toEqual([]);
+					expect((yield* store.get(taskId)).status).toBe("awaitingApproval");
+					yield* sessions.respondToApproval(child.sessionId ?? "", "0", "allowOnce");
+					yield* until(
+						Effect.sync(() => taken.length),
+						(count) => count === 2,
+					);
+					expect(taken[0]).toContain("Use the new API");
+					expect(taken[1]).toContain("Also check the docs");
+					yield* Deferred.succeed(helper.gate, undefined);
+					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("first");
+					expect(yield* redirectsIn(child.sessionId)).toHaveLength(1);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			claude,
+		),
+	);
+}, 30000);
+
+test("a redirect whose arrival is unknown is uncertain and never sent again by itself", () => {
+	let attempts = 0;
+	const helper = steerableHelper(() =>
+		Effect.suspend(() => {
+			attempts++;
+			return Effect.fail(new AgentProcessError({ message: "No answer in time.", cause: null }));
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					const child = yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "uncertain" });
+					yield* Deferred.succeed(helper.gate, undefined);
+					const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+					// The lead must not take the answer as one that followed the redirect.
+					expect(done.result).toStartWith("first\n\n[Octopus: a redirect may not have reached");
+					expect(attempts).toBe(1);
+					expect(yield* redirectsIn(child.sessionId)).toEqual([]);
+					expect((yield* (yield* Orchestrator).inbox(taskId)).map((d) => [d.kind, d.status])).toEqual([
+						["redirect", "uncertain"],
+					]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect the agent refuses is asked once, then gets its own turn", () => {
+	let attempts = 0;
+	const helper = steerableHelper(() =>
+		Effect.suspend(() => {
+			attempts++;
+			return Effect.fail(new AgentProtocolError({ message: "No.", cause: null }));
+		}),
+	);
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const taskId = yield* delegateHelper(invoke);
+					yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					yield* Effect.sleep("1500 millis");
+					expect(attempts).toBe(1);
+					yield* Deferred.succeed(helper.gate, undefined);
+					expect((yield* until(store.get(taskId), (t) => t.status === "completed")).result).toBe("corrected");
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "sent" });
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a redirect the task never took is reported, and a chat in plan mode cannot direct a writer", () => {
+	const helper = steerableHelper(() => Effect.succeed(false));
+	return runInTempDir((dir) =>
+		delegationHarness(
+			dir,
+			({ invoke, lead }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const sessions = yield* SessionService;
+					const taskId = yield* delegateHelper(invoke);
+					yield* helperAtWork(taskId);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "queued" });
+					expect((yield* callTask(invoke, "task_cancel", { taskId })).success).toBe(true);
+					expect(yield* redirect(invoke, taskId)).toEqual({ taskId, delivery: "notSent" });
+
+					yield* store.save(yield* store.get(taskId), { role: "implementation" });
+					const database = yield* LocalDatabase;
+					const setMode = (mode: "plan" | "ask") =>
+						database.query((db) => db.update(agentSession).set({ mode }).where(eq(agentSession.id, lead)));
+					yield* setMode("plan");
+					const cannotEdit = "Read-only sessions cannot authorize edits";
+					const text = "Edit it";
+					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "planning" })).text).toContain(cannotEdit);
+					// A message to a finished writer would start it again, and a redirect would steer a working one.
+					for (const [name, status] of [
+						["task_message", "completed"],
+						["task_redirect", "running"],
+					] as const) {
+						yield* store.save(yield* store.get(taskId), { status });
+						expect((yield* callTask(invoke, name, { taskId, requestId: name, text })).text).toContain(cannotEdit);
+						yield* store.save(yield* store.get(taskId), { status: "cancelled" });
+					}
+					yield* setMode("ask");
+					expect((yield* callTask(invoke, "task_retry", { taskId, requestId: "asking" })).success).toBe(true);
+					expect(yield* sessions.findSession((yield* store.get(taskId)).workspaceId, lead)).toMatchObject({
+						mode: "ask",
+					});
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			undefined,
+			undefined,
+			helper.claude,
+		),
+	);
+}, 30000);
+
+test("a restart in the middle of a redirect reports it uncertain instead of sending it again", () => {
+	const arrived = Deferred.makeUnsafe<void>();
+	const helper = steerableHelper(() => Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Effect.never)));
+	return runInTempDir((dir) =>
+		Effect.gen(function* () {
+			const data = join(dir, "data");
+			const taskId = yield* delegationHarness(
+				dir,
+				({ invoke }) =>
+					Effect.gen(function* () {
+						const id = yield* delegateHelper(invoke);
+						yield* helperAtWork(id);
+						yield* redirect(invoke, id).pipe(Effect.forkChild);
+						yield* Deferred.await(arrived);
+						return id;
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				data,
+				undefined,
+				helper.claude,
+			);
+			yield* withServices(data)(
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore;
+					const child = yield* until(store.get(taskId), (t) => t.status !== "running");
+					expect(child.status).toBe("interrupted");
+					expect(child.result).toContain("follow-up");
+					expect(yield* deliveryRows(taskId)).toEqual(["uncertain"]);
+					yield* Effect.sleep("300 millis");
+					expect(yield* redirectsIn(child.sessionId)).toEqual([]);
+				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+			);
+		}),
+	);
+}, 30000);

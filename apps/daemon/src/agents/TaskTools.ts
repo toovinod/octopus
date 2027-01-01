@@ -78,10 +78,24 @@ const definitions = [
 	["task_result", "Read a task's result.", Schema.Struct({ taskId })],
 	[
 		"task_message",
-		"Send a follow-up to a task. Reuse requestId only for retries.",
+		"Send a follow-up to a task, for after its current turn. Reuse requestId only for retries.",
 		Schema.Struct({ taskId, text: Schema.String, requestId }),
 	],
-	["task_cancel", "Cancel a task.", Schema.Struct({ taskId })],
+	[
+		"task_redirect",
+		"Correct a working task during its current turn. The delivery in the reply is steered when the agent took it, queued when it waits, as during startup, an approval or for the next turn, uncertain when it may not have arrived, or notSent when the task ended first. Repeating a request can also show sent once it got its own turn. Never resend a queued or uncertain redirect. It does not answer approvals. Reuse requestId only for retries.",
+		Schema.Struct({ taskId, text: Schema.String, requestId }),
+	],
+	[
+		"task_retry",
+		"Retry a failed or interrupted helper, or one you cancelled, in its existing checkout. Optionally say what to change. Retry failedDependents separately. Reuse requestId only for retries.",
+		Schema.Struct({ taskId, requestId, text: Schema.optionalKey(Schema.String) }),
+	],
+	[
+		"task_cancel",
+		"Stop a helper and its delegated descendants unless a user-created task below it is active.",
+		Schema.Struct({ taskId, requestId: Schema.optionalKey(requestId) }),
+	],
 	["task_list", "List this lead's tasks.", Schema.Struct({})],
 ] as const;
 

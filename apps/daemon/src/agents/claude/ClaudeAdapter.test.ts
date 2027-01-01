@@ -132,6 +132,26 @@ const makeFakeQuery = (permissions: Array<PermissionResult>) =>
 						};
 						continue;
 					}
+					if (text.includes("steer mid-tool")) {
+						// Recorded from claude 2.1.358: a message sent while a tool runs joins the running turn, whose one
+						// result names the message that started it and lists both.
+						yield {
+							type: "assistant",
+							parent_tool_use_id: null,
+							message: { id: "msg_s1", content: [{ type: "text", text: "Running" }] },
+						};
+						const steer = await input.next();
+						if (steer.done) return;
+						prompts.push(steer.value);
+						yield {
+							type: "result",
+							subtype: "success",
+							uuid: "result-s1",
+							user_message_uuid: user.uuid,
+							user_message_uuids: [user.uuid, steer.value.uuid],
+						};
+						continue;
+					}
 					if (text.includes("steer me")) {
 						// Recorded from claude 2.1.332: a message sent while a turn streams, or just after its last
 						// assistant message, runs as its own turn with its own result after the running one's.
@@ -1088,6 +1108,18 @@ describe("ClaudeAdapter", () => {
 			}),
 		);
 		expect(stopsBeforeSteerTurn.splice(0)).toEqual([1, 1]);
+	});
+
+	test("a steer that claude takes into the running turn ends with that turn's only result", async () => {
+		const events = await runSession((handle) =>
+			Effect.gen(function* () {
+				yield* handle.sendMessage(userMessage("steer mid-tool"));
+				yield* takeUntil(handle, "message.completed");
+				yield* handle.sendMessage(userMessage("also say DONE"), { steer: true });
+				return yield* takeUntil(handle, "turn.completed");
+			}),
+		);
+		expect(events.at(-1)).toMatchObject({ type: "turn.completed", turnId: "result-s1" });
 	});
 
 	test("a steer that claude runs as its own turn ends with the turn it was sent into", async () => {

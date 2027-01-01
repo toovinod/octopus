@@ -19,6 +19,12 @@ Follow [DaemonRpcHandlers](../../apps/daemon/src/rpc/DaemonRpcHandlers.ts) for c
 
 Ordinary trusted chats obtain tools at provider startup. The daemon creates a supervision record on first delegation. Existing sessions with a provider-native tool catalog may need a fresh conversation. [Local routing](../proposals/v2/delegation-audit.md#local-routing-boundary) describes project settings, worker overrides and unsupported routes. Explicitly instructed coordinators receive delegation tools. A shared Codex reader stays in read-only mode. Its checkout is live and can change during analysis.
 
+A lead's `task_cancel` stops the whole delegated subtree, including queued and starting helpers. An active user-created task anywhere below the target blocks the entire stop. The error identifies it by ID and a short prompt. The user's Cancel still reaches every descendant. Work that a user-created task delegated counts as the user's, also after that task ended. The stop is one commit, so a daemon that ends during it leaves every task running or every task cancelled. Supply a `requestId` to repeat a stop safely, also after the helper started a new attempt. Receipts belong to the lead's session, so a lead that is itself retried starts with none.
+
+`task_retry` requires a `taskId` and a fresh `requestId`. Optional `text` gives instructions for the new attempt. The reply lists the lead's helpers that failed solely because of this task in `failedDependents`. Retry those separately. Reusing the same request and payload returns the original reply.
+
+A lead in plan or read-only mode cannot retry, message or redirect an implementation helper, because that would authorize edits. It can still stop one.
+
 ### Snapshots of uncommitted work
 
 `delegate_task` with `isolation: "snapshot"` gives a `research` or `review` child its own checkout of the lead's uncommitted work.
@@ -39,6 +45,18 @@ For any other isolated child it holds the changed paths (first 40 and a count) o
 It describes the moment of delegation. If Git cannot list those changes, the child is still created and the daemon logs a warning.
 
 The default [turn lifecycle](../../apps/daemon/src/agents/makeAgentSession.ts) has no idle cutoff. A caller may provide an explicit watchdog policy. A wait RPC timeout ends only the wait.
+
+### Redirect a working helper
+
+`task_redirect` and the `redirect` control send a message into a helper's running turn. `task_message` still waits for the turn to end.
+A redirect is accepted only while the task is `starting`, `running` or `awaitingApproval`.
+
+- The message is saved as a `redirect` delivery before anything is sent, and the request's receipt holds that delivery's ID. A repeated request reports the same delivery and never sends twice.
+- `steer` in the Orchestrator sends it through `SessionService.steerMessage`, which never queues in the session, so a message that still waits is always in SQLite. The orchestrator lock is held only to claim and to settle the delivery.
+- `steered` means the agent took it during the turn. `queued` means it still waits: the turn is starting, waits on the user or has ended. Reconciliation tries again while the turn runs, and otherwise gives the message its own turn before the task can complete. A message the agent refuses is not offered again during that turn.
+- `sent` means it got its own turn. `notSent` means the task ended before the agent took it.
+- `uncertain` means the send failed without an answer, or the daemon stopped during it. It is never sent again by itself. The user settles it with `resolveDelivery`. If the task completes meanwhile, its result says that the redirect may not have arrived.
+- A redirect never answers an approval, a plan or a question, and never replaces one.
 
 ### What a review covers
 
@@ -74,7 +92,7 @@ Once the review completes, `reviewed` stays set, so a follow-up or a retry canno
 | Dispatching without confirmation        | Reconciliation can mark it interrupted. A crash between provider acceptance and local acknowledgement cannot establish whether work ran. Do not resend blindly.                                                                                                                                                                                                                                           |
 | Claimed wake on restart                 | Reconciliation looks for `(delivery <generation>)` in the lead's recent history. Found means `sent`. Otherwise the rows become `uncertain` and are never resent automatically. If the task has nothing else to do it is `interrupted`, so its earlier answer is not reported as the final one. The user resends or dismisses each with `resolveDelivery`. A stopped or retried lead accepts only dismiss. |
 | Cancelled but still busy                | Cancellation records state before asynchronous session shutdown finishes. The scheduler tracks stopping sessions. Check process exit and workspace ownership separately.                                                                                                                                                                                                                                  |
-| Retry                                   | Failure, cancellation or interruption can return the task to the queue. It clears the session and preserves the execution workspace when present. The next start increments the attempt. Inspect prior edits.                                                                                                                                                                                             |
+| Retry                                   | The user can retry failed, interrupted or cancelled tasks. A lead can retry its own failed or interrupted helpers and those it cancelled itself. Missing cancellation records count as user stops. The next attempt waits for session shutdown and keeps the provider, account, model, effort, checkout and files.                                                                                        |
 | Follow-up to completed work             | A lead's task_message can reuse an idle worker session subject to session and workspace checks. A user's message control on a terminal task creates a related task.                                                                                                                                                                                                                                       |
 
 ## Handoff and inspection

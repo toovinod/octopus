@@ -110,6 +110,11 @@ Still open: the "verify candidate" step (test the merged result before it reache
 
 ### M07 — Dynamic execution and cancellation
 
+**Task control slice local.** See the [design](../../superpowers/specs/2027-01-01-m07-task-control-design.md).
+A lead or the user can redirect a working helper, retry it in place and stop it with everything below it.
+Verified live once with Claude Code leading Codex and once with Codex leading Claude Code.
+Still open: questions between agents, resume, deadlines, grants and the full combined matrix.
+
 - [ ] After M03–M06 wire agents/TaskTools.ts, orchestration/Orchestrator.ts, agents/makeAgentSession.ts and both adapter transports to Dispatch, AttemptSupervisor and ToolRegistry. Store task intent, frozen target, execution binding, run history, descendant grants and stop epochs.
 - RPC enables delegate, list, status, wait, result, message, redirect, review, handoff, question, respond, retry, resume and scoped cancel plus agent capabilities. Client shows the acting provider and live attempt. Enforce deadlines, early stop, authority intersection and independent review. Hold uncertain acceptance.
 - Expose delegation from both ordinary chat transports with optional per-child choices and no setup. Enforce scoped coordination at daemon entry. Run A01–05 and repeat M03–06 through the full path.
