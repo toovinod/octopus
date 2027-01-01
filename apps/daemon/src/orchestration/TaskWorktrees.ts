@@ -2,7 +2,7 @@ import { captureSnapshot, matchesSnapshot, uncommittedFiles } from "../checkpoin
 import { Context, Effect, FileSystem, Layer, RcMap, Schema, Semaphore } from "effect";
 import { changesSince, checkpointRef } from "../checkpoints/workspaceCheckpoints.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
-import { runWorktreeGit } from "../workspaces/runWorktreeGit.ts";
+import { inWorktreeLine } from "../workspaces/runWorktreeGit.ts";
 import { isWorktreeOf } from "../workspaces/removeWorktree.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
@@ -121,7 +121,10 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				checkpoint: Checkpoint | null,
 				sourceTaskWorkspaceId?: string,
 				snapshotCommit?: string,
+				// Asked again once the checkout's turn comes, as the task may be cancelled while it waits.
+				wanted: Effect.Effect<boolean> = Effect.succeed(true),
 			) {
+				if (!(yield* wanted)) return yield* refused("The task was stopped before its checkout was made.");
 				const target = yield* inspect(workspaceId);
 				const source = sourceTaskWorkspaceId === undefined ? target : yield* inspect(sourceTaskWorkspaceId);
 				if (sourceTaskWorkspaceId !== undefined) {
@@ -179,16 +182,20 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				if (!pinned) yield* runGit(source.path, ["update-ref", marker, start, ""]);
 				if (!tip) yield* runGit(source.path, ["update-ref", ref, start, ""]);
 				const cleanup = Effect.gen(function* () {
-					const listed = yield* runWorktreeGit(source.repositoryPath, ["worktree", "list", "--porcelain", "-z"]);
+					const listed = yield* runGit(source.repositoryPath, ["worktree", "list", "--porcelain", "-z"]);
 					if (!listed.split("\0").includes(`branch ${ref}`))
 						yield* runGit(source.path, ["update-ref", "-d", ref, start]);
-				}).pipe(Effect.catch((error) => Effect.logWarning("Could not clean up task branch", error)));
+				}).pipe(
+					// Nobody can check the branch out between the look and the removal.
+					(effect) => inWorktreeLine(source.repositoryPath, effect),
+					Effect.catch((error) => Effect.logWarning("Could not clean up task branch", error)),
+				);
 				const created = yield* workspaces
 					.create({ kind: "branch", projectId: source.projectId, branch })
 					.pipe(Effect.onError(() => (tip ? Effect.void : cleanup)));
 				return created.id;
 			},
-			(effect, id, task, _checkpoint, review?: string, _snapshot?: string) =>
+			(effect, id, task, _checkpoint, review?: string, _snapshot?: string, _wanted?: Effect.Effect<boolean>) =>
 				inLine(
 					id,
 					task,

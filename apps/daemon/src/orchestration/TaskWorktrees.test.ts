@@ -288,3 +288,18 @@ test("many checkouts start together, and a slow repository does not hold up anot
 			for (const id of ids) expect(yield* runGit((yield* workspaces.get(id)).path, ["status", "--porcelain"])).toBe("");
 		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
 	));
+
+test("archiving a task and a workspace at the same moment never waits forever", () =>
+	runServiceTest((dir) =>
+		Effect.gen(function* () {
+			const { tasks, target, workspaces } = yield* fixture(dir);
+			for (let round = 0; round < 5; round++) {
+				const id = yield* tasks.prepare(target.id, `round ${round}`, null);
+				yield* Effect.all(
+					[Effect.exit(tasks.archive(id, target.id)), Effect.exit(workspaces.archive(id, { force: false }))],
+					{ concurrency: "unbounded" },
+				).pipe(Effect.timeout("5 seconds"));
+				expect((yield* workspaces.get(id)).status).toBe("archived");
+			}
+		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+	));

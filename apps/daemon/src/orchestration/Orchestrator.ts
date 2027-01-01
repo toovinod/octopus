@@ -340,6 +340,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							task.checkpoint,
 							source?.executionWorkspaceId ?? undefined,
 							task.snapshot?.commit,
+							store.get(task.id).pipe(
+								Effect.map((row) => row.status === "starting" && row.attempt === task.attempt),
+								Effect.orElseSucceed(() => true),
+							),
 						)
 					: task.workspaceId);
 			const startCommit = task.isolated ? yield* trees.startCommit(executionWorkspaceId) : undefined;
@@ -467,16 +471,17 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			yield* launch(claimed, deps).pipe(
 				Effect.catchCause((cause) =>
 					Effect.gen(function* () {
-						yield* Effect.logError("Task launch failed", cause);
 						yield* lock.withPermit(
 							Effect.gen(function* () {
 								const current = yield* store.get(task.id);
-								if (current.status === "starting" && current.attempt === claimed.attempt)
-									yield* finish(
-										current,
-										"failed",
-										"Could not start the agent. Check workspace trust, setup, login and model.",
-									);
+								// Cancelled meanwhile, so nothing went wrong.
+								if (current.status !== "starting" || current.attempt !== claimed.attempt) return;
+								yield* Effect.logError("Task launch failed", cause);
+								yield* finish(
+									current,
+									"failed",
+									"Could not start the agent. Check workspace trust, setup, login and model.",
+								);
 							}),
 						);
 					}),

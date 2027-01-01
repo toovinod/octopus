@@ -538,8 +538,9 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					yield* Effect.logInfo("Archived workspace").pipe(Effect.annotateLogs({ workspaceId }));
 					return yield* get(workspaceId);
 				},
-				(effect, workspaceId) => workspaceLock.archiving(workspaceId, effect),
+				// The workspace's lock first, as a task archive already holds it when it gets here.
 				Semaphore.withPermit(archiveLock),
+				(effect, workspaceId) => workspaceLock.archiving(workspaceId, effect),
 				Effect.provide(services),
 			);
 
@@ -625,8 +626,8 @@ export class WorkspaceService extends Context.Service<WorkspaceService>()(
 					}
 					return yield* withForkState(yield* get(workspaceId), owner.kind);
 				},
-				(effect, workspaceId) => workspaceLock.restoring(workspaceId, effect),
 				Semaphore.withPermit(archiveLock),
+				(effect, workspaceId) => workspaceLock.restoring(workspaceId, effect),
 				Effect.provide(services),
 			);
 

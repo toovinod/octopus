@@ -1065,6 +1065,10 @@ test(
 					expect(rows.filter((row) => row.status === "cancelled").map((row) => row.id)).toEqual(stopped);
 					yield* Effect.sleep("300 millis");
 					for (const id of stopped) expect((yield* store.get(id)).status).toBe("cancelled");
+					// Eight checkouts are made at once. A task cancelled while it waited behind them gets none.
+					expect((yield* store.get(ids[11] ?? "")).executionWorkspaceId).toBe(null);
+					const project = (yield* (yield* WorkspaceService).get(workspaceId)).projectId;
+					expect((yield* (yield* WorkspaceService).list(project)).length).toBeLessThan(13);
 				}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 			),
 		),

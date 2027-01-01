@@ -1,7 +1,6 @@
 import { PullRequestCheckoutError, WorktreeCreateError } from "@repo/contracts/Workspace";
 import { type GhCommandError, requireGhLogin, runGh } from "../git/runGh.ts";
 import { runWorktreeGit } from "./runWorktreeGit.ts";
-import { runGit } from "../git/runGit.ts";
 import { Effect, Schema } from "effect";
 
 const GhPullRequestHead = Schema.fromJsonString(
