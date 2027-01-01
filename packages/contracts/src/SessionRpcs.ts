@@ -28,6 +28,7 @@ import { WorkspaceArchivedError, WorkspaceNotFoundError } from "./Workspace.ts";
 import { DaemonInternalError } from "./DaemonInternalError.ts";
 import { RegistryError } from "./ProviderRegistry.ts";
 import { SessionEvent } from "./SessionEvent.ts";
+import { RequiresGitError } from "./Project.ts";
 import { GitTimeoutError } from "./Git.ts";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { Schema } from "effect";
@@ -152,6 +153,7 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			SessionNotFoundError,
 			CheckpointNotFoundError,
+			RequiresGitError,
 			WorkspaceArchivedError,
 			GitTimeoutError,
 			DaemonInternalError,
@@ -164,6 +166,7 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([
 			SessionNotFoundError,
 			CheckpointNotFoundError,
+			RequiresGitError,
 			WorkspaceAgentsBusyError,
 			WorkspaceArchivedError,
 			GitTimeoutError,

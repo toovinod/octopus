@@ -1,7 +1,16 @@
 import { Schema } from "effect";
 
+export const ProjectKind = Schema.Literals(["git", "folder"]);
+
+export class RequiresGitError extends Schema.TaggedError<RequiresGitError>()("RequiresGitError", {}) {
+	override get message() {
+		return "This action requires Git. Initialize a Git repository in this folder first.";
+	}
+}
+
 export class Project extends Schema.Class<Project>("Project")({
 	id: Schema.String,
+	kind: ProjectKind,
 	name: Schema.String,
 	path: Schema.String,
 	defaultBranch: Schema.String,

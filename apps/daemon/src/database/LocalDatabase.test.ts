@@ -39,6 +39,32 @@ const onFile = <A, E>(dataDir: string, program: Effect.Effect<A, E, SqliteClient
 	});
 
 describe("LocalDatabase", () => {
+	test("folder project migration preserves existing Git projects on reopen", async () => {
+		await run((dataDir) =>
+			Effect.gen(function* () {
+				yield* onFile(
+					dataDir,
+					Effect.gen(function* () {
+						const migrations = embeddedMigrations();
+						yield* runMigrations(
+							migrations.slice(
+								0,
+								migrations.findIndex((m) => m.name.endsWith("_projectKind")),
+							),
+						);
+						const client = yield* SqliteClient.SqliteClient;
+						yield* client`INSERT INTO project(id,name,path,defaultBranch,createdAt) VALUES('p','repo','/repo','main',''),('q','other','/other','dev','')`;
+					}),
+				);
+				const read = LocalDatabase.use((database) =>
+					database.query((db) => db.select().from(project).orderBy(project.id)),
+				);
+				const rows = yield* withDatabase(read, dataDir);
+				expect(rows.map((row) => row.kind)).toEqual(["git", "git"]);
+				expect(yield* withDatabase(read, dataDir)).toEqual(rows);
+			}),
+		);
+	});
 	test("recovers a lost acknowledgement, fences stale claims and rebuilds the projection", async () => {
 		await run((dataDir) =>
 			Effect.gen(function* () {

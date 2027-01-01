@@ -1,12 +1,13 @@
-import type { FileContent, FileEntry } from "@repo/contracts/WorkspaceFile";
+import { type FileContent, type FileEntry, FileReadError } from "@repo/contracts/WorkspaceFile";
 import { Cache, Context, Effect, type FileSystem, Layer } from "effect";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { indexFilePaths, rankFilePaths } from "./rankFilePaths.ts";
 import { readWorkspaceFile } from "./readWorkspaceFile.ts";
 import type { ChildProcessSpawner } from "effect/process";
+import { opendir, realpath } from "node:fs/promises";
 import { leavesRoot } from "./leavesRoot.ts";
+import { join, normalize } from "node:path";
 import { runGit } from "../git/runGit.ts";
-import { normalize } from "node:path";
 
 // Bigger files are not sent to the viewer, which renders them in full.
 export const READ_FILE_BYTE_LIMIT = 1024 * 1024;
@@ -14,7 +15,39 @@ export const READ_FILE_BYTE_LIMIT = 1024 * 1024;
 // Enough to pick from. The popover shows the best ones, never the whole repo.
 export const SEARCH_FILES_LIMIT = 50;
 
-// Children of `directory` from git's list of files, which already leaves out ignored ones.
+const FOLDER_FILE_LIMIT = 20_000;
+
+const walkFolder = (root: string) =>
+	Effect.tryPromise({
+		try: async (signal) => {
+			const paths: string[] = [];
+			const directories: string[] = [];
+			const pending = [""];
+			const base = await realpath(root);
+			while (pending.length) {
+				const directory = pending.pop() ?? "";
+				const absolute = join(base, directory);
+				// A directory can become a symlink after its parent was read.
+				if ((await realpath(absolute)) !== absolute) continue;
+				for await (const entry of await opendir(absolute)) {
+					signal.throwIfAborted();
+					if (entry.name === ".git" || entry.name === "node_modules") continue;
+					const path = directory === "" ? entry.name : `${directory}/${entry.name}`;
+					if (entry.isDirectory()) {
+						pending.push(path);
+						directories.push(`${path}/`);
+					} else if (entry.isFile()) {
+						if (paths.length === FOLDER_FILE_LIMIT) return { paths, directories, truncated: true };
+						paths.push(path);
+					}
+				}
+			}
+			return { paths, directories, truncated: false };
+		},
+		catch: () => new FileReadError({ path: root }),
+	});
+
+// Direct children from workspace-relative paths.
 const childrenOf = (directory: string, files: ReadonlyArray<string>): ReadonlyArray<FileEntry> => {
 	const prefix = directory === "" ? "" : `${directory}/`;
 	const entries = new Map<string, FileEntry>();
@@ -36,11 +69,38 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 		const workspaces = yield* WorkspaceService;
 		const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>();
 
+		const folders = yield* Cache.make({
+			capacity: 8,
+			timeToLive: "1 second",
+			lookup: (root: string) =>
+				walkFolder(root).pipe(
+					Effect.map(({ paths, directories, truncated }) => ({
+						entries: [...directories, ...paths],
+						index: indexFilePaths(paths),
+						truncated,
+					})),
+				),
+		});
+		const getFileIndexStatus = Effect.fn("FileService.getFileIndexStatus")(function* (workspaceId: string) {
+			const { current, projectKind } = yield* workspaces.getWithProjectKind(workspaceId);
+			return { truncated: projectKind === "folder" && (yield* Cache.get(folders, current.path)).truncated };
+		});
+
 		const listDirectory = Effect.fn("FileService.listDirectory")(function* (workspaceId: string, path: string) {
-			const { path: root } = yield* workspaces.get(workspaceId);
+			const {
+				current: { path: root },
+				projectKind,
+			} = yield* workspaces.getWithProjectKind(workspaceId);
 			const directory = path.replace(/^\/+|\/+$/g, "");
 			if (leavesRoot(normalize(directory))) {
 				return [];
+			}
+			if (projectKind === "folder") {
+				const { entries } = yield* Cache.get(folders, root);
+				return childrenOf(
+					directory,
+					directory === "" ? entries : entries.filter((path) => path.startsWith(`${directory}/`)),
+				);
 			}
 			const scope = directory === "" ? [] : ["--", `:(literal)${directory}/`];
 			const output = yield* runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", ...scope]);
@@ -67,11 +127,15 @@ export class FileService extends Context.Service<FileService>()("octopus/daemon/
 				),
 		});
 		const searchFiles = Effect.fn("FileService.searchFiles")(function* (workspaceId: string, query: string) {
-			const { path: root } = yield* workspaces.get(workspaceId);
-			return rankFilePaths(yield* Cache.get(index, root), query, SEARCH_FILES_LIMIT);
+			const {
+				current: { path: root },
+				projectKind,
+			} = yield* workspaces.getWithProjectKind(workspaceId);
+			const paths = projectKind === "folder" ? (yield* Cache.get(folders, root)).index : yield* Cache.get(index, root);
+			return rankFilePaths(paths, query, SEARCH_FILES_LIMIT);
 		}, Effect.provide(services));
 
-		return { listDirectory, readFile, searchFiles };
+		return { getFileIndexStatus, listDirectory, readFile, searchFiles };
 	}),
 }) {
 	static readonly layer = Layer.effect(FileService, FileService.make);

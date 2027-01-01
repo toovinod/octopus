@@ -7,7 +7,8 @@ export const ProjectRpcHandlers = ProjectRpcs.toLayer(
 	Effect.gen(function* () {
 		const projects = yield* ProjectService;
 		return ProjectRpcs.of({
-			addProject: ({ path, initialize }) => projects.add(path, initialize).pipe(orInternalError("add the project")),
+			addProject: ({ path, initialize, withoutGit }) =>
+				projects.add(path, initialize, withoutGit).pipe(orInternalError("add the project")),
 			createProject: ({ parentPath, name }) =>
 				projects.create(parentPath, name).pipe(orInternalError("create the project")),
 			listProjects: () => projects.list.pipe(orInternalError("list projects")),
