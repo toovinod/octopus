@@ -7,6 +7,8 @@ import { listen } from "@tauri-apps/api/event";
 // What the desktop shell adds over a browser. In a browser during development these fall back or do nothing.
 export const isDesktop = () => isTauri();
 
+export const openLogsFolder = () => invoke<void>("open_logs_folder");
+
 export const pickFolder = async (title: string) => {
 	const picked = await open({ directory: true, multiple: false, title });
 	return typeof picked === "string" ? picked : null;

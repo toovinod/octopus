@@ -20,7 +20,8 @@ import type { AgentAvailability, AgentInfo } from "@repo/contracts/AgentSession"
 import { Tabs, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
 import type { Settings } from "../lib/settings.ts";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@repo/ui/components/dialog";
-import { openExternal, playChime } from "../lib/desktop.ts";
+import { isMac } from "../lib/shortcutKey.ts";
+import { isDesktop, openExternal, openLogsFolder, playChime } from "../lib/desktop.ts";
 import { Switch } from "@repo/ui/components/switch";
 import { Button } from "@repo/ui/components/button";
 import { Input } from "@repo/ui/components/input";
@@ -32,7 +33,7 @@ import { useState, useEffect, type ReactNode } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
 import { Responsiveness } from "./Responsiveness.tsx";
-import { Activity } from "lucide-react";
+import { Activity, Shield } from "lucide-react";
 import { Updates } from "./Updates.tsx";
 import { Download, Bell, MessagesSquare, Palette, PanelsTopLeft, Search, TerminalSquare, Workflow } from "lucide-react";
 
@@ -49,6 +50,7 @@ const sections = [
 	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
 	["terminal", "Terminal", TerminalSquare, "shell font size cursor blink"],
 	["performance", "Performance", Activity, "latency metrics diagnostics timings speed startup login shell environment"],
+	["privacy", "Privacy", Shield, "logs diagnostics trace"],
 	["updates", "Updates", Download, "about version install release maintenance"],
 ] as const;
 type Section = (typeof sections)[number][0];
@@ -116,6 +118,8 @@ function Preferences({ tab }: { tab: Section }) {
 						<Notifications />
 					) : section[0] === "performance" ? (
 						<Responsiveness />
+					) : section[0] === "privacy" ? (
+						<Privacy />
 					) : section[0] === "updates" ? (
 						<Updates />
 					) : (
@@ -131,6 +135,35 @@ function Preferences({ tab }: { tab: Section }) {
 				</div>
 			)}
 		</DialogContent>
+	);
+}
+
+function Privacy() {
+	const [opening, setOpening] = useState(false);
+	async function showFolder() {
+		setOpening(true);
+		try {
+			await openLogsFolder();
+		} catch {
+			toast("Could not open the logs folder. Check that it exists and you have permission to open it.");
+		} finally {
+			setOpening(false);
+		}
+	}
+	return (
+		<div className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border p-4">
+			<div className="min-w-0 flex-1 basis-72">
+				<h3 className="text-sm font-medium">Logs on this computer</h3>
+				<p className="mt-0.5 text-xs text-muted-foreground">
+					Never include prompts, replies, file contents or keys. Never sent by themselves.
+				</p>
+			</div>
+			{isDesktop() && (
+				<Button variant="outline" size="sm" disabled={opening} onClick={showFolder}>
+					{isMac() ? "Show in Finder" : "Show folder"}
+				</Button>
+			)}
+		</div>
 	);
 }
 
