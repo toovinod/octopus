@@ -1,6 +1,6 @@
 import { type LogFile, makeLogFile, MAX_WAITING_LINES } from "./makeLogFile.ts";
 import { runInTempDir } from "../testing/runServiceTest.ts";
-import { Effect, FileSystem, Schema } from "effect";
+import { Clock, Effect, FileSystem, Schema } from "effect";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
@@ -65,6 +65,26 @@ describe("makeLogFile", () => {
 		expect(files.flatMap(({ lines }) => lines.map(({ n }) => n))).toEqual(
 			Array.from({ length: 30 }, (_, index) => index + 10),
 		);
+	});
+
+	test("drops the oldest lines even when the clock went back", async () => {
+		const files = await runInTempDir((directory) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const later = (yield* Clock.currentTimeMillis) + 3_600_000;
+				for (const n of [1, 2, 3, 4]) {
+					yield* fs.writeFileString(join(directory, `${NAME}.${later + n}.0000000${n}`), `{"n":${n}}\n`);
+				}
+				yield* withLogFile(directory, 100, (file) => writeNumbers(file, 10, 15));
+				return yield* readFiles(directory);
+			}),
+		);
+		expect(files.flatMap(({ lines }) => lines.map(({ n }) => n))).toEqual([
+			2,
+			3,
+			4,
+			...Array.from({ length: 15 }, (_, index) => index + 10),
+		]);
 	});
 
 	test("keeps every line whole when two writers share the files", async () => {
