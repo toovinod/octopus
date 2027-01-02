@@ -277,6 +277,8 @@ const isBusy = (status: AgentSessionStatus) => status === "running" || status ==
 const notBusy = notInArray(agentSession.status, ["running", "awaitingApproval"]);
 const pauseField = (name: keyof LimitPause) => sql`json_extract(${agentSession.limitPause}, ${`$.${name}`})`;
 const setPauseState = (state: LimitPause["state"]) => sql`json_set(${agentSession.limitPause}, '$.state', ${state})`;
+const setContinues = (enabled: boolean) =>
+	sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json(${enabled ? "true" : "false"}))`;
 // What a pause must be to continue by itself. Checked when it is picked and again when it is claimed.
 const continuesByItself = and(
 	sql`${pauseField("state")} = 'waiting'`,
@@ -1335,10 +1337,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			sessionId: string,
 			enabled: boolean,
 		) {
-			const session = yield* changePause(
-				sessionId,
-				sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json(${enabled ? "true" : "false"}))`,
-			);
+			const session = yield* changePause(sessionId, setContinues(enabled));
 			if (session !== undefined) return session;
 			yield* getRow(sessionId);
 			return yield* new SessionNotPausedError({ sessionId, reason: "notPaused" });
@@ -1508,11 +1507,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const stop = Effect.fn("SessionService.stop")(
 			function* (sessionId: string) {
 				const runtime = runtimes.get(sessionId);
-				if (runtime === undefined) {
-					yield* getRow(sessionId);
-					return;
-				}
-				yield* stopRuntime(runtime);
+				if (runtime === undefined) yield* getRow(sessionId);
+				else yield* stopRuntime(runtime);
+				// A chat someone stopped must not start again by itself. Shutdown and the idle sweep do not come here.
+				yield* changePause(sessionId, setContinues(false));
 			},
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
