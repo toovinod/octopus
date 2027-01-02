@@ -18,7 +18,7 @@ Follow the Local Development section of the [README](README.md).
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `bun run dev`                       | Runs the web UI, the API and the desktop app with its daemon. The API applies pending migrations first. |
 | `bun test`                          | Runs Bun tests. Live, Postgres and Rust coverage have separate prerequisites.                           |
-| `bun run lint`                      | Checks Biome, import order and package boundaries. Formatting cannot fix boundary violations.           |
+| `bun run lint`                      | Checks Biome, import order, package boundaries and Effect rules. Formatting only fixes the first two.   |
 | `bun run check-types`               | Runs workspace check-types scripts where defined.                                                       |
 | `bun run build`                     | Runs configured build tasks through Turbo.                                                              |
 | `bun run db:up` / `bun run db:down` | Starts or stops the local Postgres and Redis.                                                           |
@@ -35,6 +35,7 @@ Follow the Local Development section of the [README](README.md).
 | `packages/db-cloud`      | Postgres schema, migrations and database service               |
 | `packages/email`         | Transactional email through Resend                             |
 | `scripts/sortImports.ts` | Keeps imports ordered from the longest to the shortest         |
+| `scripts/effectRules.ts` | Runs the Effect checker against the rules and known exceptions |
 
 The repo uses TypeScript 7, the native compiler, which no longer ships the `tsserver` that most editors load.
 Editors that use the workspace TypeScript through `tsserver` show false "Cannot find module" errors.

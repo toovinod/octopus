@@ -1,3 +1,4 @@
 bun x biome check --staged --no-errors-on-unmatched
 bun scripts/sortImports.ts
+bun scripts/effectRules.ts
 bun run check-types

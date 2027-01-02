@@ -1,0 +1,115 @@
+{
+	"apps/daemon/src/agents/InstanceRegistry.ts": {
+		"globalJsonInEffect": 3,
+		"instanceOfSchema": 1,
+		"schemaSyncInEffect": 1
+	},
+	"apps/daemon/src/agents/ProviderMaintenance.ts": {
+		"effectTryWithoutCatch": 1,
+		"globalFetch": 1
+	},
+	"apps/daemon/src/agents/claude/ClaudeAdapter.ts": {
+		"effectTryWithoutCatch": 1,
+		"globalJsonInEffect": 1,
+		"preferTypedSchemaDecoder": 1
+	},
+	"apps/daemon/src/agents/codex/CodexAdapter.test.ts": {
+		"globalJsonInEffect": 1
+	},
+	"apps/daemon/src/agents/codex/codexRpcClient.ts": {
+		"globalJsonInEffect": 1
+	},
+	"apps/daemon/src/agents/makeAgentSession.test.ts": {
+		"anyUnknownInErrorContext": 1
+	},
+	"apps/daemon/src/checkpoints/workspaceCheckpoints.test.ts": {
+		"globalDateInEffect": 1
+	},
+	"apps/daemon/src/checkpoints/workspaceSnapshot.ts": {
+		"globalJsonInEffect": 2
+	},
+	"apps/daemon/src/database/LocalDatabase.test.ts": {
+		"globalJsonInEffect": 2,
+		"preferTypedSchemaDecoder": 1,
+		"schemaSyncInEffect": 1
+	},
+	"apps/daemon/src/database/LocalDatabase.ts": {
+		"instanceOfSchema": 2
+	},
+	"apps/daemon/src/files/FileService.ts": {
+		"anyUnknownInErrorContext": 1,
+		"unknownInEffectCatch": 1
+	},
+	"apps/daemon/src/git/GitService.ts": {
+		"preferTypedSchemaDecoder": 1
+	},
+	"apps/daemon/src/orchestration/DecisionStore.ts": {
+		"globalDateInEffect": 2,
+		"globalJsonInEffect": 1,
+		"instanceOfSchema": 1,
+		"preferTypedSchemaDecoder": 2,
+		"schemaSyncInEffect": 1
+	},
+	"apps/daemon/src/orchestration/Orchestrator.test.ts": {
+		"globalJsonInEffect": 24
+	},
+	"apps/daemon/src/orchestration/Orchestrator.ts": {
+		"globalJsonInEffect": 10,
+		"instanceOfSchema": 2
+	},
+	"apps/daemon/src/orchestration/Parallel.test.ts": {
+		"globalJsonInEffect": 1
+	},
+	"apps/daemon/src/orchestration/TaskWorktrees.test.ts": {
+		"globalJsonInEffect": 2
+	},
+	"apps/daemon/src/orchestration/TaskWorktrees.ts": {
+		"globalJsonInEffect": 2
+	},
+	"apps/daemon/src/processes/ProcessRegistry.test.ts": {
+		"globalJsonInEffect": 1,
+		"preferTypedSchemaDecoder": 1,
+		"schemaSyncInEffect": 1
+	},
+	"apps/daemon/src/processes/lockDataDirectory.ts": {
+		"anyUnknownInErrorContext": 1,
+		"unknownInEffectCatch": 1
+	},
+	"apps/daemon/src/processes/stopProcessGroup.ts": {
+		"anyUnknownInErrorContext": 1,
+		"effectTryWithoutCatch": 1,
+		"unknownInEffectCatch": 1
+	},
+	"apps/daemon/src/server/DaemonServer.test.ts": {
+		"globalFetchInEffect": 1
+	},
+	"apps/daemon/src/sessions/SessionService.test.ts": {
+		"schemaSyncInEffect": 2
+	},
+	"apps/daemon/src/shutdown/Shutdown.ts": {
+		"globalTimersInEffect": 1,
+		"runEffectInsideEffect": 1
+	},
+	"apps/daemon/src/testing/dataDirectoryHolder.ts": {
+		"missingReturnYieldStar": 1
+	},
+	"apps/daemon/src/workspaces/WorkspaceService.ts": {
+		"anyUnknownInErrorContext": 1
+	},
+	"apps/daemon/src/workspaces/checkoutPullRequest.ts": {
+		"preferTypedSchemaDecoder": 1
+	},
+	"apps/daemon/src/workspaces/listWorkspaceSources.ts": {
+		"preferTypedSchemaDecoder": 2
+	},
+	"apps/web/components/WorkspaceSettingsDialog.tsx": {
+		"instanceOfSchema": 1
+	},
+	"apps/web/lib/keepAcrossReload.ts": {
+		"effectTryWithoutCatch": 2,
+		"schemaSyncInEffect": 1
+	},
+	"apps/web/lib/settings.ts": {
+		"effectTryWithoutCatch": 2
+	}
+}

@@ -24,6 +24,7 @@ Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps
 - Change schemas with both sides of the wire. Check persisted payloads and old rows before tightening an enum or adding a required field. A decoder can fail at startup long before a new RPC arrives.
 - Use the existing Effect layer graph for shared dependencies. Keep resources scoped to their actual owner. A dropped view releases its subscription. A task may still need its provider. Check cancellation during acquisition and after registration, including late callbacks.
 - Give operations meaningful names with `Effect.fn`. Avoid a span per token. Preserve typed failures that callers can act on. [orInternalError](../../apps/daemon/src/rpc/orInternalError.ts) maps selected internal failures for ordinary and streaming handlers. Task RPCs use the orchestrator's TaskError boundary. Review what the underlying logger receives before attaching a cause.
+- Fix findings from [effectRules](../../scripts/effectRules.ts) in the code. [effectExceptions](../../scripts/effectExceptions.json) lists findings older than the check. Lower a count when you fix one. Never raise a count or add a file to get a change passing.
 - Serialize conflicting writes at the owning service. Keep external I/O outside database transactions. Identify what can be retried after a crash and what needs reconciliation. [Tasks](tasks.md) has the concrete cases.
 
 ## Persistence
