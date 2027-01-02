@@ -17,6 +17,7 @@ export class GhCommandError extends Schema.TaggedError<GhCommandError>()("GhComm
 // gh keeps and uses its own GitHub login. Octopus never reads or stores that token.
 export const runGh = Effect.fn("runGh")(
 	function* (cwd: string, args: ReadonlyArray<string>) {
+		yield* Effect.annotateCurrentSpan({ subcommand: args[0] });
 		const { executable } = yield* GhSettings;
 		const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 		const handle = yield* spawner.spawn(

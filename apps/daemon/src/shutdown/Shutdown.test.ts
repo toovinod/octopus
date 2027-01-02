@@ -1,4 +1,5 @@
 import { type Cause, Duration, Effect, FileSystem, Option, Queue, Ref, Stream } from "effect";
+import { LOG_DIRECTORY_NAME, LOG_FILE_NAME } from "../observability/Observability.ts";
 import { REGISTRY_FILE_NAME } from "../processes/ProcessRegistry.ts";
 import { DATABASE_FILE_NAME } from "../database/LocalDatabase.ts";
 import { runInTempDir } from "../testing/runServiceTest.ts";
@@ -69,11 +70,15 @@ describe("daemon shutdown", () => {
 						loggedReason: exit.output.includes('reason: "SIGTERM"'),
 						walSize: yield* fileSize(join(dataDir, `${DATABASE_FILE_NAME}-wal`)),
 						registry: yield* readRegistry(dataDir),
+						log: yield* Effect.flatMap(FileSystem.FileSystem, (fs) =>
+							fs.readFileString(join(dataDir, LOG_DIRECTORY_NAME, LOG_FILE_NAME)),
+						),
 					};
 				}),
 			);
 			expect(result.code).toBe(0);
 			expect(result.loggedReason).toBe(true);
+			expect(result.log).toContain('"message":"Shutting down","reason":"SIGTERM"');
 			// SQLite may remove the WAL on close or leave it truncated.
 			expect(Option.getOrElse(result.walSize, () => 0)).toBe(0);
 			expect(result.registry).toBe("[]");

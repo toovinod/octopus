@@ -224,6 +224,18 @@ export const makeTaskStore = Effect.gen(function* () {
 		yield* commit([{ state, kind: kind ?? patch.status ?? "updated", detail: detail ?? "" }], deliveries, receipt);
 		return state;
 	});
+	// When the task last entered the queue, as a new task, a retry or one whose dependency cleared.
+	const queuedAt = Effect.fnUntraced(function* (id: string) {
+		const [row] = yield* database.query((db) =>
+			db
+				.select({ at: taskEvent.at })
+				.from(taskEvent)
+				.where(and(eq(taskEvent.taskId, id), inArray(taskEvent.kind, ["queued", "retry"])))
+				.orderBy(desc(taskEvent.sequence))
+				.limit(1),
+		);
+		return Date.parse((yield* Effect.fromNullishOr(row)).at);
+	});
 	const diagnostics = Effect.fn("TaskStore.diagnostics")(function* (id: string, before: number | null) {
 		yield* get(id);
 		const runs = yield* database.query((db) =>
@@ -396,6 +408,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		id,
 		pendingFor,
 		diagnostics,
+		queuedAt,
 		mark,
 		inbox,
 		undelivered,

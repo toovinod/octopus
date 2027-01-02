@@ -2,8 +2,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { TaskTools, taskSpecs, callTask } from "./TaskTools.ts";
 import { taskServer } from "./claude/taskServer.ts";
+import { Context, Effect } from "effect";
 import { expect, test } from "bun:test";
-import { Effect } from "effect";
 
 test("only registered leads have task tools", async () => {
 	await Effect.gen(function* () {
@@ -19,11 +19,13 @@ test("only registered leads have task tools", async () => {
 
 test("Claude's SDK server lists the shared tools, validates arguments and returns text", async () => {
 	const calls: unknown[] = [];
-	const { mcpServers } = taskServer((name, args) =>
-		Effect.sync(() => {
-			calls.push([name, args]);
-			return "done";
-		}),
+	const { mcpServers } = taskServer(
+		(name, args) =>
+			Effect.sync(() => {
+				calls.push([name, args]);
+				return "done";
+			}),
+		Context.empty(),
 	);
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	const client = new Client({ name: "test", version: "1" });

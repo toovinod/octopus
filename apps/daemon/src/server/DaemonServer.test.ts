@@ -1,11 +1,13 @@
+import { LOG_DIRECTORY_NAME, LOG_FILE_NAME, Observability, TRACE_FILE_NAME } from "../observability/Observability.ts";
+import { ConfigProvider, Effect, Exit, Fiber, FileSystem, Layer, Logger, Option, Redacted, Stream } from "effect";
 import { TEST_ORIGIN, TEST_TOKEN, testDaemonConfig } from "../testing/testDaemonConfig.ts";
-import { Effect, Exit, Fiber, FileSystem, Layer, Logger, Redacted, Stream } from "effect";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
+import { makeReplayAdapter, type Recording } from "../agents/replay/ReplayAdapter.ts";
 import { SLOW_TO_STOP, waitForFile } from "../testing/processTesting.ts";
 import { testProcessRegistry } from "../testing/testProcessRegistry.ts";
-import { makeReplayAdapter } from "../agents/replay/ReplayAdapter.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import packageJson from "../../package.json" with { type: "json" };
+import { AgentProtocolError } from "../agents/AgentAdapter.ts";
 import { DaemonClient } from "@repo/contracts/DaemonClient";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
@@ -382,4 +384,177 @@ test("expands a rename and refreshes external changes through the daemon", async
 		kind: "text",
 		hunks: [{ lines: [{ text: "second" }] }],
 	});
+});
+
+// Each is one plain word, so only its field name or its place in an error can keep it out.
+const MARKERS = {
+	prompt: "markerprompt",
+	reply: "markerreply",
+	command: "markercommand",
+	output: "markeroutput",
+	failure: "markerfailure",
+	apiKey: "markerapikey",
+	project: "markerproject",
+	branch: "markerbranch",
+	commitMessage: "markercommit",
+	hookOutput: "markerhook",
+	token: TEST_TOKEN,
+};
+
+const markedTurns: Recording["turns"] = [
+	[
+		{
+			type: "tool.started",
+			itemId: "command",
+			tool: { kind: "command", command: MARKERS.command, cwd: `/${MARKERS.project}` },
+		},
+		{ type: "tool.delta", itemId: "command", text: MARKERS.output },
+		{
+			type: "tool.completed",
+			itemId: "command",
+			tool: { kind: "command", command: MARKERS.command, cwd: `/${MARKERS.project}` },
+			status: "completed",
+			output: MARKERS.output,
+		},
+		{ type: "message.delta", itemId: "reply", text: MARKERS.reply },
+		{ type: "message.completed", itemId: "reply", text: MARKERS.reply },
+		{ type: "turn.completed", turnId: "turn-1", result: { status: "completed" } },
+	],
+	[{ type: "turn.completed", turnId: "turn-2", result: { status: "failed", message: MARKERS.failure } }],
+];
+
+// Runs a daemon that writes its log files and, with a URL, exports them. Its files are read after it stopped.
+const runObserved = <A, E>(
+	otlpUrl: string,
+	program: (client: DaemonClient["Service"], tempDir: string) => Effect.Effect<A, E, BunServices.BunServices>,
+) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const tempDir = yield* fs.makeTempDirectoryScoped();
+		const config = testDaemonConfig(join(tempDir, "data"));
+		const replay = makeReplayAdapter({ kind: "codex", nativeSessionId: "thread", turns: markedTurns });
+		const agents = testAgentServices({
+			codex: replay,
+			claude: {
+				...makeReplayAdapter({ kind: "claude", nativeSessionId: "thread", turns: [] }),
+				listModels: () =>
+					Effect.fail(
+						new AgentProtocolError({
+							message: `${MARKERS.failure}\n    at ${MARKERS.failure} (src/${MARKERS.failure}.ts:1:1)`,
+							cause: { code: -32000, message: MARKERS.failure },
+						}),
+					),
+			},
+		});
+		const result = yield* Effect.gen(function* () {
+			const { address } = yield* HttpServer.HttpServer;
+			const client = Effect.flatMap(DaemonClient, (daemon) => program(daemon, tempDir));
+			return yield* client.pipe(withClient(HttpServer.formatAddress(address)));
+		}).pipe(
+			Effect.provide(
+				DaemonServer.pipe(
+					Layer.provide([config, agents, testProcessRegistry]),
+					Layer.provide(Observability.pipe(Layer.provide(config))),
+				),
+			),
+			Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({ OCTOPUS_OTLP_URL: otlpUrl })),
+		);
+		const read = (name: string) => fs.readFileString(join(tempDir, "data", LOG_DIRECTORY_NAME, name));
+		return {
+			result,
+			log: yield* Effect.option(read(LOG_FILE_NAME)),
+			trace: yield* Effect.option(read(TRACE_FILE_NAME)),
+		};
+	}).pipe(Effect.scoped, Effect.provide(BunServices.layer));
+
+const sendAndWait = Effect.fnUntraced(function* (client: DaemonClient["Service"], sessionId: string, turns: number) {
+	yield* client.sendMessage({ sessionId, text: MARKERS.prompt, images: [], steer: false });
+	yield* client.subscribeSession({ sessionId, afterSequence: -1 }).pipe(
+		Stream.filter(({ event }) => event.type === "turn.completed"),
+		Stream.take(turns),
+		Stream.runDrain,
+	);
+});
+
+const openSession = Effect.fnUntraced(function* (client: DaemonClient["Service"], tempDir: string) {
+	const path = yield* makeTestRepository(join(tempDir, MARKERS.project));
+	yield* runGit(path, ["switch", "-c", MARKERS.branch]);
+	const project = yield* client.addProject({ path });
+	const workspace = yield* client.createWorkspace({ kind: "inPlace", projectId: project.id });
+	const session = yield* client.createSession({
+		workspaceId: workspace.id,
+		agent: "codex",
+		model: "replay",
+		effort: null,
+	});
+	return { path, workspaceId: workspace.id, sessionId: session.id };
+});
+
+describe("Observability", () => {
+	test("records turns and failures without anything private in the files or the export", async () => {
+		const received: Array<{ readonly path: string; readonly body: string }> = [];
+		const receiver = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async (request) => {
+				received.push({ path: new URL(request.url).pathname, body: await request.text() });
+				return new Response("{}", { headers: { "content-type": "application/json" } });
+			},
+		});
+		const { log, trace } = await runObserved(receiver.url.href, (client, tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const { path, workspaceId, sessionId } = yield* openSession(client, tempDir);
+				yield* sendAndWait(client, sessionId, 1);
+				yield* sendAndWait(client, sessionId, 2);
+				yield* client.setAgentApiKey({ agent: "claude", apiKey: Redacted.make(MARKERS.apiKey) });
+				yield* client.listAgents();
+				yield* fs.writeFileString(
+					join(path, ".git", "hooks", "pre-commit"),
+					`#!/bin/sh\necho ${MARKERS.hookOutput} >&2; exit 1`,
+					{
+						mode: 0o755,
+					},
+				);
+				yield* fs.writeFileString(join(path, "changed.txt"), MARKERS.output);
+				yield* Effect.flip(client.commit({ workspaceId, message: MARKERS.commitMessage, paths: null }));
+			}),
+		).pipe(Effect.ensuring(Effect.promise(() => receiver.stop(true))), Effect.runPromise);
+
+		const files = { log: Option.getOrThrow(log), trace: Option.getOrThrow(trace) };
+		const exported = received.map(({ body }) => body).join("\n");
+		for (const [name, marker] of Object.entries(MARKERS)) {
+			for (const [target, text] of Object.entries({ ...files, exported })) {
+				expect({ name, target, leaked: text.includes(marker) }).toEqual({ name, target, leaked: false });
+			}
+		}
+		// It still says what happened and where.
+		expect(files.log).toContain('"message":"git commit failed"');
+		expect(files.log).toMatch(/"type":"GitCommandError","message":"exitCode=1","at":"git\/runGit\.ts:\d+"/);
+		expect(files.log).toContain('"type":"Error","message":"code=-32000"');
+		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"success"/);
+		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"failure"/);
+		expect(files.trace).toContain('"name":"octopus.turn.duration","agent":"codex","outcome":"failed","count":1');
+		expect(files.trace).not.toContain('"name":"sqlite"');
+		expect(new Set(received.map(({ path }) => path))).toEqual(new Set(["/v1/logs", "/v1/metrics", "/v1/traces"]));
+		expect(exported).toContain("SessionService.turn");
+		expect(exported).toContain("git commit failed");
+	}, 20_000);
+
+	test("starts and finishes a turn when the log folder cannot be made and the server never answers", async () => {
+		const silent = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise<Response>(() => {}) });
+		const { log } = await Effect.gen(function* () {
+			return yield* runObserved(silent.url.href, (client, tempDir) =>
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const logs = join(tempDir, "data", LOG_DIRECTORY_NAME);
+					yield* fs.remove(logs, { recursive: true });
+					yield* fs.writeFileString(logs, "in the way");
+					const { sessionId } = yield* openSession(client, tempDir);
+					yield* sendAndWait(client, sessionId, 1);
+				}),
+			);
+		}).pipe(Effect.ensuring(Effect.promise(() => silent.stop(true))), Effect.runPromise);
+		expect(Option.isNone(log)).toBe(true);
+	}, 20_000);
 });

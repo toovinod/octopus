@@ -5,6 +5,7 @@ import { BunRuntime, BunServices, BunStdio } from "@effect/platform-bun";
 import type { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
 import type { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import type { CredentialStore } from "../agents/CredentialStore.ts";
+import { Observability } from "../observability/Observability.ts";
 import { ProcessRegistry } from "../processes/ProcessRegistry.ts";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
 import { Shutdown } from "../shutdown/Shutdown.ts";
@@ -30,6 +31,11 @@ export const runDaemon = (
 			StopChildrenBeforeDeadline.pipe(Layer.provideMerge(ProcessRegistry.layer.pipe(Layer.provide(BunServices.layer)))),
 		),
 		Layer.provideMerge(Shutdown.layer),
+		Layer.tapCause((cause) =>
+			Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError("The daemon could not start", cause),
+		),
+		// Wraps every service, so the files also get what happens while they start and stop.
+		Layer.provide(Observability.pipe(Layer.provide(BunServices.layer))),
 		Layer.provideMerge(config),
 		Layer.provideMerge(gitTimeoutSettingsFromConfig),
 		Layer.provide(BunStdio.layer),
