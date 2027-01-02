@@ -1,9 +1,12 @@
 import type { UsageWindow } from "@repo/contracts/AgentSession";
 
-// The windows that refuse work now. A rejection whose reset has passed is old news.
-export const closedWindows = (windows: Iterable<UsageWindow>, now: number) =>
+// The windows that refuse work now, for one model or for any. A rejection whose reset has passed is old news.
+export const closedWindows = (windows: Iterable<UsageWindow>, now: number, forModel?: string) =>
 	[...windows].filter(
-		({ status, resetsAt }) => status === "rejected" && (resetsAt === null || Date.parse(resetsAt) > now),
+		({ status, resetsAt, model }) =>
+			status === "rejected" &&
+			(resetsAt === null || Date.parse(resetsAt) > now) &&
+			(model === undefined || forModel === undefined || forModel.toLowerCase().includes(model)),
 	);
 
 // Work can go on only once the last of them opens. Null when none of them says when.

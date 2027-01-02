@@ -118,6 +118,8 @@ export const AgentEvent = Schema.Union([
 		status: Schema.Literals(["allowed", "warning", "rejected"]),
 		usedPercent: Schema.NullOr(Schema.Number),
 		resetsAt: Schema.NullOr(Schema.String),
+		// As in UsageWindow.
+		model: Schema.optionalKey(Schema.String),
 	}),
 	Schema.Struct({
 		type: Schema.Literal("message.delta"),

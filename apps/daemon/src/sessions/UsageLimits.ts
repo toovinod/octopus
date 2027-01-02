@@ -18,8 +18,8 @@ export class UsageLimits extends Context.Service<
 	{
 		record(account: string, window: UsageWindow): Effect.Effect<void>;
 		windows(account: string): Effect.Effect<ReadonlyArray<UsageWindow>>;
-		// When the account can work again, or null if no window that is still closed rejected it.
-		blockedUntil(account: string): Effect.Effect<string | null>;
+		// When the account can work with this model again, or null if no window that is still closed rejected it.
+		blockedUntil(account: string, model: string): Effect.Effect<string | null>;
 		readonly continueByDefault: Effect.Effect<boolean, LocalDatabaseError>;
 		setContinueByDefault(enabled: boolean): Effect.Effect<void, LocalDatabaseError>;
 	}
@@ -58,9 +58,9 @@ export class UsageLimits extends Context.Service<
 					);
 				}),
 				windows: (account) => Effect.sync(() => [...(accounts.get(account)?.values() ?? [])]),
-				blockedUntil: Effect.fnUntraced(function* (account: string) {
+				blockedUntil: Effect.fnUntraced(function* (account: string, model: string) {
 					const now = yield* Clock.currentTimeMillis;
-					return latestReset(closedWindows(accounts.get(account)?.values() ?? [], now));
+					return latestReset(closedWindows(accounts.get(account)?.values() ?? [], now, model));
 				}),
 				continueByDefault: database
 					.query((db) => db.select().from(setting).where(eq(setting.key, CONTINUE_SETTING)))

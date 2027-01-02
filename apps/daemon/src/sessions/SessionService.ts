@@ -141,7 +141,7 @@ const QUIET_AFTER = Duration.toMillis("10 minutes");
 
 const CONTINUE_MESSAGE =
 	"The usage limit has reset. First check what is already done, then carry on with the work from where it stopped.";
-// After this many without a completed turn, the chat waits for the user.
+// After this many without a completed turn, continuing by itself turns off and the chat waits for the user.
 const MAX_AUTOMATIC_CONTINUES = 3;
 // Clocks differ a little, and a message just before the reset would only hit the limit again.
 const RESET_MARGIN = Duration.toMillis("30 seconds");
@@ -283,8 +283,11 @@ const isBusy = (status: AgentSessionStatus) => status === "running" || status ==
 const notBusy = notInArray(agentSession.status, ["running", "awaitingApproval"]);
 const pauseField = (name: keyof LimitPause) => sql`json_extract(${agentSession.limitPause}, ${`$.${name}`})`;
 const setPauseState = (state: LimitPause["state"]) => sql`json_set(${agentSession.limitPause}, '$.state', ${state})`;
+// Someone who turns it on again also allows new tries.
 const setContinues = (enabled: boolean) =>
-	sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json(${enabled ? "true" : "false"}))`;
+	enabled
+		? sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json('true'), '$.continued', 0)`
+		: sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json('false'))`;
 // What a pause must be to continue by itself. Checked when it is picked and again when it is claimed.
 const continuesByItself = and(
 	sql`${pauseField("state")} = 'waiting'`,
@@ -644,11 +647,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				const unsent = event.result.status === "interrupted" && !(yield* messageArrived(sessionId));
 				return unsent ? { ...pause, state: "waiting" as const, continueAtReset: false } : null;
 			}
+			const continued = pause?.continued ?? 0;
 			return {
 				resetsAt: limit.resetsAt,
-				continueAtReset: pause?.continueAtReset ?? (yield* limits.continueByDefault),
+				continueAtReset:
+					continued < MAX_AUTOMATIC_CONTINUES && (pause?.continueAtReset ?? (yield* limits.continueByDefault)),
 				state: "waiting" as const,
-				continued: pause?.continued ?? 0,
+				continued,
 			};
 		});
 
@@ -1368,9 +1373,12 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 								and(inArray(pauseField("state"), ["waiting", "uncertain"]), notBusy),
 							);
 				// A failed delivery never reached the agent, so the chat is paused as before.
+				const spent = dueReset !== undefined && pause.continued + 1 >= MAX_AUTOMATIC_CONTINUES;
 				const release = changePause(
 					sessionId,
-					setPauseState(pause.state),
+					spent
+						? sql`json_set(${setPauseState(pause.state)}, '$.continueAtReset', json('false'))`
+						: setPauseState(pause.state),
 					sql`${pauseField("state")} = 'continuing'`,
 				).pipe(
 					Effect.catchTag("LocalDatabaseError", (cause) =>
@@ -1535,7 +1543,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			yield* runtime.handle.answerQuestion(requestId, answers);
 		});
 
-		// Returns the queued messages it dropped, with their images, so the user can send them again.
 		// The message that continues a chat left the queue before the agent got it. The chat stays paused until the
 		// user says so.
 		const pauseIfUnsent = Effect.fnUntraced(function* (sessionId: string) {
@@ -1547,6 +1554,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			);
 		});
 
+		// Returns the queued messages it dropped, with their images, so the user can send them again.
 		const interrupt = Effect.fn("SessionService.interrupt")(function* (sessionId: string) {
 			const runtime = runtimes.get(sessionId);
 			if (runtime === undefined) {
@@ -2294,7 +2302,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			let wait = CONTINUE_RECHECK;
 			for (const { session: row } of waiting) {
 				const account = accountOf(row);
-				const resets = [row.limitPause?.resetsAt, yield* limits.blockedUntil(account)];
+				const resets = [row.limitPause?.resetsAt, yield* limits.blockedUntil(account, row.model)];
 				const due = Math.max(
 					...resets.map((reset) => (reset ? Date.parse(reset) + RESET_MARGIN : 0)),
 					notBefore.get(account) ?? 0,

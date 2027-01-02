@@ -311,6 +311,9 @@ const windowNames: Record<string, string> = {
 	overage: "Extra usage",
 };
 
+// Weekly windows that count one model only.
+const windowModels: Record<string, string> = { seven_day_opus: "opus", seven_day_sonnet: "sonnet" };
+
 const toolResultText = (
 	content: string | ReadonlyArray<{ readonly type: string; readonly text?: string }> | undefined,
 ) => {
@@ -323,7 +326,11 @@ const toolResultText = (
 const InterruptReceipt = Schema.Struct({ still_queued: Schema.Array(Schema.String) });
 
 // interruptAgain stops a turn claude runs by itself after a Stop, from a steer it still had queued.
-const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, interruptAgain: Effect.Effect<void>) {
+const makeMessageHandler = Effect.fnUntraced(function* (
+	session: AgentSession,
+	currentModel: Effect.Effect<string>,
+	interruptAgain: Effect.Effect<void>,
+) {
 	// Stream deltas and finished blocks share an item id: the message id plus the block index.
 	const streamingMessageId = yield* Ref.make("");
 	const finishedBlocks = yield* Ref.make({ messageId: "", count: 0 });
@@ -515,7 +522,9 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 				const interrupted = yield* Ref.getAndSet(interrupting, false);
 				// The same error covers short request limits, so only a refused plan window makes it a usage limit.
 				const closed =
-					rejected === "rate_limit" ? closedWindows(usageWindows.values(), yield* Clock.currentTimeMillis) : [];
+					rejected === "rate_limit"
+						? closedWindows(usageWindows.values(), yield* Clock.currentTimeMillis, yield* currentModel)
+						: [];
 				return yield* session.emit({
 					type: "turn.completed",
 					turnId: message.uuid,
@@ -533,12 +542,18 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 			case "rate_limit_event": {
 				if (!("rate_limit_info" in message)) return;
 				const { status, resetsAt, rateLimitType, utilization } = message.rate_limit_info;
+				// This one also counts a single model, but claude does not say which, so it can only be the chat's own.
+				const model =
+					rateLimitType === "seven_day_overage_included"
+						? (yield* currentModel).toLowerCase()
+						: windowModels[rateLimitType ?? ""];
 				const usage: UsageWindow = {
 					window: (rateLimitType && windowNames[rateLimitType]) ?? "Usage limit",
 					status: status === "allowed_warning" ? "warning" : status,
 					// The SDK reports utilization as a fraction of the window.
 					usedPercent: utilization === undefined ? null : utilization * 100,
 					resetsAt: resetsAt === undefined ? null : epochSecondsToIso(resetsAt),
+					...(model === undefined ? {} : { model }),
 				};
 				usageWindows.set(usage.window, usage);
 				return yield* session.emit({ type: "rateLimit.updated", ...usage });
@@ -788,8 +803,12 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				const context = yield* Effect.context();
 				const runPromise = Effect.runPromiseWith(context);
 				const sessionScope = yield* Effect.scope;
+				// Only Octopus changes these, so a failed change goes back to them. Claude may change its mode by itself.
+				// A run that replaces one that could not resume starts on them, not on the settings the chat opened with.
+				const settings = yield* Ref.make({ model: input.model, effort: input.effort, mode: input.mode });
 				const { handle, interrupting, lastSent, stopped, turnStarting } = yield* makeMessageHandler(
 					session,
+					Effect.map(Ref.get(settings), ({ model }) => model),
 					// Sent on its own fiber, so the reader goes on delivering claude's messages while claude answers it.
 					Effect.tryPromise({
 						try: () => run.interrupt(),
@@ -919,10 +938,6 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						return child;
 					},
 				};
-
-				// Only Octopus changes these, so a failed change goes back to them. Claude may change its mode by itself.
-				// A run that replaces one that could not resume starts on them, not on the settings the chat opened with.
-				const settings = yield* Ref.make({ model: input.model, effort: input.effort, mode: input.mode });
 
 				// Each run has its own scope, so a claude that could not resume is stopped before the next one starts.
 				const startRun = Effect.fnUntraced(function* (resume: string | undefined) {

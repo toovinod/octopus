@@ -115,6 +115,8 @@ export const UsageWindow = Schema.Struct({
 	usedPercent: Schema.NullOr(Schema.Number),
 	resetsAt: Schema.NullOr(Schema.String),
 	status: Schema.Literals(["allowed", "warning", "rejected"]),
+	// Part of the model ids this window counts, such as "opus". Without it the window counts every model.
+	model: Schema.optionalKey(Schema.String),
 });
 export type UsageWindow = typeof UsageWindow.Type;
 export class AgentInfo extends Schema.Class<AgentInfo>("AgentInfo")({

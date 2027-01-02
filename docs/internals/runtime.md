@@ -14,7 +14,7 @@ Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps
 
 - One scoped fiber continues due chats. It reads the clock at least every minute, because timers stop while the Mac sleeps.
 - Continue now and the timer both claim the pause in the database before they send, so only one message goes out.
-- A send that fails is paused again. An automatic try counts even then, and after three without a completed turn the chat waits for the user.
+- A send that fails is paused again. An automatic try counts even then, and after three without a completed turn it turns itself off and the chat waits for the user. Turning it on again allows three more.
 - At startup, a chat cut off before its message was stored becomes `uncertain`. Only the user can continue it.
 - Stopping the session turns its automatic continue off and keeps the pause. Daemon shutdown and the idle sweep leave it on.
 - A chat whose account changed or is disabled at the reset has its automatic continue turned off.

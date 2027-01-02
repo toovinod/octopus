@@ -876,11 +876,16 @@ describe("SessionService", () => {
 						Effect.gen(function* () {
 							const limits = yield* UsageLimits;
 							yield* limits.record("a@0", { ...weekly, window: "5 hours", status: "allowed" });
-							expect(yield* limits.blockedUntil("a@0")).toBe(resetsAt);
+							expect(yield* limits.blockedUntil("a@0", "claude-opus-5-6")).toBe(resetsAt);
 							yield* limits.record("a@0", { ...weekly, status: "allowed" });
+							// A window of one model holds only that model.
+							yield* limits.record("a@0", { ...weekly, window: "7 days (Opus)", model: "opus" });
 						}),
 					);
-					expect(yield* run(Effect.flatMap(UsageLimits, (limits) => limits.blockedUntil("a@0")))).toBeNull();
+					const blocked = (model: string) =>
+						run(Effect.flatMap(UsageLimits, (limits) => limits.blockedUntil("a@0", model)));
+					expect(yield* blocked("claude-opus-5-6")).toBe(resetsAt);
+					expect(yield* blocked("claude-sonnet-5-6")).toBeNull();
 				}),
 			));
 
@@ -903,6 +908,7 @@ describe("SessionService", () => {
 								),
 							);
 						}
+						expect(yield* pauseOf(id)).toMatchObject({ continueAtReset: false });
 						yield* TestClock.adjust("5 hours");
 						yield* sessions.continueAfterLimit(id);
 						yield* until(id, "idle");

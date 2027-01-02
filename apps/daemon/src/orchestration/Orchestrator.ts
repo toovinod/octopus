@@ -678,7 +678,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				const instance = task.providerInstanceId ?? `${task.agent}:${(yield* modes)[task.agent]}`;
 				const epoch = task.providerAuthEpoch ?? (yield* providers).instances.find((p) => p.id === instance)?.authEpoch;
 				const account = `${instance}@${epoch ?? 0}`;
-				const reset = yield* limits.blockedUntil(account);
+				const reset = yield* limits.blockedUntil(account, task.model);
 				if (reset !== (task.limitResetsAt ?? null)) task = yield* store.save(task, { limitResetsAt: reset }, "limit");
 				if (reset) {
 					earliest = Math.min(earliest ?? Infinity, Date.parse(reset));

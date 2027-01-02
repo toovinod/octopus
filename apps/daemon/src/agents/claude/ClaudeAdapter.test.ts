@@ -273,6 +273,8 @@ const makeFakeQuery = (permissions: Array<PermissionResult>) =>
 							rate_limit_info: { status: "rejected", resetsAt, rateLimitType },
 						});
 						if (!text.includes("short")) {
+							// Another model's window, which does not hold this chat.
+							yield rejected("seven_day_sonnet", 4103308800);
 							yield rejected("seven_day", 4102963200);
 							yield rejected("five_hour", 4102444800);
 						}
@@ -940,6 +942,7 @@ describe("ClaudeAdapter", () => {
 		expect(short?.at(-1)).toHaveProperty("result", failed);
 		expect(plan?.at(-1)).toHaveProperty("result", { ...failed, limit: { resetsAt: "2100-01-07T00:00:00.000Z" } });
 		expect(plan?.filter((event) => event.type === "rateLimit.updated")).toMatchObject([
+			{ window: "7 days (Sonnet)", status: "rejected", model: "sonnet" },
 			{ window: "7 days", status: "rejected" },
 			{ window: "5 hours", status: "rejected" },
 		]);
