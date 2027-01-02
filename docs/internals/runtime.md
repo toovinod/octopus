@@ -8,6 +8,17 @@ The [Tauri shell](../../apps/desktop/src-tauri/src/lib.rs) manages the daemon. [
 
 Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps/web/lib/store.ts) → [session contracts](../../packages/contracts/src/SessionRpcs.ts) → [RPC handlers](../../apps/daemon/src/rpc/SessionRpcHandlers.ts) → [SessionService](../../apps/daemon/src/sessions/SessionService.ts). A send targets a session. A queued message may be dropped before it starts. The provider's turn result arrives over the [event stream](streaming.md). A successful send alone cannot mark work complete.
 
+## A chat paused by a usage limit
+
+[SessionService](../../apps/daemon/src/sessions/SessionService.ts) owns the pause of every chat, including a helper's. The `limitPause` of the stored session is the only copy, and it is written with the event that caused it.
+
+- One scoped fiber continues due chats. It reads the clock at least every minute, because timers stop while the Mac sleeps.
+- Continue now and the timer both claim the pause in the database before they send, so only one message goes out.
+- A send that fails is paused again. An automatic try counts even then, and after three without a completed turn the chat waits for the user.
+- At startup, a chat cut off before its message was stored becomes `uncertain`. Only the user can continue it.
+- A chat whose account changed or is disabled at the reset has its automatic continue turned off.
+- [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) owns the default for new pauses and each account's last reported windows, which are kept in memory only.
+
 ## Terms that change decisions
 
 | Term                           | Consequence                                                                                                                                                                                  |

@@ -21,6 +21,7 @@ import {
 	ResubscribeRequiredError,
 	ProviderChangeError,
 	SessionNotFoundError,
+	SessionNotPausedError,
 } from "@repo/contracts/AgentSession";
 import {
 	type AgentAdapter,
@@ -66,6 +67,23 @@ import {
 	saveCheckpoint,
 } from "../checkpoints/workspaceCheckpoints.ts";
 import {
+	sql,
+	type SQL,
+	notExists,
+	isNotNull,
+	isNull,
+	and,
+	asc,
+	desc,
+	eq,
+	gt,
+	inArray,
+	lt,
+	max,
+	notInArray,
+	or,
+} from "drizzle-orm";
+import {
 	AgentEvent,
 	type ApprovalDecision,
 	type QuestionAnswers,
@@ -84,7 +102,6 @@ import {
 } from "../database/schema.ts";
 import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../database/LocalDatabase.ts";
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
-import { sql, notExists, isNull, and, asc, desc, eq, gt, inArray, lt, max } from "drizzle-orm";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "@repo/contracts/Workspace";
 import { makeInstanceRegistry, profileId } from "../agents/InstanceRegistry.ts";
 import { providerMaintenance } from "../agents/ProviderMaintenance.ts";
@@ -119,6 +136,20 @@ const SUBSCRIBER_MAX_BYTES = 1_000_000;
 const STOP_GRACE = "5 seconds";
 const IDLE_TIMEOUT = Duration.toNanosUnsafe("5 minutes");
 const IDLE_SWEEP_INTERVAL = "30 seconds";
+
+const CONTINUE_MESSAGE =
+	"The usage limit has reset. First check what is already done, then carry on with the work from where it stopped.";
+// After this many without a completed turn, the chat waits for the user.
+const MAX_AUTOMATIC_CONTINUES = 3;
+// Clocks differ a little, and a message just before the reset would only hit the limit again.
+const RESET_MARGIN = Duration.toMillis("30 seconds");
+// Between two chats of one account, so they do not all start at once.
+const CONTINUE_SPACING = Duration.toMillis("5 seconds");
+// Before the same chat is tried again.
+const CONTINUE_RETRY = Duration.toMillis("5 minutes");
+const CONTINUE_TIMEOUT = "2 minutes";
+// Timers stop while the Mac sleeps, so the clock is read again at least this often.
+const CONTINUE_RECHECK = Duration.toMillis("1 minute");
 
 type SessionRow = typeof agentSession.$inferSelect;
 type SessionPatch = Partial<
@@ -169,7 +200,6 @@ interface Runtime {
 	// The status when no turn or approval is pending.
 	resting: RestingStatus;
 	status: AgentSessionStatus;
-	limitPause: LimitPause | null;
 }
 
 interface Published {
@@ -243,6 +273,18 @@ const requestEventTypes = [
 ] as const;
 
 const isBusy = (status: AgentSessionStatus) => status === "running" || status === "awaitingApproval";
+
+const notBusy = notInArray(agentSession.status, ["running", "awaitingApproval"]);
+const pauseField = (name: keyof LimitPause) => sql`json_extract(${agentSession.limitPause}, ${`$.${name}`})`;
+const setPauseState = (state: LimitPause["state"]) => sql`json_set(${agentSession.limitPause}, '$.state', ${state})`;
+// What a pause must be to continue by itself. Checked when it is picked and again when it is claimed.
+const continuesByItself = and(
+	sql`${pauseField("state")} = 'waiting'`,
+	sql`${pauseField("continueAtReset")} = 1`,
+	sql`${pauseField("resetsAt")} is not null`,
+	sql`${pauseField("continued")} < ${MAX_AUTOMATIC_CONTINUES}`,
+	notBusy,
+);
 
 const statusOf = (runtime: Runtime): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
@@ -367,6 +409,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		// Chats from before provider accounts have no instance. They belong to the built-in one for their billing.
 		const instanceOf = (row: Pick<SessionRow, "agent" | "authMode" | "providerInstanceId">) =>
 			row.providerInstanceId ?? profileId(row.agent, row.authMode);
+		// The key UsageLimits keeps its windows under.
+		const accountOf = (row: SessionRow) => `${instanceOf(row)}@${row.providerAuthEpoch ?? 0}`;
 		const toSession = (row: SessionRow) =>
 			new AgentSession({ ...row, providerInstanceId: instanceOf(row), mode: row.mode ?? defaultMode(row.agent) });
 
@@ -520,12 +564,61 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 		};
 
+		// A pause is read and then written by events, and changed by the user and the timer meanwhile.
+		const pauseLock = yield* Semaphore.make(1);
+		// Wakes the fiber that continues paused chats, since a changed pause can change when the next one is due.
+		const pausesChanged = yield* Queue.sliding<void>(1);
+
+		// Changes a pause in one conditional statement, so of two callers that race only one gets a session back.
+		const changePause = Effect.fnUntraced(
+			function* (sessionId: string, limitPause: SQL | null, when?: SQL) {
+				const updatedAt = yield* nowIso;
+				const [row] = yield* database.query((db) =>
+					db
+						.update(agentSession)
+						.set({ limitPause, updatedAt })
+						.where(and(eq(agentSession.id, sessionId), isNotNull(agentSession.limitPause), when))
+						.returning(),
+				);
+				if (row === undefined) return undefined;
+				const session = toSession(row);
+				yield* PubSub.publish(sessionChanges, session);
+				yield* Queue.offer(pausesChanged, undefined);
+				return session;
+			},
+			(effect) => pauseLock.withPermit(effect),
+		);
+
+		// Whether the agent got a message since the last turn ended. It is stored as the agent gets it.
+		const messageArrived = Effect.fnUntraced(function* (sessionId: string) {
+			const [last] = yield* database.query((db) =>
+				db
+					.select({ type: sessionEvent.type })
+					.from(sessionEvent)
+					.where(
+						and(eq(sessionEvent.sessionId, sessionId), inArray(sessionEvent.type, ["user.message", "turn.completed"])),
+					)
+					.orderBy(desc(sessionEvent.sequence))
+					.limit(1),
+			);
+			return last?.type === "user.message";
+		});
+
 		// What a stored event does to the chat's usage limit pause. Undefined leaves it as it is.
-		const pauseAfter = Effect.fnUntraced(function* (pause: LimitPause | null, event: AgentEvent) {
+		const pauseAfter = Effect.fnUntraced(function* (sessionId: string, event: AgentEvent) {
+			if (event.type !== "user.message" && event.type !== "turn.completed") return undefined;
+			const [row] = yield* database.query((db) =>
+				db.select({ pause: agentSession.limitPause }).from(agentSession).where(eq(agentSession.id, sessionId)),
+			);
+			const pause = row?.pause ?? null;
 			if (event.type === "user.message") return pause === null ? undefined : { ...pause, state: "continuing" as const };
-			if (event.type !== "turn.completed") return undefined;
 			const limit = event.result.status === "failed" ? event.result.limit : undefined;
-			if (limit === undefined) return pause === null ? undefined : null;
+			if (limit === undefined) {
+				if (pause === null) return undefined;
+				// The agent stopped before it got the message, so the chat is as paused as it was.
+				const unsent = event.result.status === "interrupted" && !(yield* messageArrived(sessionId));
+				return unsent ? { ...pause, state: "waiting" as const } : null;
+			}
 			return {
 				resetsAt: limit.resetsAt,
 				continueAtReset: pause?.continueAtReset ?? (yield* limits.continueByDefault),
@@ -551,16 +644,17 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
-			const limitPause = yield* pauseAfter(runtime.limitPause, event);
 			const patch = patchOf(runtime, event);
-			const patched = yield* insertEvents(
-				sessionId,
-				sequence,
-				[event],
-				createdAt,
-				limitPause === undefined ? patch : { ...patch, limitPause },
-			);
-			if (limitPause !== undefined) runtime.limitPause = limitPause;
+			const patched = yield* Effect.gen(function* () {
+				const limitPause = yield* pauseAfter(sessionId, event);
+				return yield* insertEvents(
+					sessionId,
+					sequence,
+					[event],
+					createdAt,
+					limitPause === undefined ? patch : { ...patch, limitPause },
+				);
+			}).pipe(pauseLock.withPermit);
 			runtime.nextSequence++;
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -586,6 +680,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					break;
 			}
 			yield* refreshStatus(runtime);
+			// Only now, since a chat that still shows as running is not due.
+			if (event.type === "turn.completed") yield* Queue.offer(pausesChanged, undefined);
 		}, Effect.provide(services));
 
 		const consume = Effect.fnUntraced(
@@ -1012,7 +1108,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 
 				const created: Runtime = {
-					instanceKey: `${instanceOf(row)}@${row.providerAuthEpoch ?? 0}`,
+					instanceKey: accountOf(row),
 					priorConversation: history,
 					pendingResume: history ? { nativeSessionId: null } : undefined,
 					sessionId: row.id,
@@ -1030,7 +1126,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					streamed: new Map(),
 					resting: isBusy(row.status) ? "idle" : row.status,
 					status: row.status,
-					limitPause: row.limitPause,
 				};
 
 				return created;
@@ -1121,67 +1216,138 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			Effect.catch((cause) => Effect.logWarning("Could not save a checkpoint before the message", cause)),
 		);
 
-		const sendMessage = Effect.fn("SessionService.sendMessage")(
-			function* (sessionId: string, text: string, images: ReadonlyArray<ImageData>, steer: boolean) {
-				const boundRow = yield* getRow(sessionId);
-				yield* verifyBinding(boundRow);
-				if (images.length > 0) yield* checkImagesSupported(sessionId);
-				const current = yield* ensureRuntime(sessionId);
-				const message = {
-					id: yield* newId.pipe(Effect.provide(services)),
-					text,
-					images: yield* storeImages(sessionId, images),
-				};
-				// The process may have ended while the message was prepared. Its runtime is gone then, and the
-				// message goes to a new one.
-				const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
-				// Counted before sending, so the turn's own completion can never arrive first.
-				runtime.outstanding++;
+		// Callers hold this session's process lock.
+		const deliver = Effect.fnUntraced(function* (
+			sessionId: string,
+			text: string,
+			images: ReadonlyArray<ImageData>,
+			steer: boolean,
+		) {
+			const boundRow = yield* getRow(sessionId);
+			yield* verifyBinding(boundRow);
+			if (images.length > 0) yield* checkImagesSupported(sessionId);
+			const current = yield* ensureRuntime(sessionId);
+			const message = {
+				id: yield* newId.pipe(Effect.provide(services)),
+				text,
+				images: yield* storeImages(sessionId, images),
+			};
+			// The process may have ended while the message was prepared. Its runtime is gone then, and the
+			// message goes to a new one.
+			const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
+			// Counted before sending, so the turn's own completion can never arrive first.
+			runtime.outstanding++;
+			yield* refreshStatus(runtime);
+			// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
+			const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
+			// A queued message dropped before its turn is never stored, so nothing will ask for its images.
+			const discard = Effect.forEach(message.images, ({ path }) => removeImage(path), { discard: true });
+			const authorize = verifyBinding(boundRow).pipe(
+				Effect.asVoid,
+				Effect.mapError(
+					() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+				),
+			);
+			const queue = { beforeTurn, discard, authorize };
+			const outgoing = runtime.priorConversation
+				? { ...message, priorConversation: runtime.priorConversation }
+				: message;
+			const sent = yield* runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
+				// The turn can end between the agent saying it runs and the steer reaching it, and Codex then
+				// refuses the steer. The message waits for its own turn instead of failing.
+				Effect.catchTag("AgentProtocolError", (error) =>
+					steer
+						? Effect.logWarning("The agent refused a steer, so the message waits for its own turn", error).pipe(
+								Effect.andThen(runtime.handle.sendMessage(outgoing, queue)),
+							)
+						: Effect.fail(error),
+				),
+				Effect.mapError((error) => (error._tag === "SessionBusyError" ? error : toUnavailable(runtime.agent)(error))),
+				// Also on interruption, for example when the client disconnects mid-send.
+				Effect.onExit((exit) =>
+					Exit.isSuccess(exit)
+						? Effect.void
+						: Effect.gen(function* () {
+								// The process may have ended meanwhile, which already cleared the count.
+								runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+								yield* refreshStatus(runtime);
+								// The message was not stored, so nothing will ever ask for its images.
+								yield* Effect.forEach(message.images, ({ path }) => removeImage(path));
+							}),
+				),
+			);
+			runtime.priorConversation = "";
+			if (sent === "steered") {
+				runtime.outstanding--;
 				yield* refreshStatus(runtime);
-				// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
-				const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
-				// A queued message dropped before its turn is never stored, so nothing will ask for its images.
-				const discard = Effect.forEach(message.images, ({ path }) => removeImage(path), { discard: true });
-				const authorize = verifyBinding(boundRow).pipe(
-					Effect.asVoid,
-					Effect.mapError(
-						() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+			}
+			return message.id;
+		});
+
+		const sendMessage = Effect.fn("SessionService.sendMessage")((...args: Parameters<typeof deliver>) =>
+			withProcessLock(args[0], deliver(...args)),
+		);
+
+		// Claims the pause before it sends, so Continue now and the timer cannot both send. A crash in between leaves
+		// it "continuing", which the next start turns into "uncertain".
+		const continuePaused = Effect.fn("SessionService.continuePaused")(
+			function* (sessionId: string, automatic: boolean) {
+				const row = yield* getRow(sessionId);
+				const pause = row.limitPause;
+				if (pause === null) return yield* new SessionNotPausedError({ sessionId, reason: "notPaused" });
+				const claim = automatic
+					? changePause(
+							sessionId,
+							sql`json_set(${setPauseState("continuing")}, '$.continued', ${pause.continued + 1})`,
+							and(continuesByItself, sql`${pauseField("resetsAt")} = ${pause.resetsAt}`),
+						)
+					: changePause(
+							sessionId,
+							setPauseState("continuing"),
+							and(inArray(pauseField("state"), ["waiting", "uncertain"]), notBusy),
+						);
+				// A failed delivery never reached the agent, so the chat is paused as before.
+				const release = changePause(
+					sessionId,
+					setPauseState(pause.state),
+					sql`${pauseField("state")} = 'continuing'`,
+				).pipe(
+					Effect.catchTag("LocalDatabaseError", (cause) =>
+						Effect.logError("Could not pause a chat again after its message was not sent", cause).pipe(
+							Effect.annotateLogs({ sessionId }),
+						),
 					),
 				);
-				const queue = { beforeTurn, discard, authorize };
-				const outgoing = runtime.priorConversation
-					? { ...message, priorConversation: runtime.priorConversation }
-					: message;
-				const sent = yield* runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
-					// The turn can end between the agent saying it runs and the steer reaching it, and Codex then
-					// refuses the steer. The message waits for its own turn instead of failing.
-					Effect.catchTag("AgentProtocolError", (error) =>
-						steer
-							? Effect.logWarning("The agent refused a steer, so the message waits for its own turn", error).pipe(
-									Effect.andThen(runtime.handle.sendMessage(outgoing, queue)),
-								)
-							: Effect.fail(error),
-					),
-					Effect.mapError((error) => (error._tag === "SessionBusyError" ? error : toUnavailable(runtime.agent)(error))),
-					// Also on interruption, for example when the client disconnects mid-send.
-					Effect.onExit((exit) =>
-						Exit.isSuccess(exit)
-							? Effect.void
-							: Effect.gen(function* () {
-									// The process may have ended meanwhile, which already cleared the count.
-									runtime.outstanding = Math.max(0, runtime.outstanding - 1);
-									yield* refreshStatus(runtime);
-									// The message was not stored, so nothing will ever ask for its images.
-									yield* Effect.forEach(message.images, ({ path }) => removeImage(path));
-								}),
-					),
+				// A caller that goes away right after the claim must still release it.
+				yield* Effect.uninterruptibleMask((restore) =>
+					Effect.gen(function* () {
+						if ((yield* claim) === undefined) {
+							return yield* new SessionNotPausedError({ sessionId, reason: "running" });
+						}
+						yield* restore(deliver(sessionId, CONTINUE_MESSAGE, [], false)).pipe(Effect.onError(() => release));
+					}),
 				);
-				runtime.priorConversation = "";
-				if (sent === "steered") {
-					runtime.outstanding--;
-					yield* refreshStatus(runtime);
-				}
-				return message.id;
+			},
+			(effect, sessionId) => withProcessLock(sessionId, effect),
+		);
+
+		const setContinueAtReset = Effect.fn("SessionService.setContinueAtReset")(function* (
+			sessionId: string,
+			enabled: boolean,
+		) {
+			const session = yield* changePause(
+				sessionId,
+				sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json(${enabled ? "true" : "false"}))`,
+			);
+			if (session !== undefined) return session;
+			yield* getRow(sessionId);
+			return yield* new SessionNotPausedError({ sessionId, reason: "notPaused" });
+		});
+
+		// Waits for a message that is just going out, so a caller that stops the chat next also stops that turn.
+		const clearLimitPause = Effect.fn("SessionService.clearLimitPause")(
+			function* (sessionId: string) {
+				yield* changePause(sessionId, null);
 			},
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
@@ -1320,6 +1486,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			const dropped = yield* runtime.handle.dropQueued;
 			runtime.outstanding = Math.max(0, runtime.outstanding - dropped.length);
+			// Stopped before the agent got the message that continues the chat. It stays paused until the user says so.
+			if (dropped.length > 0 && !(yield* messageArrived(sessionId)))
+				yield* changePause(
+					sessionId,
+					sql`json_set(${setPauseState("waiting")}, '$.continueAtReset', json('false'))`,
+					sql`${pauseField("state")} = 'continuing'`,
+				);
 			yield* refreshStatus(runtime);
 			// The messages are out of the queue already, so they go back to the user even when the agent fails to
 			// stop. The turn then keeps running, and the user can stop it again.
@@ -1458,6 +1631,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				updatedAt: now,
 				status: "idle",
 				nativeSessionId: null,
+				limitPause: null,
 				title: `${beforeMessageId === null ? "Copy" : "Fork"} · ${source.title ?? source.agent}`.slice(0, 120),
 			};
 			const failure = yield* database.query((db) =>
@@ -1587,6 +1761,8 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 						providerInstanceId: profile.id,
 						providerAuthEpoch: profile.authEpoch,
 						nativeSessionId: null,
+						// The limit was the other account's.
+						limitPause: null,
 					});
 					if (!changed) return yield* new SessionNotFoundError({ sessionId });
 					return changed;
@@ -1970,15 +2146,29 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			});
 		}, Effect.provide(services));
 
-		// Startup recovery: a restart cut off every turn that was running or waiting for an approval.
+		// Startup recovery: a restart cut off every turn that was running or waiting for an approval. A paused chat
+		// whose history has no message since the limit may or may not have sent one, so it never continues by itself.
 		const recoverSessions = Effect.gen(function* () {
 			const cutOff = yield* database.query((db) =>
 				db
-					.select({ id: agentSession.id })
+					.select({ id: agentSession.id, limitPause: agentSession.limitPause })
 					.from(agentSession)
-					.where(inArray(agentSession.status, ["running", "awaitingApproval"])),
+					.where(
+						or(
+							inArray(agentSession.status, ["running", "awaitingApproval"]),
+							sql`${pauseField("state")} = 'continuing'`,
+						),
+					),
 			);
-			yield* Effect.forEach(cutOff, ({ id }) => closeCutOffHistory(id), { discard: true });
+			yield* Effect.forEach(
+				cutOff,
+				({ id, limitPause }) =>
+					Effect.gen(function* () {
+						if (limitPause === null || (yield* messageArrived(id))) return yield* closeCutOffHistory(id);
+						yield* updateSession(id, { status: "failed", limitPause: { ...limitPause, state: "uncertain" } });
+					}),
+				{ discard: true },
+			);
 			if (cutOff.length > 0) {
 				yield* Effect.logInfo("Marked sessions cut off by a restart as interrupted").pipe(
 					Effect.annotateLogs({ count: cutOff.length }),
@@ -1990,6 +2180,75 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 		// Stop the idle sweep first, then release every remaining runtime while consumers can still save events.
 		yield* Effect.addFinalizer(() => stopRuntimes(() => true));
 		yield* stopExpiredRuntimes.pipe(Effect.repeat(Schedule.spaced(IDLE_SWEEP_INTERVAL)), Effect.forkScoped);
+
+		const continueByItself = Effect.fn("SessionService.continueByItself")(
+			function* (row: SessionRow) {
+				const bound = yield* verifyBinding(row).pipe(
+					Effect.as(true),
+					Effect.catchTag("AgentUnavailableError", (cause) =>
+						Effect.logWarning("Not continuing a paused chat, its account changed or is turned off", cause).pipe(
+							Effect.as(false),
+						),
+					),
+				);
+				// Another account never takes over, so the chat stops offering to continue by itself.
+				if (!bound) return yield* setContinueAtReset(row.id, false);
+				yield* workspaceLock.starting(row.workspaceId, continuePaused(row.id, true));
+				yield* Effect.logInfo("Continued a chat after its usage limit reset");
+			},
+			Effect.timeout(CONTINUE_TIMEOUT),
+			// Turned off, continued or removed since it was picked.
+			Effect.catchTag(["SessionNotPausedError", "SessionNotFoundError"], () => Effect.void),
+			Effect.catch((cause) => Effect.logWarning("Could not continue a chat after its usage limit reset", cause)),
+			(effect, row) => Effect.annotateLogs(effect, { sessionId: row.id }),
+		);
+
+		// When an account or a chat may be tried next, by its key or ID.
+		const notBefore = new Map<string, number>();
+		// Continues the first chat that is due and returns 0, or returns how long to wait.
+		const continueNextDue = Effect.gen(function* () {
+			const waiting = yield* database.query((db) =>
+				db
+					.select({ session: agentSession })
+					.from(agentSession)
+					.innerJoin(workspace, eq(agentSession.workspaceId, workspace.id))
+					.where(and(eq(workspace.status, "active"), continuesByItself))
+					.orderBy(asc(pauseField("resetsAt"))),
+			);
+			const now = yield* Clock.currentTimeMillis;
+			for (const [key, time] of notBefore) if (time <= now) notBefore.delete(key);
+			let wait = CONTINUE_RECHECK;
+			for (const { session: row } of waiting) {
+				const account = accountOf(row);
+				const resets = [row.limitPause?.resetsAt, yield* limits.blockedUntil(account)];
+				const due = Math.max(
+					...resets.map((reset) => (reset ? Date.parse(reset) + RESET_MARGIN : 0)),
+					notBefore.get(account) ?? 0,
+					notBefore.get(row.id) ?? 0,
+				);
+				if (due > now) {
+					wait = Math.min(wait, due - now);
+					continue;
+				}
+				notBefore.set(account, now + CONTINUE_SPACING);
+				notBefore.set(row.id, now + CONTINUE_RETRY);
+				yield* continueByItself(row);
+				return 0;
+			}
+			return wait;
+		});
+		yield* continueNextDue.pipe(
+			Effect.catchTag("LocalDatabaseError", (cause) =>
+				Effect.logError("Could not look for chats to continue, trying again in a minute", cause).pipe(
+					Effect.as(CONTINUE_RECHECK),
+				),
+			),
+			Effect.flatMap((wait) =>
+				wait === 0 ? Effect.void : Queue.take(pausesChanged).pipe(Effect.timeoutOption(wait), Effect.asVoid),
+			),
+			Effect.forever,
+			Effect.forkScoped,
+		);
 
 		// A running agent keeps the project settings and full access it started with, so losing trust stops it.
 		// The next message starts it again as untrusted.
@@ -2071,6 +2330,13 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				),
 			sendMessage: (...args: Parameters<typeof sendMessage>) =>
 				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, sendMessage(...args))),
+			// Continue now. It can start the agent, so like sendMessage it may not race an archive.
+			continueAfterLimit: (sessionId: string) =>
+				Effect.flatMap(getRow(sessionId), (row) =>
+					workspaceLock.starting(row.workspaceId, continuePaused(sessionId, false)),
+				),
+			setContinueAtReset,
+			clearLimitPause,
 			steerMessage: (...args: Parameters<typeof steerMessage>) =>
 				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, steerMessage(...args))),
 			// It can start the agent, so like sendMessage it may not race an archive.

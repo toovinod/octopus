@@ -21,6 +21,7 @@ import {
 	ProviderChangeError,
 	SessionBusyError,
 	SessionNotFoundError,
+	SessionNotPausedError,
 } from "./AgentSession.ts";
 import { CheckpointChange, CheckpointNotFoundError, WorkspaceAgentsBusyError } from "./Checkpoint.ts";
 import { ApprovalDecision, QuestionAnswers, PlanAnswer } from "./AgentEvent.ts";
@@ -146,6 +147,28 @@ export class SessionRpcs extends RpcGroup.make(
 			DaemonInternalError,
 		]),
 	}),
+	// Continue now: tells the agent of a chat paused by a usage limit to carry on, also before the limit resets.
+	Rpc.make("continueSession", {
+		payload: { sessionId: Schema.String },
+		error: Schema.Union([
+			SessionNotFoundError,
+			SessionNotPausedError,
+			SessionBusyError,
+			AgentUnavailableError,
+			ImagesNotSupportedError,
+			WorkspaceArchivedError,
+			DaemonInternalError,
+		]),
+	}),
+	// Whether this paused chat continues by itself once its limit resets.
+	Rpc.make("setContinueAtReset", {
+		payload: { sessionId: Schema.String, enabled: Schema.Boolean },
+		success: AgentSession,
+		error: Schema.Union([SessionNotFoundError, SessionNotPausedError, DaemonInternalError]),
+	}),
+	// The choice a new pause starts with. Chats that are already paused keep theirs.
+	Rpc.make("getContinueAfterLimits", { success: Schema.Boolean, error: DaemonInternalError }),
+	Rpc.make("setContinueAfterLimits", { payload: { enabled: Schema.Boolean }, error: DaemonInternalError }),
 	// What reverting to the checkpoint saved before a message would undo.
 	Rpc.make("previewRevert", {
 		payload: { sessionId: Schema.String, messageId: Schema.String },

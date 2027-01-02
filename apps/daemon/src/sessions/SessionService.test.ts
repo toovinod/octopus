@@ -1,12 +1,6 @@
 import {
-	type AgentAdapter,
-	type AgentAuth,
-	AgentAuthError,
-	AgentNotInstalledError,
-	AgentProtocolError,
-	type StartSessionInput,
-} from "../agents/AgentAdapter.ts";
-import {
+	Clock,
+	DateTime,
 	Deferred,
 	Duration,
 	Effect,
@@ -19,8 +13,17 @@ import {
 	Redacted,
 	Schedule,
 	Schema,
+	type Scope,
 	Stream,
 } from "effect";
+import {
+	type AgentAdapter,
+	type AgentAuth,
+	AgentAuthError,
+	AgentNotInstalledError,
+	AgentProtocolError,
+	type StartSessionInput,
+} from "../agents/AgentAdapter.ts";
 import {
 	agentSession,
 	sessionAttachment,
@@ -710,6 +713,196 @@ describe("SessionService", () => {
 				expect(yield* pause).toBeNull();
 			}),
 		);
+	});
+
+	describe("continuing after a usage limit", () => {
+		// Ends its first turns with a limit that resets an hour later, and every turn after them as completed.
+		const limitedAgent = (kind: AgentKind, limits: number): AgentAdapter => {
+			const replay = makeReplayAdapter({ ...commandWithApproval, kind });
+			let turns = 0;
+			return {
+				...replay,
+				startSession: () =>
+					Effect.gen(function* () {
+						const session = yield* makeAgentSession(replay.capabilities);
+						yield* session.setNativeSessionId(`thread-${kind}`);
+						return yield* session.start({
+							startTurn: () =>
+								Effect.gen(function* () {
+									const now = yield* Clock.currentTimeMillis;
+									const resetsAt = DateTime.formatIso(DateTime.makeUnsafe(now + Duration.toMillis("1 hour")));
+									const limited = { status: "failed", message: "Limit", limit: { resetsAt } } as const;
+									const result = ++turns <= limits ? limited : ({ status: "completed" } as const);
+									yield* session.emit({ type: "turn.completed", turnId: `t${turns}`, result });
+								}),
+							steerTurn: () => Effect.succeed(true),
+							interruptTurn: Effect.void,
+							updateSettings: () => Effect.void,
+							listCommands: Effect.succeed([]),
+						});
+					}),
+			};
+		};
+
+		// Each start is one run of the daemon on the same data. Only the test moves the clock, and just past a reset:
+		// git runs for real meanwhile, and a longer jump would pass its time limit.
+		const runLimited = <A, E>(
+			limits: number,
+			program: (
+				start: ReturnType<typeof withServices>,
+				tempDir: string,
+			) => Effect.Effect<A, E, BunServices.BunServices | Scope.Scope>,
+		) => {
+			const agents = { claude: limitedAgent("claude", limits), codex: limitedAgent("codex", limits) };
+			return runInTempDir((tempDir) =>
+				program(withServices(join(tempDir, "data"), testAgentServices(agents)), tempDir).pipe(
+					Effect.provide(TestClock.layer()),
+				),
+			);
+		};
+
+		const until = (sessionId: string, status: AgentSessionStatus) =>
+			TestClock.withLive(waitForStatus(sessionId, status));
+		const pauseOf = (sessionId: string) =>
+			Effect.flatMap(LocalDatabase, (database) =>
+				database.query((db) => db.select().from(agentSession).where(eq(agentSession.id, sessionId))),
+			).pipe(Effect.map(([row]) => row?.limitPause));
+		const sent = (sessionId: string) =>
+			Effect.map(storedEvents(sessionId), (rows) => rows.filter((row) => row.type === "user.message").length);
+		// A chat that hit the limit and continues at the reset.
+		const pausedSession = Effect.fn("pausedSession")(function* (workspaceId: string, agent: AgentKind = "codex") {
+			const sessions = yield* SessionService;
+			const session = yield* sessions.create({ workspaceId, agent, model: "replay", effort: null });
+			yield* sessions.sendMessage(session.id, "go", [], false);
+			yield* until(session.id, "failed");
+			yield* sessions.setContinueAtReset(session.id, true);
+			return session.id;
+		});
+
+		test("continues once at the reset, also when Continue now races the timer", () =>
+			runLimited(1, (start, tempDir) =>
+				start(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+						yield* TestClock.adjust("59 minutes");
+						expect(yield* sent(id)).toBe(1);
+						yield* Effect.all([Effect.exit(sessions.continueAfterLimit(id)), TestClock.adjust("100 seconds")], {
+							concurrency: 2,
+						});
+						yield* until(id, "idle");
+						yield* TestClock.adjust("10 minutes");
+						expect(yield* sent(id)).toBe(2);
+						expect(yield* pauseOf(id)).toBeNull();
+						expect((yield* Effect.flip(sessions.continueAfterLimit(id)))._tag).toBe("SessionNotPausedError");
+					}),
+				),
+			));
+
+		test("does not continue once turned off or after its account changed", () =>
+			runLimited(1, (start, tempDir) =>
+				start(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspaceId = (yield* addWorkspace(tempDir)).id;
+						const changed = yield* pausedSession(workspaceId, "codex");
+						const off = yield* pausedSession(workspaceId, "claude");
+						yield* sessions.setContinueAtReset(off, false);
+						yield* sessions.registry.rotate("codex", "subscription");
+						yield* TestClock.adjust("61 minutes");
+						// The chat of the changed account gives up, which also shows the reset was handled.
+						yield* TestClock.withLive(
+							pauseOf(changed).pipe(
+								Effect.repeat({
+									schedule: Schedule.spaced("10 millis"),
+									until: (pause) => pause?.continueAtReset === false,
+								}),
+								Effect.timeout("5 seconds"),
+							),
+						);
+						expect(yield* Effect.forEach([changed, off], sent)).toEqual([1, 1]);
+						expect(yield* pauseOf(off)).toMatchObject({ state: "waiting", continued: 0 });
+					}),
+				),
+			));
+
+		for (const closed of [false, true]) {
+			test(`a restart continues the chat once, with the reset ${closed ? "before" : "after"} it`, () =>
+				runLimited(1, (start, tempDir) =>
+					Effect.gen(function* () {
+						const id = yield* start(Effect.flatMap(addWorkspace(tempDir), (workspace) => pausedSession(workspace.id)));
+						if (closed) yield* TestClock.adjust("2 hours");
+						yield* start(
+							Effect.gen(function* () {
+								if (!closed) yield* TestClock.adjust("61 minutes");
+								yield* until(id, "idle");
+								yield* TestClock.adjust("10 minutes");
+								expect(yield* sent(id)).toBe(2);
+							}),
+						);
+					}),
+				));
+		}
+
+		test("waits for the user after continuing three times without a completed turn", () =>
+			runLimited(4, (start, tempDir) =>
+				start(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+						for (const continued of [1, 2, 3]) {
+							yield* TestClock.adjust("61 minutes");
+							yield* TestClock.withLive(
+								Effect.all([pauseOf(id), statusOf(id)]).pipe(
+									Effect.repeat({
+										schedule: Schedule.spaced("10 millis"),
+										until: ([pause, status]) =>
+											pause?.continued === continued && pause.state === "waiting" && status === "failed",
+									}),
+									Effect.timeout("5 seconds"),
+								),
+							);
+						}
+						yield* TestClock.adjust("5 hours");
+						yield* sessions.continueAfterLimit(id);
+						yield* until(id, "idle");
+						expect(yield* sent(id)).toBe(5);
+					}),
+				),
+			));
+
+		test("a crash between the claim and the message leaves the chat uncertain until the user continues it", () =>
+			runLimited(1, (start, tempDir) =>
+				Effect.gen(function* () {
+					const id = yield* start(
+						Effect.gen(function* () {
+							const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+							const database = yield* LocalDatabase;
+							// What is stored when the daemon dies just before the message is.
+							yield* database.query((db) =>
+								db
+									.update(agentSession)
+									.set({
+										status: "running",
+										limitPause: sql`json_set(${agentSession.limitPause}, '$.state', 'continuing')`,
+									})
+									.where(eq(agentSession.id, id)),
+							);
+							return id;
+						}),
+					);
+					yield* start(
+						Effect.gen(function* () {
+							const sessions = yield* SessionService;
+							yield* TestClock.adjust("2 hours");
+							expect(yield* pauseOf(id)).toMatchObject({ state: "uncertain", continueAtReset: true });
+							yield* sessions.continueAfterLimit(id);
+							yield* until(id, "idle");
+							expect(yield* sent(id)).toBe(2);
+						}),
+					);
+				}),
+			));
 	});
 
 	test("a subscriber that falls behind gets ResubscribeRequiredError with its last sequence", async () => {

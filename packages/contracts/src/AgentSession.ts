@@ -23,7 +23,8 @@ export const LimitPause = Schema.Struct({
 	// "continuing" from just before a message goes out until its turn ends. "uncertain" when a crash in between
 	// leaves it unknown whether the message arrived.
 	state: Schema.Literals(["waiting", "continuing", "uncertain"]),
-	// Times it continued by itself since a turn last completed.
+	// Times it tried to continue by itself since a turn last completed. A try that could not be sent counts too, so
+	// an agent that will not start is not retried forever.
 	continued: Schema.Int,
 });
 export type LimitPause = typeof LimitPause.Type;
@@ -120,6 +121,18 @@ export class SessionNotFoundError extends Schema.TaggedError<SessionNotFoundErro
 }) {
 	override get message() {
 		return "This chat no longer exists. Refresh the chat list.";
+	}
+}
+
+// Nothing to continue or change: the chat has no usage limit pause, or its agent is already working again.
+export class SessionNotPausedError extends Schema.TaggedError<SessionNotPausedError>()("SessionNotPausedError", {
+	sessionId: Schema.String,
+	reason: Schema.Literals(["notPaused", "running"]),
+}) {
+	override get message() {
+		return this.reason === "running"
+			? "This chat is already running again."
+			: "This chat is not paused by a usage limit.";
 	}
 }
 
