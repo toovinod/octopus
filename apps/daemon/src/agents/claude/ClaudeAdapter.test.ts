@@ -1395,3 +1395,27 @@ describe("sessionAllowRules", () => {
 		]);
 	});
 });
+
+test("Claude stderr stays out of daemon diagnostics even on a noisy failure", () => {
+	// Capture the daemon side of stderr in a separate process, just as the desktop shell does.
+	const result = Bun.spawnSync({
+		cwd: import.meta.dir,
+		cmd: [
+			process.execPath,
+			"-e",
+			`
+			import { spawnInProcessGroup } from "./spawnInProcessGroup.ts";
+			process.stderr.write("daemon diagnostic");
+			const child = spawnInProcessGroup({
+				command: "/bin/sh", args: ["-c", "head -c 2097152 /dev/zero >&2; exit 17"],
+				env: { PATH: "/bin:/usr/bin" }, signal: new AbortController().signal,
+			});
+			child.on("exit", (code) => process.exitCode = code);
+			`,
+		],
+		timeout: 3000,
+	});
+	expect(result.exitCode).toBe(17);
+	expect(result.stderr.length).toBe("daemon diagnostic".length);
+	expect(result.stderr.toString()).toBe("daemon diagnostic");
+});
