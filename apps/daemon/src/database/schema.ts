@@ -1,4 +1,4 @@
-import { AgentAuthMode, AgentKind, AgentMode, AgentSessionStatus } from "@repo/contracts/AgentSession";
+import { AgentAuthMode, AgentKind, AgentMode, AgentSessionStatus, type LimitPause } from "@repo/contracts/AgentSession";
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { WorkspaceKind, WorkspaceStatus } from "@repo/contracts/Workspace";
 import { ScriptRunKind } from "@repo/contracts/ScriptRun";
@@ -68,6 +68,7 @@ export const agentSession = sqliteTable(
 		// Null on sessions made before modes existed: they keep the agent's default mode.
 		mode: text({ enum: AgentMode.literals }),
 		title: text(),
+		limitPause: text({ mode: "json" }).$type<LimitPause>(),
 		createdAt: text().notNull(),
 		updatedAt: text().notNull(),
 	},

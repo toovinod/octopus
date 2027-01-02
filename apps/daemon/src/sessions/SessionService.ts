@@ -90,11 +90,11 @@ import { makeInstanceRegistry, profileId } from "../agents/InstanceRegistry.ts";
 import { providerMaintenance } from "../agents/ProviderMaintenance.ts";
 import type { RegistryView } from "@repo/contracts/ProviderRegistry";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
-import type { UsageWindow } from "@repo/contracts/AgentSession";
 import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
+import type { LimitPause } from "@repo/contracts/AgentSession";
 import { credentialSlot } from "../agents/CredentialStore.ts";
 import { AgentProbeSettings } from "./AgentProbeSettings.ts";
 import { unsentNotice } from "../agents/makeAgentSession.ts";
@@ -107,6 +107,7 @@ import { LoginProfile } from "../agents/AgentAdapter.ts";
 import { TaskTools } from "../agents/TaskTools.ts";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
+import { UsageLimits } from "./UsageLimits.ts";
 import { newId } from "../database/newId.ts";
 import { runGit } from "../git/runGit.ts";
 import { Base64 } from "effect/encoding";
@@ -133,6 +134,7 @@ type SessionPatch = Partial<
 		| "model"
 		| "effort"
 		| "mode"
+		| "limitPause"
 	>
 >;
 type RestingStatus = Extract<AgentSessionStatus, "idle" | "interrupted" | "failed">;
@@ -167,6 +169,7 @@ interface Runtime {
 	// The status when no turn or approval is pending.
 	resting: RestingStatus;
 	status: AgentSessionStatus;
+	limitPause: LimitPause | null;
 }
 
 interface Published {
@@ -303,7 +306,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const liveLock = yield* Semaphore.make(1);
 		const sessionChanges = yield* PubSub.unbounded<AgentSession>();
 		const maintenance = yield* providerMaintenance;
-		const windows = new Map<string, Map<string, UsageWindow>>();
+		const limits = yield* UsageLimits;
 		const named = (id: string) => id.includes(":subscription:");
 		const directory = (id: string) => join(dataDir, "provider-profiles", id.split(":").at(-1) ?? "");
 		const privateHome = Effect.fnUntraced(function* (id: string) {
@@ -517,12 +520,24 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 		};
 
+		// What a stored event does to the chat's usage limit pause. Undefined leaves it as it is.
+		const pauseAfter = Effect.fnUntraced(function* (pause: LimitPause | null, event: AgentEvent) {
+			if (event.type === "user.message") return pause === null ? undefined : { ...pause, state: "continuing" as const };
+			if (event.type !== "turn.completed") return undefined;
+			const limit = event.result.status === "failed" ? event.result.limit : undefined;
+			if (limit === undefined) return pause === null ? undefined : null;
+			return {
+				resetsAt: limit.resetsAt,
+				continueAtReset: pause?.continueAtReset ?? (yield* limits.continueByDefault),
+				state: "waiting" as const,
+				continued: pause?.continued ?? 0,
+			};
+		});
+
 		// Stored events are written before they are published, so a subscriber never misses one.
 		const record = Effect.fnUntraced(function* (runtime: Runtime, event: AgentEvent) {
 			if (event.type === "rateLimit.updated") {
-				const seen = windows.get(runtime.instanceKey) ?? new Map<string, UsageWindow>();
-				seen.set(event.window, event);
-				windows.set(runtime.instanceKey, seen);
+				yield* limits.record(runtime.instanceKey, event);
 			}
 			const { sessionId } = runtime;
 			const createdAt = yield* nowIso;
@@ -536,7 +551,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
-			const patched = yield* insertEvents(sessionId, sequence, [event], createdAt, patchOf(runtime, event));
+			const limitPause = yield* pauseAfter(runtime.limitPause, event);
+			const patch = patchOf(runtime, event);
+			const patched = yield* insertEvents(
+				sessionId,
+				sequence,
+				[event],
+				createdAt,
+				limitPause === undefined ? patch : { ...patch, limitPause },
+			);
+			if (limitPause !== undefined) runtime.limitPause = limitPause;
 			runtime.nextSequence++;
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -1006,6 +1030,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					streamed: new Map(),
 					resting: isBusy(row.status) ? "idle" : row.status,
 					status: row.status,
+					limitPause: row.limitPause,
 				};
 
 				return created;
@@ -1400,6 +1425,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				providerInstanceId: profile.id,
 				providerAuthEpoch: profile.authEpoch,
 				nativeSessionId: null,
+				limitPause: null,
 				authMode,
 				mode: initialMode ?? defaultMode(input.agent),
 				status: "idle",
@@ -1885,7 +1911,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				kind,
 				...(profile ? { providerInstanceId: id } : {}),
 				...(authMode === "subscription" && availability.status === "ready"
-					? { usageWindows: usage ?? [...(windows.get(`${id}@${view?.authEpoch ?? 0}`)?.values() ?? [])] }
+					? { usageWindows: usage ?? (yield* limits.windows(`${id}@${view?.authEpoch ?? 0}`)) }
 					: {}),
 				availability,
 				capabilities: adapter.capabilities,
@@ -1940,6 +1966,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			// With its status, so a crash before both are written leaves the session to close on the next start.
 			yield* insertEvents(sessionId, yield* nextSequenceOf(sessionId), closing, yield* nowIso, {
 				status: "interrupted",
+				limitPause: null,
 			});
 		}, Effect.provide(services));
 

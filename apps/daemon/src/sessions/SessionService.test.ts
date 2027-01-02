@@ -687,6 +687,31 @@ describe("SessionService", () => {
 		expect(statuses).toEqual(["failed", "idle"]);
 	});
 
+	test("a usage limit pauses the chat with its reset, and a completed turn clears it", async () => {
+		const resetsAt = "2099-01-01T00:00:00.000Z";
+		const recording: Recording = {
+			kind: "codex",
+			nativeSessionId: "limited",
+			turns: [
+				[{ type: "turn.completed", turnId: "1", result: { status: "failed", message: "Limit", limit: { resetsAt } } }],
+				messages("2", 1),
+			],
+		};
+		await runWithRecording(recording, (tempDir) =>
+			Effect.gen(function* () {
+				const session = yield* addSession(tempDir);
+				const sessions = yield* SessionService;
+				const pause = Effect.map(sessions.list(session.workspaceId), ([row]) => row?.limitPause);
+				yield* sessions.sendMessage(session.id, "go", [], false);
+				yield* waitForStatus(session.id, "failed");
+				expect(yield* pause).toEqual({ resetsAt, continueAtReset: false, state: "waiting", continued: 0 });
+				yield* sessions.sendMessage(session.id, "again", [], false);
+				yield* waitForStatus(session.id, "idle");
+				expect(yield* pause).toBeNull();
+			}),
+		);
+	});
+
 	test("a subscriber that falls behind gets ResubscribeRequiredError with its last sequence", async () => {
 		const recording: Recording = {
 			kind: "codex",

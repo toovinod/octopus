@@ -79,6 +79,8 @@ export const Task = Schema.Struct({
 		"starting",
 		"running",
 		"awaitingApproval",
+		// Its chat hit a usage limit. Not final: dependents wait, and the chat owns the reset time and the choice.
+		"paused",
 		"completed",
 		"failed",
 		"interrupted",

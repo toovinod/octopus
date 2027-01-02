@@ -15,6 +15,19 @@ export type AgentMode = typeof AgentMode.Type;
 export const AgentSessionStatus = Schema.Literals(["idle", "running", "awaitingApproval", "interrupted", "failed"]);
 export type AgentSessionStatus = typeof AgentSessionStatus.Type;
 
+// A chat whose last turn hit a plan usage limit. It keeps its files and can continue once the limit resets.
+export const LimitPause = Schema.Struct({
+	// Null when the provider gave no reset time, so nothing can continue by itself.
+	resetsAt: Schema.NullOr(Schema.String),
+	continueAtReset: Schema.Boolean,
+	// "continuing" from just before a message goes out until its turn ends. "uncertain" when a crash in between
+	// leaves it unknown whether the message arrived.
+	state: Schema.Literals(["waiting", "continuing", "uncertain"]),
+	// Times it continued by itself since a turn last completed.
+	continued: Schema.Int,
+});
+export type LimitPause = typeof LimitPause.Type;
+
 export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	id: Schema.String,
 	workspaceId: Schema.String,
@@ -28,6 +41,7 @@ export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	effort: Schema.NullOr(Schema.String),
 	status: AgentSessionStatus,
 	title: Schema.NullOr(Schema.String),
+	limitPause: Schema.optionalKey(Schema.NullOr(LimitPause)),
 	createdAt: Schema.String,
 	updatedAt: Schema.String,
 }) {}

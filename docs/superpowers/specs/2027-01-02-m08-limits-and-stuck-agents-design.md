@@ -1,6 +1,8 @@
 # M08: usage limits and stuck agents
 
-Status: proposed.
+Status: approved on 2027-01-02, with the mockup.
+
+All new code follows `docs/internals/effect.md`, including its rules for errors, logs, span names and time limits.
 
 ## Why
 
@@ -33,7 +35,8 @@ Only structured signals count, never the wording of a reply.
 
 - A new task status `paused`. It is not final: dependents keep waiting, and the lead is not told that the helper failed.
 - The lead gets one message that the helper is paused and until when. `task_status` and `task_wait` report it, and `task_wait` returns instead of waiting for hours.
-- The task stores the reset time and whether it continues by itself, so a restart of Octopus changes nothing.
+- The chat owns the pause (`AgentSession.limitPause`): reset time, whether it continues by itself, and how often it already did. It is stored with the event that caused it, so a restart of Octopus changes nothing.
+- A task follows its chat: it is `paused` while its chat is, and works again when the chat does. There is one timer and one place that sends the message, for helpers and ordinary chats alike.
 - A paused writer keeps its checkout reserved.
 - Cancel, Message and Hand off work on a paused task. A message is kept and sent when it continues. Handing it to another provider is always the user's choice.
 
@@ -41,7 +44,7 @@ Only structured signals count, never the wording of a reply.
 
 - **Continue at reset** is off by default, with one global setting and a choice per paused task or chat.
 - Continuing sends one short message into the same provider session: the limit has reset, check what is already done, then carry on. It uses the same account, model and checkout.
-- It goes through the existing deliveries, so it is sent once. If Octopus stops during the send, it is reported as uncertain and not repeated.
+- The chat is marked `continuing` in the database before the message goes out, so Continue now and the timer cannot both send it. If Octopus stops in between and the history does not show the message, the pause becomes `uncertain` and is never repeated by itself.
 - At the reset Octopus checks again that the task is still paused, the setting is still on and the account is the same. Tasks on one account continue a few seconds apart.
 - If the limit is hit again, the task pauses again with the new reset time. After three pauses without a completed turn between them it waits for the user.
 - An unknown reset never continues by itself.
@@ -49,7 +52,7 @@ Only structured signals count, never the wording of a reply.
 
 ### Ordinary chats
 
-A chat that hits the limit shows the same bar above the composer, with the same choice.
+A chat that hits the limit shows the same bar above the composer, with the same choice. The setting lives in Settings: **Continue after usage limits**, off by default.
 Messages the user sends before the reset go to the provider as they do today.
 
 ### Queued tasks
