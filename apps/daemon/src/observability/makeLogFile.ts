@@ -43,7 +43,11 @@ export const makeLogFile = Effect.fnUntraced(function* (directory: string, name:
 
 	const append = Effect.fnUntraced(function* (lines: ReadonlyArray<string>) {
 		yield* fs.makeDirectory(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
-		let size = (yield* fs.exists(path)) ? Number((yield* fs.stat(path)).size) : 0;
+		let size = yield* fs.stat(path).pipe(
+			Effect.map((file) => Number(file.size)),
+			// A new file, or the other daemon just renamed it.
+			Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(0)),
+		);
 		let text = failed && size > 0 ? "\n" : "";
 		const save = Effect.suspend(() => fs.writeFileString(path, text, { flag: "a", mode: PRIVATE_FILE_MODE }));
 		for (const line of lines) {

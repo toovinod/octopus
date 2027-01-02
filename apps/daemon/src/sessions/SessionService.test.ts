@@ -8,6 +8,7 @@ import {
 	FileSystem,
 	Layer,
 	Logger,
+	Metric,
 	Option,
 	Queue,
 	Redacted,
@@ -1350,17 +1351,30 @@ describe("SessionService", () => {
 				Effect.gen(function* () {
 					const sessions = yield* SessionService;
 					const session = yield* addSession(tempDir);
+					const failedTurns = Metric.snapshot.pipe(
+						Effect.map((metrics) =>
+							metrics.flatMap((metric) =>
+								metric.type === "Histogram" && metric.attributes?.outcome === "failed" ? [metric.state.count] : [],
+							),
+						),
+						Effect.map((counts) => counts.reduce((sum, count) => sum + Number(count), 0)),
+					);
+					const before = yield* failedTurns;
 					yield* sessions.sendMessage(session.id, "first", [], false);
 					yield* waitForStatus(session.id, "failed");
-					return (yield* storedEvents(session.id)).map((row) => row.payload).slice(-3);
+					return {
+						events: (yield* storedEvents(session.id)).map((row) => row.payload).slice(-3),
+						failedTurns: (yield* failedTurns) - before,
+					};
 				}),
 			),
 		);
-		expect(result).toEqual([
+		expect(result.events).toEqual([
 			{ type: "approval.resolved", requestId: "approval-1", outcome: "cancelled" },
 			{ type: "turn.completed", turnId: expect.any(String), result: { status: "interrupted" } },
 			{ type: "error", message: "Codex exited.", willRetry: false },
 		]);
+		expect(result.failedTurns).toBe(1);
 	});
 
 	test("reverting to a message puts the files back as they were before it, but not while an agent works", async () => {

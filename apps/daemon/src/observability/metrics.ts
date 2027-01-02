@@ -17,8 +17,9 @@ const taskQueueWait = Metric.histogram("octopus.task.queue_wait", {
 	attributes: { unit: "ms" },
 });
 
+// The system clock can be set back while something is measured, so a time is never below zero.
 export const recordTurn = (agent: AgentKind, outcome: TurnResult["status"], milliseconds: number) =>
-	Metric.update(Metric.withAttributes(turnDuration, { agent, outcome }), milliseconds);
+	Metric.update(Metric.withAttributes(turnDuration, { agent, outcome }), Math.max(0, milliseconds));
 
 export const recordTaskQueueWait = (agent: AgentKind, milliseconds: number) =>
-	Metric.update(Metric.withAttributes(taskQueueWait, { agent }), milliseconds);
+	Metric.update(Metric.withAttributes(taskQueueWait, { agent }), Math.max(0, milliseconds));

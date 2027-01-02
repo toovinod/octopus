@@ -69,6 +69,14 @@ import {
 	saveCheckpoint,
 } from "../checkpoints/workspaceCheckpoints.ts";
 import {
+	AgentEvent,
+	type ApprovalDecision,
+	type QuestionAnswers,
+	isLiveOnly,
+	type PlanAnswer,
+	type TurnResult,
+} from "@repo/contracts/AgentEvent";
+import {
 	sql,
 	type SQL,
 	notExists,
@@ -85,13 +93,6 @@ import {
 	notInArray,
 	or,
 } from "drizzle-orm";
-import {
-	AgentEvent,
-	type ApprovalDecision,
-	type QuestionAnswers,
-	isLiveOnly,
-	type PlanAnswer,
-} from "@repo/contracts/AgentEvent";
 import {
 	agentSession,
 	project,
@@ -732,9 +733,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (event.type === "user.message" && turn === undefined) {
 				runtime.turn = yield* Effect.makeSpan("SessionService.turn", { root: true, attributes: { sessionId, agent } });
 			}
-			if (event.type !== "turn.completed" || turn === undefined) return;
+			if (event.type === "turn.completed") yield* endTurn(runtime, event.result.status);
+		});
+
+		const endTurn = Effect.fnUntraced(function* (runtime: Runtime, status: TurnResult["status"]) {
+			const { agent, turn } = runtime;
+			if (turn === undefined) return;
 			runtime.turn = undefined;
-			const { status } = event.result;
 			const now = clock.currentTimeNanosUnsafe();
 			turn.end(
 				now,
@@ -754,6 +759,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.result,
 				);
 				runtime.ending = true;
+				// The chat calls a turn cut off by a crash interrupted. The trace tells it apart from a stop by the user.
+				if (Result.isFailure(outcome)) yield* endTurn(runtime, "failed");
 				yield* setQuiet(runtime, undefined);
 				yield* Scope.close(runtime.scope, Exit.void);
 				// Nothing can answer what the process left open, so history closes it instead of offering it forever.
