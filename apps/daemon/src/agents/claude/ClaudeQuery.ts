@@ -6,7 +6,15 @@ import {
 	type SDKUserMessage,
 	type SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk";
-import { Context, Layer } from "effect";
+import { Context, Duration, Layer } from "effect";
+
+export const ClaudeRequestSettings = Context.Reference<{
+	// How long Claude Code may take to start or to answer a control request. Requests wait for it to start,
+	// and that runs the user's hooks and plugins first, so a slow machine needs well over a few seconds.
+	readonly timeout: Duration.Duration;
+}>("octopus/daemon/agents/claude/ClaudeRequestSettings", {
+	defaultValue: () => ({ timeout: Duration.seconds(60) }),
+});
 
 // One running query. Messages are left unknown on purpose: the adapter decodes the fields it
 // uses with Schema, so a fake in tests can send plain objects.

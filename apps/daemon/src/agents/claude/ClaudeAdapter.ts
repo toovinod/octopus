@@ -53,11 +53,10 @@ import type {
 	PlanOutcome,
 	ToolCall,
 } from "@repo/contracts/AgentEvent";
+import { ClaudeRequestSettings, discoverClaudeModels, ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { BashInput, ClaudeAuthStatus, ClaudeMessage, FileInput } from "./claudeMessages.ts";
-import { discoverClaudeModels, ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { type AgentSession, makeAgentSession } from "../makeAgentSession.ts";
 import { closedWindows, latestReset, windowKey } from "../closedWindows.ts";
-import { AgentProbeSettings } from "../../sessions/AgentProbeSettings.ts";
 import { stopProcessGroup } from "../../processes/stopProcessGroup.ts";
 import { ProcessRegistry } from "../../processes/ProcessRegistry.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -807,8 +806,9 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				}
 				const session = yield* makeAgentSession(capabilities);
 				// Only SDK control replies have a deadline. The message stream and permission callbacks remain open.
-				// The SDK cannot cancel individual settings writes. Fail the session so its owner closes the process group.
-				const { timeout } = yield* AgentProbeSettings;
+				const { timeout } = yield* ClaudeRequestSettings;
+				// For a settings change or an interrupt, which the SDK cannot take back. Without an answer nobody knows
+				// what claude runs with, so the session fails and its owner closes the process group.
 				const control = <A>(request: Effect.Effect<A, AgentProcessError>) =>
 					request.pipe(
 						Effect.timeout(timeout),
@@ -834,8 +834,10 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						catch: (cause) =>
 							new AgentProcessError({ message: "Could not stop a steer claude still had queued.", cause }),
 					}).pipe(
-						control,
-						Effect.catchTag("AgentProcessError", (error) => Effect.logWarning(error.message, error.cause)),
+						Effect.timeout(timeout),
+						Effect.catchTag(["AgentProcessError", "TimeoutError"], (error) =>
+							Effect.logWarning("Could not stop a steer claude still had queued.", error),
+						),
 						Effect.forkIn(sessionScope),
 						Effect.asVoid,
 					),
@@ -1111,7 +1113,10 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						try: () => run.supportedCommands(),
 						catch: (cause) => new AgentProcessError({ message: "Could not list Claude Code's commands.", cause }),
 					}).pipe(
-						control,
+						Effect.timeout(timeout),
+						Effect.catchTag("TimeoutError", (cause) =>
+							Effect.fail(new AgentProcessError({ message: "Could not list Claude Code's commands.", cause })),
+						),
 						Effect.map((commands) =>
 							commands.map(({ name, description, argumentHint }) => ({
 								name: `/${name}`,

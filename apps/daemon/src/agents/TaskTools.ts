@@ -124,5 +124,7 @@ export const callTask = Effect.fn("callTask")(
 		const text = yield* invoke(name, args);
 		return { success: Option.isNone(toolFailure(text)), text };
 	},
-	Effect.catchCause(() => Effect.succeed(toolRefusal("internal", "Task tool failed."))),
+	Effect.catchCause((cause) =>
+		Effect.logError("Task tool failed", cause).pipe(Effect.as(toolRefusal("internal", "Task tool failed."))),
+	),
 );

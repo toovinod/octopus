@@ -2891,7 +2891,7 @@ describe("SessionService", () => {
 				}),
 			).pipe(
 				Effect.provideService(CodexAdapterConfig, { executable }),
-				Effect.provideService(AgentProbeSettings, { timeout: Duration.millis(300) }),
+				Effect.provideService(AgentProbeSettings, { timeout: Duration.seconds(2) }),
 			);
 		});
 	}, 8000);

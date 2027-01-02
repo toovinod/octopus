@@ -9,14 +9,13 @@ import { ConfigProvider, Duration, Effect, Fiber, Layer, Option, Redacted, Strea
 import { ClaudeAdapter, ClaudeAdapterConfig, sessionAllowRules } from "./ClaudeAdapter.ts";
 import type { AgentSessionHandle, StartSessionInput } from "../AgentAdapter.ts";
 import { testProcessRegistry } from "../../testing/testProcessRegistry.ts";
-import { AgentProbeSettings } from "../../sessions/AgentProbeSettings.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { ClaudeRequestSettings, ClaudeQuery } from "./ClaudeQuery.ts";
 import { TurnWatchdogSettings } from "../makeAgentSession.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { afterAll, describe, expect, test } from "bun:test";
 import { userMessage } from "../../testing/userMessage.ts";
 import { BunServices } from "@effect/platform-bun";
-import { ClaudeQuery } from "./ClaudeQuery.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -566,9 +565,9 @@ describe("ClaudeAdapter", () => {
 				),
 			),
 			Effect.provideService(ClaudeAdapterConfig, { executable }),
-			Effect.provideService(AgentProbeSettings, { timeout: Duration.millis(400) }),
+			Effect.provideService(ClaudeRequestSettings, { timeout: Duration.millis(1500) }),
 			Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { CLAUDE_CONFIG_DIR: claudeConfigDir } }))),
-			Effect.timeout("3 seconds"),
+			Effect.timeout("4 seconds"),
 			Effect.flip,
 			Effect.runPromise,
 		);
@@ -1329,6 +1328,35 @@ describe("sessionAllowRules", () => {
 			{ name: "/review", description: "Review the branch", argumentHint: null },
 			{ name: "/fix-issue", description: "Fix a GitHub issue", argumentHint: "<number>" },
 		]);
+	});
+
+	test("a chat goes on when Claude never answers with its commands", async () => {
+		const fake = makeFakeQuery([]);
+		const silent = ClaudeQuery.of({
+			start: (params) => ({ ...fake.start(params), supportedCommands: () => new Promise(() => {}) }),
+		});
+		const events = await Effect.gen(function* () {
+			const claude = yield* ClaudeAdapter;
+			const handle = yield* claude.startSession(newSession);
+			expect(yield* Effect.flip(handle.listCommands)).toMatchObject({ _tag: "AgentProcessError" });
+			yield* handle.sendMessage(userMessage("hello"));
+			return yield* takeUntil(handle, "turn.completed");
+		}).pipe(
+			Effect.scoped,
+			Effect.provide(
+				ClaudeAdapter.layer.pipe(
+					Layer.provide(Layer.succeed(ClaudeQuery, silent)),
+					Layer.provide(testProcessRegistry),
+					Layer.provide(BunServices.layer),
+				),
+			),
+			Effect.provideService(ClaudeAdapterConfig, { executable: fakeClaude }),
+			Effect.provideService(ClaudeRequestSettings, { timeout: Duration.millis(100) }),
+			Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { CLAUDE_CONFIG_DIR: claudeConfigDir } }))),
+			Effect.timeout("3 seconds"),
+			Effect.runPromise,
+		);
+		expect(events.at(-1)).toMatchObject({ type: "turn.completed", result: { status: "completed" } });
 	});
 
 	test("sends images as image blocks before the text", async () => {
