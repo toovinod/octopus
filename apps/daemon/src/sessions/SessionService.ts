@@ -308,6 +308,9 @@ const continuesByItself = and(
 	notBusy,
 );
 
+// Who a message is from: the user, another agent of its team, or the timer that continues a paused chat.
+type MessageSender = "user" | "agent" | "timer";
+
 const statusOf = (runtime: Runtime): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
 
@@ -1022,10 +1025,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				Effect.ensuring(Effect.sync(() => signingOut.delete(instance))),
 			);
 		});
-		// Whether work on the agent's own sign-in costs money per request. Also true when nobody can tell.
-		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind) {
+		// Whether work on a sign-in costs money per request. Also true when nobody can tell. Without an instance it is the
+		// agent's own sign-in.
+		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind, instance?: string) {
 			const { timeout } = yield* AgentProbeSettings;
-			const status = yield* adapters[agent].checkAuth({ mode: "subscription" }).pipe(
+			const status = yield* Effect.gen(function* () {
+				const profile = instance && named(instance) ? { profileDir: yield* privateHome(instance) } : {};
+				return yield* adapters[agent].checkAuth({ mode: "subscription", ...profile });
+			}).pipe(
 				Effect.timeout(timeout),
 				Effect.catch((cause) =>
 					Effect.logWarning("Could not check how an account is billed", cause).pipe(Effect.as(null)),
@@ -1223,7 +1230,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 		// A new sign-in or key takes over the account's chats: the next message moves its chat to it. The CLI keeps a
 		// conversation in the account's folder, so the agent goes on where it was. Callers hold the chat's process lock.
-		const moveToCurrentSignIn = Effect.fnUntraced(function* (row: SessionRow) {
+		// Only what the user does may move it onto any account. A message from a helper or a lead never moves it onto one
+		// that pays per use, and a paused chat that continues by itself never moves.
+		const moveToCurrentSignIn = Effect.fnUntraced(function* (row: SessionRow, sender: MessageSender) {
 			const { authEpoch } = yield* checkProfile(
 				row.workspaceId,
 				row.agent,
@@ -1231,6 +1240,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				row.providerInstanceId ?? undefined,
 			);
 			if (row.providerAuthEpoch === null || row.providerAuthEpoch === authEpoch) return row;
+			if (
+				sender === "timer" ||
+				(sender === "agent" && row.authMode === "subscription" && (yield* mayPayPerUse(row.agent, instanceOf(row))))
+			)
+				return yield* new AgentUnavailableError({
+					agent: row.agent,
+					availability: { status: "unknown", message: "The sign-in changed. Send a message to continue with it." },
+				});
 			const runtime = runtimes.get(row.id);
 			if (runtime !== undefined) {
 				if (isBusy(runtime.status) || runtime.outstanding > 0)
@@ -1245,6 +1262,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				yield* stopRuntime(runtime);
 			}
 			yield* updateSession(row.id, { providerAuthEpoch: authEpoch });
+			// Agreed to for the sign-in before.
+			if (row.limitPause !== null) yield* changePause(row.id, setContinues(false));
 			yield* Effect.logInfo("Moved a chat to the account's current sign-in").pipe(
 				Effect.annotateLogs({ sessionId: row.id, agent: row.agent }),
 			);
@@ -1287,7 +1306,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 		});
 
-		const startRuntime = Effect.fnUntraced(function* (found: SessionRow) {
+		const startRuntime = Effect.fnUntraced(function* (found: SessionRow, sender: MessageSender) {
 			let row = found;
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
@@ -1310,17 +1329,23 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					return yield* new AgentUnavailableError({ agent: row.agent, availability: fromAuthStatus(status) });
 				if (
 					status.account &&
-					!(yield* registry
-						.observe(binding.id, binding.authEpoch, status.account)
-						.pipe(
-							Effect.catch((cause) =>
-								Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
-							),
-						))
+					!(yield* registry.observe(binding.id, binding.authEpoch, status.account).pipe(
+						Effect.tapError((cause) => Effect.logWarning("Could not verify the provider identity", cause)),
+						Effect.mapError(
+							() =>
+								new AgentUnavailableError({
+									agent: row.agent,
+									availability: {
+										status: "unknown",
+										message: "Could not check which account is signed in. Try again.",
+									},
+								}),
+						),
+					))
 				) {
 					// Someone signed in to another account outside Octopus.
 					forgetModels(row.agent);
-					row = yield* moveToCurrentSignIn(row);
+					row = yield* moveToCurrentSignIn(row, sender);
 				}
 				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}
@@ -1399,14 +1424,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return runtime;
 		});
 
-		const ensureRuntime = Effect.fnUntraced(function* (sessionId: string) {
+		const ensureRuntime = Effect.fnUntraced(function* (sessionId: string, sender: MessageSender = "user") {
 			const existing = runtimes.get(sessionId);
 			if (existing !== undefined) {
 				if (!existing.ending) return existing;
 				// Its last events and status must be saved before the replacement reads them.
 				yield* Deferred.await(existing.done);
 			}
-			const row = yield* moveToCurrentSignIn(yield* getRow(sessionId));
+			const row = yield* moveToCurrentSignIn(yield* getRow(sessionId), sender);
 			if (maintenance.updating.has(row.agent))
 				return yield* new AgentUnavailableError({
 					agent: row.agent,
@@ -1414,7 +1439,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 			const key = row.agent + ":" + row.id;
 			maintenance.starting.add(key);
-			return yield* startRuntime(row).pipe(
+			return yield* startRuntime(row, sender).pipe(
 				Effect.ensuring(
 					Effect.sync(() => {
 						maintenance.starting.delete(key);
@@ -1483,10 +1508,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			text: string,
 			images: ReadonlyArray<ImageData>,
 			steer: boolean,
+			sender: MessageSender = "user",
 		) {
-			yield* verifyBinding(yield* moveToCurrentSignIn(yield* getRow(sessionId)));
+			yield* verifyBinding(yield* moveToCurrentSignIn(yield* getRow(sessionId), sender));
 			if (images.length > 0) yield* checkImagesSupported(sessionId);
-			const current = yield* ensureRuntime(sessionId);
+			const current = yield* ensureRuntime(sessionId, sender);
 			const message = {
 				id: yield* newId.pipe(Effect.provide(services)),
 				text,
@@ -1494,7 +1520,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			};
 			// The process may have ended while the message was prepared. Its runtime is gone then, and the
 			// message goes to a new one.
-			const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
+			const runtime = current.ending ? yield* ensureRuntime(sessionId, sender) : current;
 			// Starting the agent can have moved the chat to another sign-in.
 			const boundRow = yield* getRow(sessionId);
 			// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
@@ -1604,7 +1630,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						if ((yield* claim) === undefined) {
 							return yield* new SessionNotPausedError({ sessionId, reason: "running" });
 						}
-						yield* restore(deliver(sessionId, CONTINUE_MESSAGE, [], false)).pipe(Effect.onError(() => release));
+						yield* restore(
+							deliver(sessionId, CONTINUE_MESSAGE, [], false, dueReset === undefined ? "user" : "timer"),
+						).pipe(Effect.onError(() => release));
 					}),
 				);
 			},

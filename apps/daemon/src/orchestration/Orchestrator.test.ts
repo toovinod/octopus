@@ -210,7 +210,14 @@ const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, t
 const delegate = (
 	invoke: TaskInvoke,
 	requestId: string,
-	extra: { dependsOn?: string[]; coordinate?: boolean; isolation?: "isolated"; effort?: string } = {},
+	extra: {
+		dependsOn?: string[];
+		coordinate?: boolean;
+		isolation?: "isolated";
+		effort?: string;
+		agent?: "claude" | "codex";
+		model?: string;
+	} = {},
 ) =>
 	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}`, ...extra }).pipe(
 		Effect.map((r) => {
@@ -891,26 +898,47 @@ test.each([
 	30000,
 );
 
-test(
-	"a stopped helper retries on its account after a new sign-in",
-	() =>
-		runInTempDir((dir) =>
-			delegationHarness(dir, ({ invoke }) =>
-				Effect.gen(function* () {
-					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
-					const id = yield* delegate(invoke, "helper");
-					yield* until(store.get(id), (t) => t.status === "awaitingApproval");
-					yield* callTask(invoke, "task_cancel", { taskId: id });
-					yield* (yield* SessionService).registry.rotate("codex", "subscription");
-					expect((yield* callTask(invoke, "task_retry", { taskId: id, requestId: "again" })).success).toBe(true);
-					const retried = yield* until(
-						store.get(id),
-						(t) => t.attempt > 1 && ["awaitingApproval", "failed"].includes(t.status),
-					);
-					expect(retried).toMatchObject({ status: "awaitingApproval", providerAuthEpoch: 1 });
-				}),
+test.each([
+	["a plan", false],
+	["an account that pays per use", true],
+])(
+	"a lead retries a stopped helper after a new sign-in to %s only when that is not billed per use",
+	(_case, payPerUse) => {
+		let paid = false;
+		const claude: AgentAdapter = {
+			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
+			checkAuth: () => Effect.sync(() => ({ status: "loggedIn", account: null, payPerUse: paid })),
+		};
+		return runInTempDir((dir) =>
+			delegationHarness(
+				dir,
+				({ invoke }) =>
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+						const id = yield* delegate(invoke, "helper", { agent: "claude", model: "replay" });
+						yield* until(store.get(id), (t) => t.status === "awaitingApproval");
+						yield* callTask(invoke, "task_cancel", { taskId: id });
+						paid = payPerUse;
+						yield* (yield* SessionService).registry.rotate("claude", "subscription");
+						const retry = yield* callTask(invoke, "task_retry", { taskId: id, requestId: "again" });
+						expect(retry.success).toBe(!payPerUse);
+						if (payPerUse) {
+							expect(retry.text).toContain("may pay per use");
+							// The user may still retry it.
+							yield* (yield* Orchestrator).control(id, "retry", "");
+						}
+						const retried = yield* until(
+							store.get(id),
+							(t) => t.attempt > 1 && ["awaitingApproval", "failed"].includes(t.status),
+						);
+						expect(retried).toMatchObject({ status: "awaitingApproval", providerAuthEpoch: 1 });
+					}),
+				undefined,
+				true,
+				claude,
 			),
-		),
+		);
+	},
 	30000,
 );
 

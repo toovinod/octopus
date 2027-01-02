@@ -416,7 +416,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									Effect.gen(function* () {
 										const latest = yield* store.get(task.id);
 										if (terminal(latest) || latest.attempt !== task.attempt) return;
-										yield* sessions.sendMessage(session.id, body, [], false);
+										yield* sessions.sendMessage(session.id, body, [], false, "agent");
 									}),
 								)
 								.pipe(Effect.result);
@@ -603,7 +603,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								// Cancellation closes pending launches. Never reopen one after losing the claim.
 								if (!ids.length || !(yield* store.mark(ids, "dispatching", ["pending"])).length) return;
 
-								yield* sessions.sendMessage(id, prompt, [], false);
+								yield* sessions.sendMessage(id, prompt, [], false, "agent");
 								yield* store.mark(ids, "sent", ["dispatching"]);
 							}
 						}),
@@ -987,6 +987,16 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					// The account may have been signed in again since, and a retry means to use it as it is now.
 					const { instances } = yield* sessions.registry.list({ version: 2, projectId: null });
 					const epoch = instances.find((p) => p.id === task.providerInstanceId)?.authEpoch;
+					if (
+						owner &&
+						task.billing === "subscription" &&
+						epoch !== task.providerAuthEpoch &&
+						(yield* sessions.mayPayPerUse(task.agent, task.providerInstanceId))
+					)
+						return yield* rejectTask(
+							"notAllowed",
+							"The account was signed in again and may pay per use. Delegate again and name the provider instance.",
+						);
 					yield* stopSession(task);
 					yield* store.save(
 						task,

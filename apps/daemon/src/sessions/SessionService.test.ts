@@ -840,6 +840,78 @@ describe("SessionService", () => {
 				),
 			));
 
+		// The user signs in elsewhere while the chat waits for its reset.
+		const withSignIn = <A, E>(
+			program: (
+				signIn: (status: { readonly account: string; readonly payPerUse?: boolean }) => void,
+				tempDir: string,
+			) => Effect.Effect<A, E, Services>,
+		) => {
+			let status: { readonly account: string; readonly payPerUse?: boolean } = { account: "first@example.com" };
+			const codex: AgentAdapter = {
+				...limitedAgent("codex", 1),
+				checkAuth: () => Effect.sync(() => ({ status: "loggedIn", ...status })),
+			};
+			return runInTempDir((tempDir) =>
+				withServices(
+					join(tempDir, "data"),
+					testAgentServices({ claude: limitedAgent("claude", 0), codex }),
+				)(
+					program((next) => {
+						status = next;
+					}, tempDir),
+				).pipe(Effect.provide(TestClock.layer())),
+			);
+		};
+
+		test(
+			"does not continue by itself on an account signed in to outside Octopus",
+			() =>
+				withSignIn((signIn, tempDir) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+						yield* sessions.stop(id);
+						yield* sessions.setContinueAtReset(id, true);
+						signIn({ account: "second@example.com" });
+						// The first try finds the other account, and the next one gives up.
+						yield* TestClock.adjust("20 minutes").pipe(
+							Effect.andThen(TestClock.withLive(Effect.sleep("50 millis"))),
+							Effect.andThen(pauseOf(id)),
+							Effect.repeat({ until: (pause) => pause?.continueAtReset === false, times: 60 }),
+						);
+						expect(yield* pauseOf(id)).toMatchObject({ continueAtReset: false });
+						expect(yield* sent(id)).toBe(1);
+						yield* sessions.sendMessage(id, "go on", [], false);
+						yield* until(id, "idle");
+						expect(yield* sent(id)).toBe(2);
+					}),
+				),
+			20_000,
+		);
+
+		test("only the user moves a chat onto an account that pays per use", () =>
+			withSignIn((signIn, tempDir) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+					signIn({ account: "paid@example.com", payPerUse: true });
+					yield* sessions.registry.rotate("codex", "subscription");
+					expect(yield* Effect.flip(sessions.sendMessage(id, "a result", [], false, "agent"))).toMatchObject({
+						availability: { message: "The sign-in changed. Send a message to continue with it." },
+					});
+					expect(yield* sent(id)).toBe(1);
+					// Looking at the commands moves the chat, but it must not then continue by itself on the new account.
+					yield* sessions.stop(id);
+					yield* sessions.setContinueAtReset(id, true);
+					yield* sessions.listCommands(id);
+					expect(yield* pauseOf(id)).toMatchObject({ continueAtReset: false });
+					yield* sessions.sendMessage(id, "go on", [], false);
+					yield* until(id, "idle");
+					expect(yield* sent(id)).toBe(2);
+				}),
+			));
+
 		for (const closed of [false, true]) {
 			test(`a restart continues the chat once, with the reset ${closed ? "before" : "after"} it`, () =>
 				runLimited(1, (start, tempDir) =>
