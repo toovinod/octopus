@@ -357,8 +357,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (restarting && coordinator(task) && !task.conversation)
 					yield* tools.register(session.id, (name, args) => invoke(task, name, args));
 				if (task.status !== "paused") {
+					// The lead hears once per reset, also when a continue fails before the agent got its message.
+					const key = `paused:${pause.resetsAt}`;
 					const message = pause.resetsAt ? `Paused until ${pause.resetsAt}.` : "Paused. Reset time unknown.";
-					const { changes, deliveries } = yield* ending(task, "paused", message, yield* store.id);
+					const { changes, deliveries } = yield* ending(task, "paused", message, key);
 					yield* store.commit(changes, deliveries);
 					yield* notify;
 				}
@@ -650,6 +652,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			const active = yield* store.active;
 			const busy = new Set(active.map((row) => row.executionWorkspaceId ?? (row.isolated ? null : row.workspaceId)));
 			for (const workspace of [...stopping.values(), ...maintenance]) busy.add(workspace);
+			const modes = yield* Effect.cached(
+				Effect.all({ claude: sessions.authModeOf("claude"), codex: sessions.authModeOf("codex") }),
+			);
+			const providers = yield* Effect.cached(sessions.registry.list({ version: 2, projectId: null }));
 			for (let task of yield* store.pending) {
 				const deps = yield* Effect.forEach(task.dependsOn, store.get);
 				const blocked = deps.filter((dep) => dep.status === "blocked" || (terminal(dep) && dep.status !== "completed"));
@@ -669,11 +675,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (task.status === "blocked") {
 					task = yield* store.save(task, { status: "queued" });
 				}
-				const instance = task.providerInstanceId ?? `${task.agent}:${yield* sessions.authModeOf(task.agent)}`;
-				const epoch =
-					task.providerAuthEpoch ??
-					(yield* sessions.registry.list({ version: 2, projectId: null })).instances.find((p) => p.id === instance)
-						?.authEpoch;
+				const instance = task.providerInstanceId ?? `${task.agent}:${(yield* modes)[task.agent]}`;
+				const epoch = task.providerAuthEpoch ?? (yield* providers).instances.find((p) => p.id === instance)?.authEpoch;
 				const account = `${instance}@${epoch ?? 0}`;
 				const reset = yield* limits.blockedUntil(account);
 				if (reset !== (task.limitResetsAt ?? null)) task = yield* store.save(task, { limitResetsAt: reset }, "limit");
@@ -837,8 +840,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			const sessionId = row.sessionId;
 			if (!sessionId || stopping.has(sessionId)) return;
 
-			// Disarm the reset first. If it already won, stop waits for the in-flight send on the chat lock.
-			if (row.status === "paused") yield* sessions.clearLimitPause(sessionId);
+			// The commit that cancelled the task disarmed the reset. If a continue already won, stop waits for its message
+			// on the chat lock. That wait must not hold the scheduler.
 			stopping.set(sessionId, row.executionWorkspaceId ?? row.workspaceId);
 			yield* Effect.scoped(
 				Effect.gen(function* () {
@@ -1663,7 +1666,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		yield* Effect.gen(function* () {
 			if (nextReset === undefined) return yield* Queue.take(wake);
 			const delay = nextReset - (yield* Clock.currentTimeMillis);
-			if (delay > 0) yield* Queue.take(wake).pipe(Effect.timeoutOption(Math.min(delay, 2147483647)));
+			// Timers stop while the Mac sleeps, and an account can open early, so this looks again every minute.
+			if (delay > 0) yield* Queue.take(wake).pipe(Effect.timeoutOption(Math.min(delay, 60_000)));
 		}).pipe(
 			Effect.andThen(lock.withPermit(schedule)),
 			Effect.catchCause((cause) =>

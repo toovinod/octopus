@@ -1783,7 +1783,7 @@ test(
 							expect((yield* store.get(taskId)).status).toBe("cancelled");
 							const stopped = yield* until(
 								sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""),
-								(s) => s?.status !== "running" && s?.status !== "awaitingApproval",
+								(s) => s?.status !== "running" && s?.status !== "awaitingApproval" && !s?.limitPause,
 							);
 							expect(stopped?.limitPause).toBeNull();
 							expect((yield* store.get(id)).status).toBe("queued");

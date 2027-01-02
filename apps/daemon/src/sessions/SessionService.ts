@@ -617,9 +617,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const limit = event.result.status === "failed" ? event.result.limit : undefined;
 			if (limit === undefined) {
 				if (pause === null) return undefined;
-				// The agent stopped before it got the message, so the chat is as paused as it was.
+				// The agent stopped before it got the message. The user decides what happens next, as after a stop.
 				const unsent = event.result.status === "interrupted" && !(yield* messageArrived(sessionId));
-				return unsent ? { ...pause, state: "waiting" as const } : null;
+				return unsent ? { ...pause, state: "waiting" as const, continueAtReset: false } : null;
 			}
 			return {
 				resetsAt: limit.resetsAt,
@@ -647,6 +647,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
 			const patch = patchOf(runtime, event);
+			const changesPause = event.type === "user.message" || event.type === "turn.completed";
 			const patched = yield* Effect.gen(function* () {
 				const limitPause = yield* pauseAfter(sessionId, event);
 				return yield* insertEvents(
@@ -656,7 +657,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					createdAt,
 					limitPause === undefined ? patch : { ...patch, limitPause },
 				);
-			}).pipe(pauseLock.withPermit);
+			}).pipe((effect) => (changesPause ? pauseLock.withPermit(effect) : effect));
 			runtime.nextSequence++;
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -683,7 +684,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			yield* refreshStatus(runtime);
 			// Only now, since a chat that still shows as running is not due.
-			if (event.type === "turn.completed") yield* Queue.offer(pausesChanged, undefined);
+			if (event.type === "turn.completed" && patched?.limitPause) yield* Queue.offer(pausesChanged, undefined);
 		}, Effect.provide(services));
 
 		const consume = Effect.fnUntraced(
@@ -1485,6 +1486,17 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		// Returns the queued messages it dropped, with their images, so the user can send them again.
+		// The message that continues a chat left the queue before the agent got it. The chat stays paused until the
+		// user says so.
+		const pauseIfUnsent = Effect.fnUntraced(function* (sessionId: string) {
+			if (yield* messageArrived(sessionId)) return;
+			yield* changePause(
+				sessionId,
+				sql`json_set(${setPauseState("waiting")}, '$.continueAtReset', json('false'))`,
+				sql`${pauseField("state")} = 'continuing'`,
+			);
+		});
+
 		const interrupt = Effect.fn("SessionService.interrupt")(function* (sessionId: string) {
 			const runtime = runtimes.get(sessionId);
 			if (runtime === undefined) {
@@ -1493,13 +1505,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			const dropped = yield* runtime.handle.dropQueued;
 			runtime.outstanding = Math.max(0, runtime.outstanding - dropped.length);
-			// Stopped before the agent got the message that continues the chat. It stays paused until the user says so.
-			if (dropped.length > 0 && !(yield* messageArrived(sessionId)))
-				yield* changePause(
-					sessionId,
-					sql`json_set(${setPauseState("waiting")}, '$.continueAtReset', json('false'))`,
-					sql`${pauseField("state")} = 'continuing'`,
-				);
+			if (dropped.length > 0) yield* pauseIfUnsent(sessionId);
 			yield* refreshStatus(runtime);
 			// The messages are out of the queue already, so they go back to the user even when the agent fails to
 			// stop. The turn then keeps running, and the user can stop it again.
@@ -1742,7 +1748,8 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 					}
 					if (
 						(binding &&
-							(!binding.conversation || ["running", "starting", "awaitingApproval"].includes(binding.status))) ||
+							(!binding.conversation ||
+								["running", "starting", "awaitingApproval", "paused"].includes(binding.status))) ||
 						(Option.isSome(taskTools) && (yield* taskTools.value.lookup(sessionId)))
 					) {
 						return yield* new ProviderChangeError({ message: "Task sessions must keep their assigned provider." });
@@ -2089,11 +2096,14 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 								: fromAuthStatus(auth.success);
 			const usage =
 				Result.isSuccess(auth) && auth.success.status === "loggedIn" ? auth.success.usageWindows : undefined;
+			// Codex answers with the account's windows, which may have opened early.
+			const account = `${id}@${view?.authEpoch ?? 0}`;
+			for (const window of usage ?? []) yield* limits.record(account, window);
 			return new AgentInfo({
 				kind,
 				...(profile ? { providerInstanceId: id } : {}),
 				...(authMode === "subscription" && availability.status === "ready"
-					? { usageWindows: usage ?? (yield* limits.windows(`${id}@${view?.authEpoch ?? 0}`)) }
+					? { usageWindows: usage ?? (yield* limits.windows(account)) }
 					: {}),
 				availability,
 				capabilities: adapter.capabilities,
@@ -2331,6 +2341,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 							.pipe(Effect.mapError(toUnavailable(runtime.agent)));
 						if (result === "steered" || result === "deleted" || result === "uncertain") {
 							runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+							if (result === "deleted" && runtime.outstanding === 0) yield* pauseIfUnsent(sessionId);
 							yield* refreshStatus(runtime);
 						}
 						return result;
