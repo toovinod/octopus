@@ -847,13 +847,16 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					.pipe(Effect.flatMap(decodeCodex(AccountResponse)));
 				// An API key the user gave Codex is not the ChatGPT sign-in, and account/logout would delete it.
 				if (account?.type === "apiKey") return;
-				yield* client.request("account/logout", undefined).pipe(
-					// Codex's own text about the account stays out of the logs.
-					Effect.catchTag("AgentProtocolError", () =>
-						Effect.fail(new AgentProcessError({ message: "Codex could not sign out.", cause: null })),
-					),
-				);
-			}).pipe(Effect.scoped, provide, Effect.withSpan("CodexAdapter.signOut"));
+				yield* client.request("account/logout", undefined);
+			}).pipe(
+				// Codex's own text about the account stays out of the logs.
+				Effect.catchTag("AgentProtocolError", () =>
+					Effect.fail(new AgentProcessError({ message: "Codex could not sign out.", cause: null })),
+				),
+				Effect.scoped,
+				provide,
+				Effect.withSpan("CodexAdapter.signOut"),
+			);
 
 			const startSession = Effect.fn("CodexAdapter.startSession")(function* (input: StartSessionInput) {
 				const { executable } = yield* CodexAdapterConfig;

@@ -19,7 +19,8 @@ const loginPages: Record<string, string> = {
 
 if (command === "auth" && subcommand === "login") {
 	const url = loginPages[method];
-	if (url === undefined) process.exit(1);
+	// A key in its environment would outrank the sign-in.
+	if (url === undefined || Bun.env.ANTHROPIC_API_KEY !== undefined) process.exit(1);
 	out.write("Opening browser to sign in…\r\n");
 	out.write(`If the browser didn't open, visit:\r\n\x1b]8;;${url}\x07${url}\x1b]8;;\x07\r\n`);
 	out.write("Paste code here if prompted > ");
@@ -54,7 +55,7 @@ if (command === "auth" && subcommand === "login") {
 					: existsSync(file("signed-out"))
 						? { loggedIn: false, authMethod: "none" }
 						: { loggedIn: true, authMethod: "claude.ai", email: "dev@example.com" };
-	out.write(`${JSON.stringify(status)}\n`);
+	out.write(existsSync(file("status-fails")) ? "not json\n" : `${JSON.stringify(status)}\n`);
 	out.flush();
 	process.exit(status.loggedIn ? 0 : 1);
 }

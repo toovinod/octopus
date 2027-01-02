@@ -847,6 +847,50 @@ test(
 	30000,
 );
 
+test.each([
+	["pays per use", { status: "loggedIn", account: null, payPerUse: true } as const, false],
+	["cannot be checked", { status: "unknown" } as const, false],
+	["is a plan", { status: "loggedIn", account: null } as const, true],
+])(
+	"another agent whose sign-in %s is used only as the lead chose it",
+	(_case, status, allowed) => {
+		const claude: AgentAdapter = {
+			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
+			checkAuth: () => Effect.succeed(status),
+		};
+		return runInTempDir((dir) =>
+			delegationHarness(
+				dir,
+				({ invoke }) =>
+					Effect.gen(function* () {
+						const ask = (requestId: string, extra: object) =>
+							callTask(invoke, "delegate_task", {
+								requestId,
+								role: "research",
+								prompt: "read",
+								agent: "claude",
+								model: "replay",
+								...extra,
+							});
+						for (const [requestId, extra] of [
+							["implicit", {}],
+							["default", { providerInstanceId: "claude:default" }],
+						] as const) {
+							const reply = yield* ask(requestId, extra);
+							expect(reply.success).toBe(allowed);
+							if (!allowed) expect(reply.text).toContain("Select the metered provider instance explicitly");
+						}
+						expect(yield* ask("exact", { providerInstanceId: "claude:subscription" })).toMatchObject({ success: true });
+					}),
+				undefined,
+				true,
+				claude,
+			),
+		);
+	},
+	30000,
+);
+
 test(
 	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
 	() =>

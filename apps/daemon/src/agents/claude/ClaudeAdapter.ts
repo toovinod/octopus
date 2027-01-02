@@ -723,7 +723,15 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 					let printed = "";
 					const { terminal, exited } = yield* spawnTerminal({
 						...(profile ? { env: { ...cliEnv, ...privateEnv(profile.dir) } } : {}),
-						command: [executable, "auth", "login", `--${method}`],
+						// Without a key or another host from the daemon's environment, like the check and the sign-out after it.
+						command: [
+							"/usr/bin/env",
+							...credentialEnv.flatMap((name) => ["-u", name]),
+							executable,
+							"auth",
+							"login",
+							`--${method}`,
+						],
 						cwd: homedir(),
 						// Wide enough that claude never wraps the link.
 						cols: 1000,

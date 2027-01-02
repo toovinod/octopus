@@ -1009,6 +1009,12 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				if (now === "loggedIn") {
 					return yield* new AgentProcessError({ message: "The account is still signed in.", cause: null });
 				}
+				if (now === "unknown") {
+					return yield* new AgentProcessError({
+						message: "Could not check that the account is signed out.",
+						cause: null,
+					});
+				}
 			}).pipe(
 				Effect.onExit((exit) =>
 					PubSub.publish(agentLogins, { agent, action: "signOut", success: Exit.isSuccess(exit) }),
@@ -1016,6 +1022,20 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				Effect.ensuring(Effect.sync(() => signingOut.delete(instance))),
 			);
 		});
+		// Whether work on the agent's own sign-in costs money per request. Also true when nobody can tell.
+		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind) {
+			const { timeout } = yield* AgentProbeSettings;
+			const status = yield* adapters[agent].checkAuth({ mode: "subscription" }).pipe(
+				Effect.timeout(timeout),
+				Effect.catch((cause) =>
+					Effect.logWarning("Could not check how an account is billed", cause).pipe(Effect.as(null)),
+				),
+			);
+			return (
+				status === null || status.status === "unknown" || (status.status === "loggedIn" && status.payPerUse === true)
+			);
+		});
+
 		// A client that disconnects must not leave an account signed out with its chats still bound to it.
 		const signOut = (agent: AgentKind, id?: string, stopRunning?: boolean) =>
 			signOutOnce(agent, id, stopRunning).pipe(
@@ -2569,6 +2589,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			fork: (id: string, before: string | null) =>
 				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			authModeOf,
+			mayPayPerUse,
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			findSession: (workspaceId: string, id: string) =>

@@ -464,6 +464,10 @@ const serve = async () => {
 				send({ id: message.id, result: { userAgent: "fake" } });
 				break;
 			case "account/read":
+				if (existsSync(home("read-fails"))) {
+					send({ id: message.id, error: { code: -32603, message: "no account for dev@example.com" } });
+					break;
+				}
 				send({
 					id: message.id,
 					result: {

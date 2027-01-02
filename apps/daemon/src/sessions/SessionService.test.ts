@@ -3395,6 +3395,31 @@ describe("SessionService", () => {
 			20_000,
 		);
 
+		test("a sign-out nobody can confirm is not reported as done, and keeps Codex's text out of the logs", async () => {
+			const logs: Array<string> = [];
+			const capture = Logger.make((options) => {
+				logs.push(String(Logger.formatLogFmt.log(options)));
+			});
+			await withAccounts(({ home }) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					writeFileSync(join(home("claude"), "status-fails"), "");
+					const login = yield* nextLogin;
+					expect(yield* Effect.flip(sessions.signOut("claude"))).toMatchObject({
+						message: "Could not check that the account is signed out.",
+					});
+					expect(yield* login).toEqual([{ agent: "claude", action: "signOut", success: false }]);
+					// The login may be gone, so its chats must not go on.
+					expect((yield* epochs).get("claude:subscription")).toBe(1);
+
+					writeFileSync(join(home("codex"), "read-fails"), "");
+					yield* Effect.flip(sessions.signOut("codex").pipe(orInternalError("sign out")));
+				}).pipe(Effect.provide(Logger.layer([capture]))),
+			);
+			expect(logs.join("\n")).toContain("Could not sign out");
+			expect(logs.join("\n")).not.toContain("dev@example.com");
+		}, 20_000);
+
 		test("a sign-out that hangs refuses new turns, then is stopped and reported", async () => {
 			await withAccounts(
 				({ home, tempDir }) =>

@@ -566,7 +566,11 @@ function ProviderRows({ projectId, retry }: { projectId: string | null; retry: (
 						<section key={profile.id} className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
 							<span>{providers[agent.kind].name}</span>
 							<span className="text-xs text-muted-foreground">
-								{agent.authMode === "subscription" ? "Subscription" : "API key"}
+								{agent.authMode === "apiKey"
+									? "API key"
+									: agent.availability.status === "ready" && agent.availability.payPerUse
+										? "Pay per use"
+										: "Subscription"}
 							</span>
 							{controls}
 						</section>

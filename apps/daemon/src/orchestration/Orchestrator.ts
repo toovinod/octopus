@@ -1336,6 +1336,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				// What Git found for delegate_task. It reads files without the lock, so the checks below run once before it
 				// and again before the child is created.
 				let captured: Pick<Task, "snapshot" | "notIncluded"> | undefined;
+				// Whether the other agent's own sign-in costs money per request. It starts a CLI, so without the lock too.
+				let metered: boolean | undefined;
 				while (true) {
 					const result = yield* lock.withPermit(
 						Effect.gen(function* () {
@@ -1458,11 +1460,21 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								if (!instance?.enabled)
 									return yield* rejectTask("notAllowed", "Provider not enabled for this project.");
 								const { billing } = instance;
-								if (agent !== current.agent && billing === "apiKey" && input.providerInstanceId !== instance.id)
-									return yield* rejectTask(
-										"invalidInput",
-										"Select the metered provider instance explicitly before delegating.",
-									);
+								if (agent !== current.agent && input.providerInstanceId !== instance.id) {
+									if (billing === "subscription" && metered === undefined)
+										return sessions.mayPayPerUse(agent).pipe(
+											Effect.flatMap((paid) =>
+												Effect.sync(() => {
+													metered = paid;
+												}),
+											),
+										);
+									if (billing === "apiKey" || metered)
+										return yield* rejectTask(
+											"invalidInput",
+											"Select the metered provider instance explicitly before delegating.",
+										);
+								}
 								if (
 									input.providerInstanceId !== undefined &&
 									input.providerInstanceId !== instance.id &&
@@ -1697,7 +1709,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						}),
 					);
 					if (Effect.isEffect(result)) {
-						captured = yield* result;
+						captured = (yield* result) ?? captured;
 						continue;
 					}
 					if (result !== null && typeof result === "object") {
