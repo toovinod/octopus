@@ -612,6 +612,16 @@ describe("ClaudeAdapter", () => {
 		expect(status).toEqual({ status: "loggedIn", account: "dev@example.com" });
 	});
 
+	test.each(["key", "helper"])("a %s that flag settings cannot turn off is not claude's own sign-in", async (kind) => {
+		process.env.FAKE_CLAUDE_MANAGED = kind;
+		const status = await runWithClaude(
+			Effect.flatMap(ClaudeAdapter, (claude) => claude.checkAuth({ mode: "subscription" })),
+		).finally(() => {
+			delete process.env.FAKE_CLAUDE_MANAGED;
+		});
+		expect(status).toEqual({ status: "loggedOut" });
+	});
+
 	test("subscription mode never hands claude another credential, API host or cloud provider from the environment", async () => {
 		const printed = await runSession(() =>
 			Effect.promise(async () => {
@@ -686,9 +696,29 @@ describe("ClaudeAdapter", () => {
 		const login = <A, E>(program: (claude: ClaudeAdapter["Service"]) => Effect.Effect<A, E>) =>
 			runWithClaude(Effect.flatMap(ClaudeAdapter, program));
 
-		test("returns the link claude prints for its browser sign-in", async () => {
-			const url = await login((claude) => claude.startLogin);
-			expect(url).toBe("https://claude.ai/oauth/authorize?code=true&client_id=test&state=abc");
+		test.each([
+			[undefined, "https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=abc"],
+			["claudeai", "https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=abc"],
+			["console", "https://platform.claude.com/oauth/authorize?code=true&client_id=test&state=abc"],
+			["sso", "https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=abc&login_method=sso"],
+		] as const)("the %s sign-in runs its own flag and returns the link claude prints", async (method, link) => {
+			expect(await login((claude) => claude.startLogin(method))).toBe(link);
+		});
+
+		test.each([
+			"http://claude.ai/oauth/authorize?code=true",
+			"https://claude.ai.example.com/oauth/authorize?code=true",
+			"https://evilclaude.ai/oauth/authorize?code=true",
+			"https://claude.ai@example.com/oauth/authorize?code=true",
+		])("a link claude does not sign in at is not offered (%s)", async (link) => {
+			const executable = join(mkdtempSync(join(tmpdir(), "octopus-claude-link-")), "claude");
+			writeFileSync(executable, `#!/bin/sh\necho '${link} '\nexec sleep 5\n`, { mode: 0o700 });
+			const outcome = await runWithClaude(
+				Effect.flatMap(ClaudeAdapter, (claude) => claude.startLogin().pipe(Effect.timeoutOption("700 millis"))),
+				[],
+				executable,
+			);
+			expect(Option.isNone(outcome)).toBe(true);
 		});
 
 		test.each([
@@ -699,7 +729,7 @@ describe("ClaudeAdapter", () => {
 				Effect.gen(function* () {
 					const watched = yield* claude.loginResults.pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
 					yield* Effect.sleep("20 millis");
-					yield* claude.startLogin;
+					yield* claude.startLogin();
 					yield* claude.submitLoginCode(code);
 					return yield* Fiber.join(watched);
 				}),
@@ -707,13 +737,14 @@ describe("ClaudeAdapter", () => {
 			expect(results).toEqual([{ success }]);
 		});
 
-		test("a claude that stops before showing a link reports what it printed", async () => {
+		test("a claude that stops before showing a link reports its exit code, not what it printed", async () => {
 			const error = await runWithClaude(
-				Effect.flatMap(ClaudeAdapter, (claude) => Effect.flip(claude.startLogin)),
+				Effect.flatMap(ClaudeAdapter, (claude) => Effect.flip(claude.startLogin())),
 				[],
 				`${import.meta.dir}/fixtures/brokenLoginClaude.ts`,
 			);
-			expect(error).toMatchObject({ _tag: "AgentProcessError", cause: expect.stringContaining("Raw mode") });
+			expect(error).toMatchObject({ _tag: "AgentProcessError", cause: { exitCode: 1 } });
+			expect(JSON.stringify(error)).not.toContain("Raw mode");
 		});
 
 		test("a code with no sign-in waiting for it is refused", async () => {
@@ -977,6 +1008,19 @@ describe("ClaudeAdapter", () => {
 			{ window: "7 days", status: "rejected" },
 			{ window: "5 hours", status: "rejected" },
 		]);
+	});
+
+	test("an account that pays per use has no plan limit to wait for", async () => {
+		const events = await runSession(
+			(handle) =>
+				Effect.gen(function* () {
+					yield* handle.sendMessage(userMessage("rate limit"));
+					return yield* takeUntil(handle, "turn.completed");
+				}),
+			{ input: { ...newSession, auth: { mode: "subscription", payPerUse: true } } },
+		);
+		expect(events.at(-1)).toHaveProperty("result", { status: "failed", message: "Limit reached" });
+		expect(events.some((event) => event.type === "rateLimit.updated")).toBe(false);
 	});
 
 	test("rejects allowForSession when the SDK offers no session rule", async () => {

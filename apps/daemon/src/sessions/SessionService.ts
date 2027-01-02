@@ -1,8 +1,10 @@
 import {
+	AccountInUseError,
 	AgentAuthMode,
 	type AgentAvailability,
 	AgentInfo,
 	AgentKind,
+	type AgentLoginMethod,
 	type AgentLoginResult,
 	type AgentMode,
 	AgentSession,
@@ -11,6 +13,7 @@ import {
 	ApprovalNotFoundError,
 	AttachmentNotFoundError,
 	AuthModeNotAllowedError,
+	LoginMethodNotSupportedError,
 	LoginNotPendingError,
 	ModeNotAllowedError,
 	PlanNotFoundError,
@@ -45,6 +48,7 @@ import {
 	Duration,
 	Effect,
 	Exit,
+	Fiber,
 	FileSystem,
 	Layer,
 	Option,
@@ -329,7 +333,12 @@ const toAvailability = (error: AgentError): AgentAvailability => {
 const fromAuthStatus = (auth: AgentAuthStatus): AgentAvailability => {
 	switch (auth.status) {
 		case "loggedIn":
-			return { status: "ready", account: auth.account, ...(auth.plan ? { plan: auth.plan } : {}) };
+			return {
+				status: "ready",
+				account: auth.account,
+				...(auth.plan ? { plan: auth.plan } : {}),
+				...(auth.payPerUse ? { payPerUse: true } : {}),
+			};
 		case "loggedOut":
 			return { status: "loggedOut" };
 		case "unknown":
@@ -391,6 +400,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			Effect.tapError((cause) => Effect.logWarning("Could not prepare the private provider directory", cause)),
 		);
 		const runtimes = new Map<string, Runtime>();
+		// The provider instances a sign-out is under way for.
+		const signingOut = new Set<string>();
 		const processLocks = yield* RcMap.make({ lookup: (_sessionId: string) => Semaphore.make(1) });
 		// A send and a stop must agree on which process owns the session, even as other sessions start or stop.
 		const withProcessLock = <A, E, R>(sessionId: string, effect: Effect.Effect<A, E, R>) =>
@@ -400,7 +411,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			);
 		// Event consumers live here. Its finalizer runs after the shutdown finalizer below,
 		// so consumers can still store the last events of the processes being stopped.
-		const consumers = yield* Scope.fork(yield* Effect.scope);
+		const serviceScope = yield* Effect.scope;
+		const consumers = yield* Scope.fork(serviceScope);
 		// Model lists come from the agents and rarely change, so each is fetched once per sign-in.
 		// The account decides which models an agent offers, so a new key or auth mode fetches it again.
 		const modelCache = new Map<string, AgentModels>();
@@ -924,16 +936,113 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			forgetModels(agent);
 		});
 
-		const startLogin = Effect.fn("SessionService.startLogin")(function* (agent: AgentKind, id?: string) {
-			yield* Effect.annotateCurrentSpan({ agent });
-			const login = agent === "claude" ? claude.startLogin : codex.startLogin;
-			if (!id || id === profileId(agent, "subscription")) return { authUrl: yield* login };
+		// The account a sign-in or sign-out is for. Undefined is the CLI's own login.
+		const loginProfile = Effect.fnUntraced(function* (agent: AgentKind, id?: string) {
+			if (!id || id === profileId(agent, "subscription")) return undefined;
 			const error = new AuthModeNotAllowedError({ agent, mode: "subscription" });
 			const view = yield* registry.list({ version: 2, projectId: null }).pipe(Effect.mapError(() => error));
 			if (!view.instances.some((p) => p.id === id && p.agent === agent && named(id))) return yield* error;
-			const dir = yield* privateHome(id).pipe(Effect.mapError(() => error));
-			return { authUrl: yield* login.pipe(Effect.provideService(LoginProfile, { id, dir })) };
+			return { id, dir: yield* privateHome(id).pipe(Effect.mapError(() => error)) };
 		});
+
+		// A sign-out must see the sign-in it cancels, so neither starts while the other is under way.
+		const loginLocks: Record<AgentKind, Semaphore.Semaphore> = {
+			claude: yield* Semaphore.make(1),
+			codex: yield* Semaphore.make(1),
+		};
+
+		const startLogin = Effect.fn("SessionService.startLogin")(function* (
+			agent: AgentKind,
+			id?: string,
+			method?: AgentLoginMethod,
+		) {
+			yield* Effect.annotateCurrentSpan({ agent });
+			if (agent === "codex" && method) return yield* new LoginMethodNotSupportedError({ agent, method });
+			const login = agent === "claude" ? claude.startLogin(method) : codex.startLogin;
+			const profile = yield* loginProfile(agent, id);
+			return {
+				authUrl: yield* login.pipe(Effect.provideService(LoginProfile, profile), loginLocks[agent].withPermit),
+			};
+		});
+
+		const signOutOnce = Effect.fn("SessionService.signOut")(function* (
+			agent: AgentKind,
+			id?: string,
+			stopRunning?: boolean,
+		) {
+			yield* Effect.annotateCurrentSpan({ agent });
+			const profile = yield* loginProfile(agent, id);
+			const instance = profile?.id ?? profileId(agent, "subscription");
+			const onAccount = (runtime: Runtime) => runtime.instanceKey.startsWith(`${instance}@`);
+			const running = [...runtimes.values()].filter((runtime) => onAccount(runtime) && isBusy(runtime.status)).length;
+			if (running > 0 && !stopRunning) {
+				return yield* new AccountInUseError({ agent, providerInstanceId: instance, running });
+			}
+			// From the check above on, verifyBinding refuses every new turn on this account.
+			signingOut.add(instance);
+			yield* Effect.gen(function* () {
+				yield* stopRuntimes(onAccount);
+				const { timeout } = yield* AgentProbeSettings;
+				const bounded = <A>(probe: Effect.Effect<A, AgentError>, message: string) =>
+					probe.pipe(
+						Effect.timeoutOrElse({
+							duration: timeout,
+							orElse: () => Effect.fail(new AgentProcessError({ message, cause: null })),
+						}),
+						Effect.result,
+					);
+				const left = yield* bounded(
+					(agent === "claude" ? claude : codex).signOut.pipe(Effect.provideService(LoginProfile, profile)),
+					"The sign-out timed out.",
+				);
+				// Read again whatever the agent said, since a failed sign-out may still have removed the login.
+				const status = yield* bounded(
+					adapters[agent].checkAuth({ mode: "subscription", ...(profile ? { profileDir: profile.dir } : {}) }),
+					"Account verification timed out.",
+				);
+				const now = Result.isSuccess(status) ? status.success.status : "unknown";
+				forgetModels(agent);
+				if (now === "loggedOut" || (Result.isSuccess(left) && now !== "loggedIn")) {
+					yield* registry.rotate(agent, "subscription", instance);
+				}
+				if (Result.isFailure(left)) return yield* Effect.fail(left.failure);
+				if (now === "loggedIn") {
+					return yield* new AgentProcessError({ message: "The account is still signed in.", cause: null });
+				}
+				if (now === "unknown") {
+					return yield* new AgentProcessError({
+						message: "Could not check that the account is signed out.",
+						cause: null,
+					});
+				}
+			}).pipe(
+				Effect.onExit((exit) =>
+					PubSub.publish(agentLogins, { agent, action: "signOut", success: Exit.isSuccess(exit) }),
+				),
+				Effect.ensuring(Effect.sync(() => signingOut.delete(instance))),
+			);
+		});
+		// Whether work on the agent's own sign-in costs money per request. Also true when nobody can tell.
+		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind) {
+			const { timeout } = yield* AgentProbeSettings;
+			const status = yield* adapters[agent].checkAuth({ mode: "subscription" }).pipe(
+				Effect.timeout(timeout),
+				Effect.catch((cause) =>
+					Effect.logWarning("Could not check how an account is billed", cause).pipe(Effect.as(null)),
+				),
+			);
+			return (
+				status === null || status.status === "unknown" || (status.status === "loggedIn" && status.payPerUse === true)
+			);
+		});
+
+		// A client that disconnects must not leave an account signed out with its chats still bound to it.
+		const signOut = (agent: AgentKind, id?: string, stopRunning?: boolean) =>
+			signOutOnce(agent, id, stopRunning).pipe(
+				loginLocks[agent].withPermit,
+				Effect.forkIn(serviceScope),
+				Effect.flatMap(Fiber.join),
+			);
 
 		// Codex's sign-in returns to its own callback server, so only Claude ever waits for a pasted code.
 		const submitLoginCode = Effect.fn("SessionService.submitLoginCode")(function* (
@@ -1097,6 +1206,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				row.authMode,
 				row.providerInstanceId ?? undefined,
 			);
+			if (signingOut.has(profile.id))
+				return yield* new AgentUnavailableError({
+					agent: row.agent,
+					availability: { status: "unknown", message: "This account is signing out." },
+				});
 			if (row.providerAuthEpoch !== null && profile.authEpoch !== row.providerAuthEpoch)
 				return yield* new AgentUnavailableError({
 					agent: row.agent,
@@ -1151,7 +1265,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				return yield* new WorkspaceArchivedError({ workspaceId: row.workspaceId });
 			}
 			const binding = yield* verifyBinding(row);
-			const auth = yield* authFor(row);
+			let auth: AgentAuth = yield* authFor(row);
 			if (auth.mode === "subscription") {
 				const { timeout } = yield* AgentProbeSettings;
 				const status = yield* adapters[row.agent].checkAuth(auth).pipe(
@@ -1183,6 +1297,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						},
 					});
 				}
+				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}
 			yield* validateSelection(row, auth);
 			yield* verifyBinding(row);
@@ -1247,7 +1362,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					status: row.status,
 					turn: undefined,
 				};
-
+				// Last before it is registered: a sign-out that began meanwhile could not see this process to close it.
+				yield* verifyBinding(row);
 				return created;
 			}).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
 			runtimes.set(row.id, runtime);
@@ -2252,7 +2368,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			return new AgentInfo({
 				kind,
 				...(profile ? { providerInstanceId: id } : {}),
-				...(authMode === "subscription" && availability.status === "ready"
+				...(authMode === "subscription" && availability.status === "ready" && !availability.payPerUse
 					? { usageWindows: usage ?? (yield* limits.windows(account)) }
 					: {}),
 				availability,
@@ -2465,12 +2581,14 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			setApiKey,
 			setAuthMode,
 			startLogin,
+			signOut,
 			submitLoginCode,
 			removeApiKey,
 			// Both can start work in the workspace, so neither may race an archive of it.
 			fork: (id: string, before: string | null) =>
 				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			authModeOf,
+			mayPayPerUse,
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			findSession: (workspaceId: string, id: string) =>

@@ -10,16 +10,30 @@ import {
 	removeAgentApiKey,
 	setAgentApiKey,
 	setAgentAuthMode,
+	signOutAgent,
 	startAgentLogin,
 	submitAgentLoginCode,
 	toast,
 	updateSettings,
 	useAppState,
 } from "../lib/store.ts";
-import type { AgentAvailability, AgentInfo } from "@repo/contracts/AgentSession";
+import type { AgentAvailability, AgentInfo, AgentLoginMethod } from "@repo/contracts/AgentSession";
 import { Tabs, TabsList, TabsTrigger } from "@repo/ui/components/tabs";
 import type { Settings } from "../lib/settings.ts";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@repo/ui/components/dialog";
+import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "@repo/ui/components/dialog";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuTrigger,
+} from "@repo/ui/components/dropdown-menu";
 import { isMac } from "../lib/shortcutKey.ts";
 import { isDesktop, openExternal, openLogsFolder, playChime } from "../lib/desktop.ts";
 import { Switch } from "@repo/ui/components/switch";
@@ -29,11 +43,11 @@ import { Label } from "@repo/ui/components/label";
 import { useDaemonValue } from "../lib/useDaemonValue.ts";
 import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
-import { useState, useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
 import { Responsiveness } from "./Responsiveness.tsx";
-import { Activity, Shield } from "lucide-react";
+import { Activity, ChevronDownIcon, Shield } from "lucide-react";
 import { Updates } from "./Updates.tsx";
 import { Download, Bell, MessagesSquare, Palette, PanelsTopLeft, Search, TerminalSquare, Workflow } from "lucide-react";
 
@@ -552,7 +566,11 @@ function ProviderRows({ projectId, retry }: { projectId: string | null; retry: (
 						<section key={profile.id} className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
 							<span>{providers[agent.kind].name}</span>
 							<span className="text-xs text-muted-foreground">
-								{agent.authMode === "subscription" ? "Subscription" : "API key"}
+								{agent.authMode === "apiKey"
+									? "API key"
+									: agent.availability.status === "ready" && agent.availability.payPerUse
+										? "Pay per use"
+										: "Subscription"}
 							</span>
 							{controls}
 						</section>
@@ -566,7 +584,12 @@ const availabilityText = (availability: AgentAvailability) => {
 	switch (availability.status) {
 		case "ready":
 			return [
-				availability.account === null ? "Ready" : `Signed in as ${availability.account}`,
+				availability.account !== null
+					? `Signed in as ${availability.account}`
+					: availability.payPerUse
+						? "Signed in"
+						: "Ready",
+				availability.payPerUse ? "Console, pay per use" : undefined,
 				availability.plan?.replaceAll("_", " ").replace(/\b[a-z]/g, (c) => c.toUpperCase()),
 			]
 				.filter(Boolean)
@@ -584,12 +607,94 @@ const availabilityText = (availability: AgentAvailability) => {
 	}
 };
 
+const claudeLoginMethods: ReadonlyArray<{ method: AgentLoginMethod; label: string; description: string }> = [
+	{ method: "claudeai", label: "Claude subscription", description: "Pro, Max, Team or Enterprise plan" },
+	{ method: "console", label: "Anthropic Console", description: "Pay per use" },
+	{ method: "sso", label: "Single sign-on", description: "Your organization's login" },
+];
+
+const SignOut = ({ agent, onDone }: { readonly agent: AgentInfo; readonly onDone: () => void }) => {
+	const [open, setOpen] = useState(false);
+	const [busy, setBusy] = useState(false);
+	// How many chats the daemon said are working on this account, once it refused to sign out for them.
+	const [running, setRunning] = useState(0);
+	const { name } = providers[agent.kind];
+	const confirm = async () => {
+		setBusy(true);
+		const left = await signOutAgent(agent.kind, agent.providerInstanceId, running > 0);
+		setBusy(false);
+		if (left) {
+			setRunning(left);
+			return;
+		}
+		setOpen(false);
+		onDone();
+	};
+	return (
+		<>
+			<Button
+				variant="ghost"
+				size="sm"
+				onClick={() => {
+					setRunning(0);
+					setOpen(true);
+				}}
+			>
+				Sign out
+			</Button>
+			<Dialog open={open} onOpenChange={setOpen}>
+				<DialogContent className="sm:max-w-md">
+					<DialogHeader>
+						<DialogTitle>Sign out of {name}?</DialogTitle>
+						<DialogDescription>
+							{running > 0 &&
+								(running === 1
+									? "1 chat is working and will be stopped. "
+									: `${running} chats are working and will be stopped. `)}
+							{!agent.providerInstanceId &&
+								(agent.kind === "claude"
+									? "This also signs you out of Claude Code in your terminal and removes its saved MCP logins and plugin secrets. "
+									: `This also signs you out of ${name} in your terminal. `)}
+							You can still read your chats, but not continue them.
+						</DialogDescription>
+					</DialogHeader>
+					<DialogFooter>
+						<Button variant="ghost" onClick={() => setOpen(false)}>
+							Cancel
+						</Button>
+						<Button variant="destructive" disabled={busy} onClick={() => void confirm()}>
+							{running > 0 ? "Stop chats and sign out" : "Sign out"}
+						</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
+		</>
+	);
+};
+
 const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls: ReactNode }) => {
 	const [apiKey, setApiKey] = useState("");
 	const [login, setLogin] = useState<string | null>(null);
 	const [code, setCode] = useState("");
 	const { name, account, login: flow, keyHint } = providers[agent.kind];
 	const ready = agent.availability.status === "ready";
+	const signIn = async (method?: AgentLoginMethod) => {
+		const started = await startAgentLogin(agent.kind, agent.providerInstanceId, method);
+		if (started === null) return;
+		setLogin(started.authUrl);
+		// claude opens the browser itself. Codex leaves it to us.
+		if (flow === "external") {
+			openExternal(started.authUrl).catch(() => toast("Could not open the sign-in page. Open the link below instead."));
+		}
+	};
+	const closeLogin = useCallback(() => {
+		setLogin(null);
+		setCode("");
+	}, []);
+	const endedLogins = useAppState((current) => current.endedLogins[agent.kind]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: a sign-in that ended makes its link and code useless.
+	useEffect(closeLogin, [endedLogins]);
+	const signInLabel = ready ? "Switch account" : `Sign in with ${account}`;
 	return (
 		<section className="flex flex-col gap-2.5 rounded-md border p-3">
 			<div className="flex items-center gap-2">
@@ -624,24 +729,33 @@ const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls
 			) : null}
 			{agent.authMode === "subscription" ? (
 				<div className="flex flex-col gap-1.5">
-					<Button
-						variant="secondary"
-						size="sm"
-						className="self-start"
-						onClick={async () => {
-							const started = await startAgentLogin(agent.kind, agent.providerInstanceId);
-							if (started === null) return;
-							setLogin(started.authUrl);
-							// claude opens the browser itself. Codex leaves it to us.
-							if (flow === "external") {
-								openExternal(started.authUrl).catch(() =>
-									toast("Could not open the sign-in page. Open the link below instead."),
-								);
-							}
-						}}
-					>
-						Sign in with {account}
-					</Button>
+					<div className="flex flex-wrap items-center gap-2">
+						{agent.kind === "claude" ? (
+							<DropdownMenu>
+								<DropdownMenuTrigger asChild>
+									<Button variant="secondary" size="sm">
+										{signInLabel}
+										<ChevronDownIcon />
+									</Button>
+								</DropdownMenuTrigger>
+								<DropdownMenuContent align="start" className="w-72">
+									{claudeLoginMethods.map(({ method, label, description }) => (
+										<DropdownMenuItem key={method} onSelect={() => void signIn(method)}>
+											<div className="flex flex-col">
+												<span>{label}</span>
+												<span className="text-xs text-muted-foreground">{description}</span>
+											</div>
+										</DropdownMenuItem>
+									))}
+								</DropdownMenuContent>
+							</DropdownMenu>
+						) : (
+							<Button variant="secondary" size="sm" onClick={() => void signIn()}>
+								{signInLabel}
+							</Button>
+						)}
+						{ready && <SignOut agent={agent} onDone={closeLogin} />}
+					</div>
 					{login === null ? null : (
 						<p className="text-xs break-all text-muted-foreground">
 							Finish signing in on the page that opened. If none did,{" "}

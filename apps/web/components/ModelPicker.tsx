@@ -275,7 +275,7 @@ function Catalog({ session, close }: { session: AgentSession; close: () => void 
 								: switching
 									? busy
 										? "Finish or stop this turn first."
-										: `Recent messages go to ${selected.agent.kind} on your next turn (${selected.agent.authMode === "apiKey" ? "API key" : "subscription"}).`
+										: `Recent messages go to ${selected.agent.kind} on your next turn (${selected.agent.authMode === "apiKey" ? "API key" : selected.agent.availability.payPerUse ? "pay per use" : "subscription"}).`
 									: "Applies to the next turn."}
 						</p>
 						<Button

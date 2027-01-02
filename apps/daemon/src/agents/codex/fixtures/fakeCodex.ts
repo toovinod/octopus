@@ -4,6 +4,10 @@
 // "approve" asks for a command approval, "ask" sends a request Octopus does not support,
 // anything else streams a short reply.
 import codexVersion from "../generated/CODEX_VERSION" with { type: "text" };
+import { appendFileSync, existsSync } from "node:fs";
+
+// The account lives in files of CODEX_HOME, and without one it never changes, so a test cannot reach the user's own.
+const home = (name: string) => `${Bun.env.CODEX_HOME ?? "/nonexistent"}/${name}`;
 
 type Answer = {
 	result?: { decision?: string };
@@ -460,17 +464,42 @@ const serve = async () => {
 				send({ id: message.id, result: { userAgent: "fake" } });
 				break;
 			case "account/read":
+				if (existsSync(home("read-fails"))) {
+					send({ id: message.id, error: { code: -32603, message: "no account for dev@example.com" } });
+					break;
+				}
 				send({
 					id: message.id,
 					result: {
 						// Like Codex, an OPENAI_API_KEY in its environment wins over the ChatGPT sign-in.
 						account:
-							Bun.env.OPENAI_API_KEY === undefined ? { type: "chatgpt", email: "dev@example.com" } : { type: "apiKey" },
+							Bun.env.OPENAI_API_KEY !== undefined || existsSync(home("own-api-key"))
+								? { type: "apiKey" }
+								: existsSync(home("logouts"))
+									? null
+									: { type: "chatgpt", email: "dev@example.com" },
 						requiresOpenaiAuth: true,
 					},
 				});
 				break;
+			case "account/logout":
+				if (existsSync(home("logout-fails"))) {
+					send({ id: message.id, error: { code: -32603, message: "failed to remove dev@example.com" } });
+					break;
+				}
+				appendFileSync(home("logouts"), `${process.pid}\n`);
+				send({ id: message.id, result: {} });
+				break;
 			case "account/login/start":
+				// Waits for a browser that never comes back.
+				if (existsSync(home("login-waits"))) {
+					appendFileSync(home("login-pid"), `${process.pid}`);
+					send({
+						id: message.id,
+						result: { type: "chatgpt", loginId: "login-1", authUrl: "https://auth.example/login" },
+					});
+					break;
+				}
 				send({
 					id: message.id,
 					result: { type: "chatgpt", loginId: "login-1", authUrl: "https://auth.example/login" },

@@ -43,18 +43,24 @@ import {
 import { runInTempDir, runServiceTest, type Services, withServices } from "../testing/runServiceTest.ts";
 import { type AgentSession, makeAgentSession, unsentNotice } from "../agents/makeAgentSession.ts";
 import type { AgentSessionStatus, AgentKind, AgentMode } from "@repo/contracts/AgentSession";
+import { ClaudeAdapter, ClaudeAdapterConfig } from "../agents/claude/ClaudeAdapter.ts";
 import { makeReplayAdapter, type Recording } from "../agents/replay/ReplayAdapter.ts";
 import { CredentialStore, CredentialStoreError } from "../agents/CredentialStore.ts";
+import { CodexAdapter, CodexAdapterConfig } from "../agents/codex/CodexAdapter.ts";
 import { DATABASE_FILE_NAME, LocalDatabase } from "../database/LocalDatabase.ts";
 import { SessionService, STREAMED_TEXT_MAX_LENGTH } from "./SessionService.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { memoryCredentialStore } from "../testing/memoryCredentialStore.ts";
+import { testProcessRegistry } from "../testing/testProcessRegistry.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
-import { CodexAdapterConfig } from "../agents/codex/CodexAdapter.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { saveDatabaseImage } from "../testing/saveDatabaseImage.ts";
 import { testDaemonConfig } from "../testing/testDaemonConfig.ts";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { ProjectService } from "../projects/ProjectService.ts";
+import { ClaudeQuery } from "../agents/claude/ClaudeQuery.ts";
 import { AgentProbeSettings } from "./AgentProbeSettings.ts";
+import { orInternalError } from "../rpc/orInternalError.ts";
 import { AgentEvent } from "@repo/contracts/AgentEvent";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
@@ -3106,7 +3112,7 @@ describe("SessionService", () => {
 		const logins = await Effect.runPromise(Queue.unbounded<{ readonly success: boolean }>());
 		const claude = {
 			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
-			startLogin: Effect.succeed(TEST_CLAUDE_LOGIN_URL),
+			startLogin: () => Effect.succeed(TEST_CLAUDE_LOGIN_URL),
 			submitLoginCode: () => Effect.void,
 			loginResults: Stream.fromQueue(logins),
 		};
@@ -3165,5 +3171,368 @@ describe("SessionService", () => {
 		expect(logs.join("\n")).not.toContain(apiKey);
 		expect(result.database.length).toBeGreaterThan(0);
 		expect(result.database).not.toContain(apiKey);
+	});
+
+	// The real adapters with fake CLIs, whose accounts live in temporary folders. Only Claude's SDK is replayed.
+	describe("accounts of the real adapters", () => {
+		const agents = ["claude", "codex"] as const;
+		const withAccounts = <A, E>(
+			program: (context: {
+				readonly tempDir: string;
+				// Where an account's CLI keeps its login.
+				readonly home: (agent: AgentKind, id?: string) => string;
+				readonly claudeInputs: Array<StartSessionInput>;
+				readonly claudeClosed: () => number;
+			}) => Effect.Effect<A, E, Services>,
+			timeout = Duration.seconds(5),
+		) =>
+			runInTempDir((tempDir) => {
+				const dataDir = join(tempDir, "data");
+				const home = (agent: AgentKind, id?: string) =>
+					id ? join(dataDir, "provider-profiles", id.split(":").at(-1) ?? "") : join(tempDir, agent);
+				const replay = spyOn(makeReplayAdapter({ ...commandWithApproval, kind: "claude" }));
+				let closed = 0;
+				const claude = Layer.effect(
+					ClaudeAdapter,
+					Effect.map(ClaudeAdapter, (real) => ({
+						...real,
+						listModels: replay.spy.listModels,
+						startSession: (input: StartSessionInput) =>
+							Effect.addFinalizer(() => Effect.sync(() => closed++)).pipe(
+								Effect.andThen(replay.spy.startSession(input)),
+							),
+					})),
+				).pipe(
+					Layer.provide(ClaudeAdapter.layer),
+					Layer.provide(ClaudeQuery.layer),
+					Layer.provide(testProcessRegistry),
+				);
+				const real = Layer.mergeAll(claude, CodexAdapter.layer, memoryCredentialStore).pipe(
+					Layer.provide(BunServices.layer),
+				);
+				const fixtures = join(import.meta.dir, "..", "agents");
+				const before = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, CODEX_HOME: process.env.CODEX_HOME };
+				return Effect.acquireUseRelease(
+					Effect.sync(() => {
+						for (const agent of agents) mkdirSync(home(agent));
+						process.env.CLAUDE_CONFIG_DIR = home("claude");
+						process.env.CODEX_HOME = home("codex");
+					}),
+					() =>
+						withServices(
+							dataDir,
+							real,
+						)(program({ tempDir, home, claudeInputs: replay.inputs, claudeClosed: () => closed })),
+					() =>
+						Effect.sync(() => {
+							for (const [name, value] of Object.entries(before)) {
+								if (value === undefined) delete process.env[name];
+								else process.env[name] = value;
+							}
+						}),
+				).pipe(
+					Effect.provideService(ClaudeAdapterConfig, { executable: join(fixtures, "claude/fixtures/fakeClaude.ts") }),
+					Effect.provideService(CodexAdapterConfig, { executable: join(fixtures, "codex/fixtures/fakeCodex.ts") }),
+					Effect.provideService(AgentProbeSettings, { timeout }),
+				);
+			});
+
+		const addAccount = Effect.fn("addAccount")(function* (agent: AgentKind, displayName: string) {
+			const { registry } = yield* SessionService;
+			const { revision } = yield* registry.list({ version: 2, projectId: null });
+			const { instances } = yield* registry.add({ agent, displayName, expectedRevision: revision });
+			return instances.find((p) => p.displayName === displayName)?.id ?? "";
+		});
+		const epochs = Effect.gen(function* () {
+			const { registry } = yield* SessionService;
+			const { instances } = yield* registry.list({ version: 2, projectId: null });
+			return new Map(instances.map((p) => [p.id, p.authEpoch]));
+		});
+		const availabilityOf = Effect.fn("availabilityOf")(function* (agent: AgentKind, id?: string) {
+			const sessions = yield* SessionService;
+			const infos = yield* sessions.profileAgents(yield* sessions.registry.list({ version: 2, projectId: null }));
+			return infos.find((info) => info.kind === agent && info.providerInstanceId === id);
+		});
+		// A chat whose turn waits for an approval, so its account is in use.
+		const runningChat = Effect.fn("runningChat")(function* (workspaceId: string, agent: AgentKind, id?: string) {
+			const sessions = yield* SessionService;
+			const session = yield* sessions.create({
+				workspaceId,
+				agent,
+				model: agent === "claude" ? "replay" : "gpt-first",
+				effort: null,
+				...(id ? { providerInstanceId: id } : {}),
+			});
+			yield* sessions.sendMessage(session.id, "approve", [], false);
+			yield* waitForStatus(session.id, "awaitingApproval");
+			return session;
+		});
+		const nextLogin = Effect.gen(function* () {
+			const sessions = yield* SessionService;
+			const watched = yield* sessions.watchLogins.pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+			yield* Effect.sleep("20 millis");
+			return Fiber.join(watched).pipe(Effect.timeout("5 seconds"));
+		});
+
+		test.each(agents)(
+			"signing out of one %s account leaves the others and the API key",
+			async (agent) => {
+				await withAccounts(({ home }) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						yield* sessions.setApiKey(agent, Redacted.make("sk-stored"));
+						yield* sessions.setAuthMode(agent, "subscription");
+						const left = yield* addAccount(agent, "Left");
+						const kept = yield* addAccount(agent, "Kept");
+						const before = yield* epochs;
+						const login = yield* nextLogin;
+						yield* sessions.signOut(agent, left);
+						expect(yield* login).toEqual([{ agent, action: "signOut", success: true }]);
+
+						const after = yield* epochs;
+						expect([...after].filter(([id, epoch]) => epoch !== before.get(id))).toEqual([[left, 1]]);
+						expect((yield* availabilityOf(agent, left))?.availability.status).toBe("loggedOut");
+						expect((yield* availabilityOf(agent, kept))?.availability.status).toBe("ready");
+						expect((yield* availabilityOf(agent))?.availability.status).toBe("ready");
+						expect(existsSync(join(home(agent, left), "logouts"))).toBe(true);
+						expect(existsSync(join(home(agent, kept), "logouts"))).toBe(false);
+						expect(existsSync(join(home(agent), "logouts"))).toBe(false);
+						expect(Option.isSome(yield* Effect.flatMap(CredentialStore, (store) => store.get(agent)))).toBe(true);
+
+						// The CLI's own login signs out the same way, and only it.
+						yield* sessions.signOut(agent);
+						expect((yield* availabilityOf(agent))?.availability.status).toBe("loggedOut");
+						expect((yield* availabilityOf(agent, kept))?.availability.status).toBe("ready");
+					}),
+				);
+			},
+			20_000,
+		);
+
+		test.each(agents)(
+			"a running %s turn refuses its account's sign-out until told to stop",
+			async (agent) => {
+				await withAccounts(({ tempDir, home }) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspace = yield* addWorkspace(tempDir);
+						const other = yield* addAccount(agent, "Other");
+						const session = yield* runningChat(workspace.id, agent);
+						expect(yield* Effect.flip(sessions.signOut(agent))).toMatchObject({
+							_tag: "AccountInUseError",
+							agent,
+							providerInstanceId: `${agent}:subscription`,
+							running: 1,
+						});
+						expect(existsSync(join(home(agent), "logouts"))).toBe(false);
+						expect(yield* statusOf(session.id)).toBe("awaitingApproval");
+
+						// Another account's turn is not in the way, and is not stopped.
+						yield* sessions.signOut(agent, other);
+						expect(yield* statusOf(session.id)).toBe("awaitingApproval");
+
+						yield* sessions.signOut(agent, undefined, true);
+						expect(yield* statusOf(session.id)).toBe("interrupted");
+						expect((yield* epochs).get(`${agent}:subscription`)).toBe(1);
+						// The chat and its history stay, but it no longer runs on the account it was bound to.
+						expect(yield* sessions.list(workspace.id)).toHaveLength(1);
+						const events = yield* storedEvents(session.id);
+						expect(events.map((row) => row.type)).toContain("user.message");
+						expect((yield* Effect.flip(sessions.sendMessage(session.id, "again", [], false)))._tag).toBe(
+							"AgentUnavailableError",
+						);
+					}),
+				);
+			},
+			20_000,
+		);
+
+		test("signing out closes the account's idle agents and no others", async () => {
+			await withAccounts(({ tempDir, claudeClosed }) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const workspace = yield* addWorkspace(tempDir);
+					const other = yield* addAccount("claude", "Other");
+					for (const id of [undefined, other]) {
+						const session = yield* runningChat(workspace.id, "claude", id);
+						yield* sessions.respondToApproval(session.id, "0", "allowOnce");
+						yield* waitForStatus(session.id, "idle");
+					}
+					expect(claudeClosed()).toBe(0);
+					yield* sessions.signOut("claude");
+					expect(claudeClosed()).toBe(1);
+				}),
+			);
+		}, 20_000);
+
+		test.each(agents)(
+			"a failed %s sign-out is reported, and what it left is read again",
+			async (agent) => {
+				const logs: Array<string> = [];
+				const capture = Logger.make((options) => {
+					logs.push(String(Logger.formatLogFmt.log(options)));
+				});
+				await withAccounts(({ home }) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						writeFileSync(join(home(agent), "logout-fails"), "");
+						const login = yield* nextLogin;
+						const error = yield* Effect.flip(sessions.signOut(agent).pipe(orInternalError("sign out")));
+						expect(error._tag).toBe("DaemonInternalError");
+						expect(yield* login).toEqual([{ agent, action: "signOut", success: false }]);
+						expect((yield* epochs).get(`${agent}:subscription`)).toBe(0);
+						expect((yield* availabilityOf(agent))?.availability.status).toBe("ready");
+
+						// It fails again, but the login is gone, so chats bound to it must not go on.
+						writeFileSync(join(home(agent), agent === "claude" ? "signed-out" : "logouts"), "");
+						yield* Effect.flip(sessions.signOut(agent));
+						expect((yield* epochs).get(`${agent}:subscription`)).toBe(1);
+					}).pipe(Effect.provide(Logger.layer([capture]))),
+				);
+				expect(logs.join("\n")).toContain("Could not sign out");
+				expect(logs.join("\n")).not.toContain("dev@example.com");
+			},
+			20_000,
+		);
+
+		test("a sign-out nobody can confirm is not reported as done, and keeps Codex's text out of the logs", async () => {
+			const logs: Array<string> = [];
+			const capture = Logger.make((options) => {
+				logs.push(String(Logger.formatLogFmt.log(options)));
+			});
+			await withAccounts(({ home }) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					writeFileSync(join(home("claude"), "status-fails"), "");
+					const login = yield* nextLogin;
+					expect(yield* Effect.flip(sessions.signOut("claude"))).toMatchObject({
+						message: "Could not check that the account is signed out.",
+					});
+					expect(yield* login).toEqual([{ agent: "claude", action: "signOut", success: false }]);
+					// The login may be gone, so its chats must not go on.
+					expect((yield* epochs).get("claude:subscription")).toBe(1);
+
+					writeFileSync(join(home("codex"), "read-fails"), "");
+					yield* Effect.flip(sessions.signOut("codex").pipe(orInternalError("sign out")));
+				}).pipe(Effect.provide(Logger.layer([capture]))),
+			);
+			expect(logs.join("\n")).toContain("Could not sign out");
+			expect(logs.join("\n")).not.toContain("dev@example.com");
+		}, 20_000);
+
+		test("a sign-out that hangs refuses new turns, then is stopped and reported", async () => {
+			await withAccounts(
+				({ home, tempDir }) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspace = yield* addWorkspace(tempDir);
+						const session = yield* sessions.create({
+							workspaceId: workspace.id,
+							agent: "claude",
+							model: "replay",
+							effort: null,
+						});
+						writeFileSync(join(home("claude"), "logout-hangs"), "");
+						const left = yield* Effect.flip(sessions.signOut("claude")).pipe(Effect.forkChild);
+						yield* Effect.sleep("200 millis");
+						expect(yield* Effect.flip(sessions.sendMessage(session.id, "approve", [], false))).toMatchObject({
+							availability: { message: "This account is signing out." },
+						});
+						expect(yield* Fiber.join(left)).toMatchObject({
+							_tag: "AgentProcessError",
+							message: "The sign-out timed out.",
+						});
+						const pid = Number(readFileSync(join(home("claude"), "logouts"), "utf8"));
+						expect(pid).toBeGreaterThan(1);
+						expect(() => process.kill(pid, 0)).toThrow();
+					}),
+				Duration.seconds(1),
+			);
+		}, 20_000);
+
+		test("a sign-out finishes after the client that asked for it is gone", async () => {
+			await withAccounts(() =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const login = yield* nextLogin;
+					const asked = yield* sessions.signOut("codex").pipe(Effect.forkChild);
+					yield* Effect.sleep("20 millis");
+					yield* Fiber.interrupt(asked);
+					expect(yield* login).toEqual([{ agent: "codex", action: "signOut", success: true }]);
+					expect((yield* epochs).get("codex:subscription")).toBe(1);
+				}),
+			);
+		});
+
+		test("signing out cancels only its own account's waiting sign-in", async () => {
+			await withAccounts(({ home }) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const other = yield* addAccount("codex", "Other");
+					writeFileSync(join(home("codex"), "login-waits"), "");
+					yield* sessions.startLogin("codex");
+					const pid = Number(readFileSync(join(home("codex"), "login-pid"), "utf8"));
+					yield* sessions.signOut("codex", other);
+					expect(() => process.kill(pid, 0)).not.toThrow();
+					yield* sessions.signOut("codex");
+					expect(() => process.kill(pid, 0)).toThrow();
+				}),
+			);
+		}, 20_000);
+
+		test("signing out never deletes an API key the user gave Codex", async () => {
+			await withAccounts(({ home }) =>
+				Effect.gen(function* () {
+					writeFileSync(join(home("codex"), "own-api-key"), "");
+					yield* Effect.flatMap(SessionService, (sessions) => sessions.signOut("codex"));
+					expect(existsSync(join(home("codex"), "logouts"))).toBe(false);
+				}),
+			);
+		});
+
+		test("refuses a method or an account the agent does not have", async () => {
+			await withAccounts(() =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					expect(yield* Effect.flip(sessions.startLogin("codex", undefined, "console"))).toMatchObject({
+						_tag: "LoginMethodNotSupportedError",
+						agent: "codex",
+						method: "console",
+					});
+					const claude = yield* addAccount("claude", "Claude");
+					for (const id of ["codex:apiKey", claude, "codex:subscription:missing"]) {
+						expect((yield* Effect.flip(sessions.signOut("codex", id)))._tag).toBe("AuthModeNotAllowedError");
+					}
+				}),
+			);
+		});
+
+		test("a Console sign-in is ready and pays per use, without plan usage", async () => {
+			await withAccounts(({ tempDir, claudeInputs }) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const id = yield* addAccount("claude", "Console");
+					const login = yield* nextLogin;
+					yield* sessions.startLogin("claude", id, "console");
+					yield* sessions.submitLoginCode("claude", "good-code", id);
+					expect(yield* login).toEqual([{ agent: "claude", success: true }]);
+					const limits = yield* UsageLimits;
+					yield* limits.record(`${id}@1`, {
+						window: "5 hours",
+						usedPercent: 100,
+						resetsAt: "2100-01-01T00:00:00.000Z",
+						status: "rejected",
+					});
+					const info = yield* availabilityOf("claude", id);
+					expect(info?.availability).toEqual({ status: "ready", account: "dev@example.com", payPerUse: true });
+					expect(info?.usageWindows).toBeUndefined();
+					const workspace = yield* addWorkspace(tempDir);
+					yield* runningChat(workspace.id, "claude", id);
+					expect(claudeInputs[0]?.auth).toMatchObject({ mode: "subscription", payPerUse: true });
+					yield* sessions.signOut("claude", id, true);
+					expect((yield* availabilityOf("claude", id))?.availability.status).toBe("loggedOut");
+				}),
+			);
+		}, 20_000);
 	});
 });
