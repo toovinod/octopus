@@ -32,6 +32,16 @@ export type LimitPause = typeof LimitPause.Type;
 export const continuesLater = (pause: LimitPause | null | undefined) =>
 	!!pause && (pause.state === "continuing" || (pause.state === "waiting" && pause.continueAtReset && !!pause.resetsAt));
 
+// An agent that has sent nothing for a while during a running turn. Live only: it is never stored, and the next
+// event takes it away. Silence does not prove that the agent is stuck.
+export const QuietAgent = Schema.Struct({
+	// When the agent last sent anything.
+	since: Schema.String,
+	// Whether a command is still running, since a long build or test is normal.
+	command: Schema.Boolean,
+});
+export type QuietAgent = typeof QuietAgent.Type;
+
 export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	id: Schema.String,
 	workspaceId: Schema.String,
@@ -46,6 +56,7 @@ export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	status: AgentSessionStatus,
 	title: Schema.NullOr(Schema.String),
 	limitPause: Schema.optionalKey(Schema.NullOr(LimitPause)),
+	quiet: Schema.optionalKey(QuietAgent),
 	createdAt: Schema.String,
 	updatedAt: Schema.String,
 }) {}

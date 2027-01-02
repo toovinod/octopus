@@ -351,6 +351,10 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 			return {
 				nativeSessionId,
 				events: Stream.fromQueue(events),
+				lastActivity: Effect.gen(function* () {
+					const turn = yield* Ref.get(currentTurn);
+					return Option.isNone(turn) || waitingOnUser() ? Option.none() : Option.some(yield* Ref.get(lastEventAt));
+				}),
 				sendMessage: (message, options) =>
 					Effect.gen(function* () {
 						// A session that ended, as when its process exits while the message is on its way, can never run it.

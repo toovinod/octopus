@@ -138,6 +138,9 @@ export interface AgentSessionHandle {
 	// Waits until the agent reports its id, which may only happen after the first message.
 	readonly nativeSessionId: Effect.Effect<string, AgentError>;
 	readonly events: Stream.Stream<AgentEvent, AgentError>;
+	// When the agent last sent anything during its running turn, in milliseconds. None between turns and while the
+	// turn waits on the user's approval, plan or answer.
+	readonly lastActivity: Effect.Effect<Option.Option<number>>;
 	// Says whether the text went into the running turn or waits for its own turn.
 	// beforeTurn runs just before the agent gets the message, once any turn ahead of it has ended. A queued message
 	// is stored in history only then. discard runs instead when a stop or the session's end drops it unsent.
