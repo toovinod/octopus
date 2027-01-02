@@ -28,6 +28,9 @@ export const LimitPause = Schema.Struct({
 	continued: Schema.Int,
 });
 export type LimitPause = typeof LimitPause.Type;
+// A chat that waits for the user can rest forever, so only one that is going to continue counts as busy.
+export const continuesLater = (pause: LimitPause | null | undefined) =>
+	!!pause && (pause.state === "continuing" || (pause.state === "waiting" && pause.continueAtReset && !!pause.resetsAt));
 
 export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	id: Schema.String,

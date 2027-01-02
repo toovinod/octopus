@@ -1653,6 +1653,8 @@ const limitedHelper = (resetsAt: string) =>
 					result: { status: "failed", message: "limit", limit: { resetsAt } },
 				},
 			],
+			// Waits for an approval, so a continued helper that nobody stopped stays visibly at work.
+			...commandWithApproval.turns,
 		],
 	});
 
@@ -1726,11 +1728,11 @@ test(
 									),
 								);
 						expect(yield* messages(sessionId)).toHaveLength(1);
-						yield* sessions.sendMessage(sessionId, "continue", [], false);
+						yield* sessions.continueAfterLimit(sessionId);
 						const done = yield* until(store.get(taskId), (t) => t.status === "completed");
 						expect(done.result).toBe("verified");
 						expect((yield* messages(sessionId)).slice(1)).toEqual([
-							"continue",
+							expect.stringContaining("usage limit has reset"),
 							expect.stringContaining("check once more"),
 						]);
 						yield* until(store.get(dependent), (t) => t.status === "awaitingApproval");
@@ -1770,10 +1772,20 @@ test(
 							const waiting = yield* until(store.get(id), (t) => t.limitResetsAt === resetsAt);
 							expect(waitingFor(waiting, [])).toEqual({ kind: "limit", resetsAt });
 							yield* finishChild(yield* delegate(invoke, "other"));
-							yield* (yield* Orchestrator).control(taskId, "cancel", "");
-							expect(
-								(yield* sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""))?.limitPause,
-							).toBeNull();
+							// Whichever wins, a cancelled helper never keeps working.
+							yield* Effect.all(
+								[
+									Effect.exit(sessions.continueAfterLimit(child.sessionId ?? "")),
+									(yield* Orchestrator).control(taskId, "cancel", ""),
+								],
+								{ concurrency: 2 },
+							);
+							expect((yield* store.get(taskId)).status).toBe("cancelled");
+							const stopped = yield* until(
+								sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""),
+								(s) => s?.status !== "running" && s?.status !== "awaitingApproval",
+							);
+							expect(stopped?.limitPause).toBeNull();
 							expect((yield* store.get(id)).status).toBe("queued");
 							return id;
 						}),

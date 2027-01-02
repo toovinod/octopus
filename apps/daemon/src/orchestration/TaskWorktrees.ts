@@ -7,6 +7,7 @@ import { isWorktreeOf } from "../workspaces/removeWorktree.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { SessionService } from "../sessions/SessionService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
+import { continuesLater } from "@repo/contracts/AgentSession";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
@@ -258,7 +259,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			for (const id of [sourceId, targetId]) {
 				if (
 					(yield* sessions.list(id)).some(
-						(s) => s.limitPause || s.status === "running" || s.status === "awaitingApproval",
+						(s) => continuesLater(s.limitPause) || s.status === "running" || s.status === "awaitingApproval",
 					)
 				)
 					return yield* refused("Wait for active agents before continuing.");

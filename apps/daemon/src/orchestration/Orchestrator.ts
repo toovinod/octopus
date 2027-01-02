@@ -22,6 +22,7 @@ import {
 	RcMap,
 	PubSub,
 } from "effect";
+import { AgentKind, continuesLater } from "@repo/contracts/AgentSession";
 import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
 import { snapshotRef } from "../checkpoints/workspaceCheckpoints.ts";
@@ -31,7 +32,6 @@ import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { SessionService } from "../sessions/SessionService.ts";
 import { makeTaskStore, rejectTask } from "./TaskStore.ts";
 import type { ChildProcessSpawner } from "effect/process";
-import { AgentKind } from "@repo/contracts/AgentSession";
 import { UsageLimits } from "../sessions/UsageLimits.ts";
 import { nowIso } from "../database/nowIso.ts";
 const fingerprint = (data: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
@@ -1181,7 +1181,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						for (const workspaceId of [source, task.workspaceId]) {
 							if (
 								(yield* sessions.list(workspaceId)).some(
-									(row) => row.limitPause || row.status === "running" || row.status === "awaitingApproval",
+									(row) =>
+										continuesLater(row.limitPause) || row.status === "running" || row.status === "awaitingApproval",
 								)
 							)
 								return yield* rejectTask("Wait for active agents before integrating.");
