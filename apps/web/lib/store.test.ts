@@ -146,6 +146,7 @@ const {
 	revertToMessage,
 	selectSession,
 	sendMessage,
+	updateSettings,
 	updateSessionSettings,
 	workingChats,
 } = await import("./store.ts");
@@ -718,5 +719,34 @@ test("new thread from an isolated agent opens the project folder once", async ()
 	} finally {
 		listing.mockRestore();
 		create.mockRestore();
+	}
+});
+
+test("invalid preferences do not erase valid ones on the next save and reload", async () => {
+	const valid = { sound: false, favoriteModels: ["claude"], lastAgent: "codex", fontSize: "large" };
+	const storage = new Map([
+		["octopus.settings", JSON.stringify({ ...valid, terminalSize: "obsolete", recentModels: [42] })],
+	]);
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+	Object.defineProperty(globalThis, "localStorage", {
+		configurable: true,
+		value: {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+		},
+	});
+	try {
+		await boot();
+		updateSettings({ spellCheck: true });
+		await boot();
+		expect(getState().settings).toMatchObject({
+			...valid,
+			spellCheck: true,
+			terminalSize: "12",
+			recentModels: [],
+		});
+	} finally {
+		if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+		else Reflect.deleteProperty(globalThis, "localStorage");
 	}
 });

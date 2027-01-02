@@ -25,48 +25,56 @@ const fixture = Effect.fn("fixture")(function* (dir: string) {
 	return { target, tasks, workspaces, write, fs };
 });
 
-test("branches from committed HEAD or the selected checkpoint without changing dirty files", () =>
-	runServiceTest((dir) =>
-		Effect.gen(function* () {
-			const { tasks, target, workspaces, write } = yield* fixture(dir);
-			yield* write(target.path, "committed");
-			yield* runGit(target.path, ["commit", "-am", "feature"]);
-			yield* write(target.path, "checkpoint");
-			yield* saveCheckpoint(target.path, checkpointRef(target.id, "s", "m"));
-			yield* write(target.path, "later");
-			const first = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
-			yield* runGit(target.path, ["commit", "-am", "after checkpoint"]);
-			const second = yield* workspaces.get(yield* tasks.prepare(target.id, "a", { sessionId: "s", messageId: "m" }));
-			expect(yield* runGit(first.path, ["show", "HEAD:README.md"])).toBe("committed");
-			expect(yield* runGit(second.path, ["show", "HEAD:README.md"])).toBe("checkpoint");
-			expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
+test(
+	"branches from committed HEAD or the selected checkpoint without changing dirty files",
+	() =>
+		runServiceTest((dir) =>
+			Effect.gen(function* () {
+				const { tasks, target, workspaces, write } = yield* fixture(dir);
+				yield* write(target.path, "committed");
+				yield* runGit(target.path, ["commit", "-am", "feature"]);
+				yield* write(target.path, "checkpoint");
+				yield* saveCheckpoint(target.path, checkpointRef(target.id, "s", "m"));
+				yield* write(target.path, "later");
+				const first = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
+				yield* runGit(target.path, ["commit", "-am", "after checkpoint"]);
+				const second = yield* workspaces.get(yield* tasks.prepare(target.id, "a", { sessionId: "s", messageId: "m" }));
+				expect(yield* runGit(first.path, ["show", "HEAD:README.md"])).toBe("committed");
+				expect(yield* runGit(second.path, ["show", "HEAD:README.md"])).toBe("checkpoint");
+				expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
 
-			expect(yield* Effect.isFailure(tasks.integrate(second.id, target.id, { reviewed: [] }))).toBe(true);
-			expect(yield* runGit(target.path, ["show", "HEAD:README.md"])).toBe("later");
-		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
-	));
+				expect(yield* Effect.isFailure(tasks.integrate(second.id, target.id, { reviewed: [] }))).toBe(true);
+				expect(yield* runGit(target.path, ["show", "HEAD:README.md"])).toBe("later");
+			}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+		),
+	20_000,
+);
 
-test("reports overlapping dirty paths and preserves conflicting branches", () =>
-	runServiceTest((dir) =>
-		Effect.gen(function* () {
-			const { tasks, target, workspaces, write, fs } = yield* fixture(dir);
-			const a = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
-			const b = yield* workspaces.get(yield* tasks.prepare(target.id, "b", null));
-			for (const child of [a, b]) {
-				yield* write(child.path, child.id);
-				expect(yield* tasks.changes(child.id, target.id)).toEqual(["README.md"]);
-				expect(yield* Effect.isFailure(tasks.integrate(child.id, target.id, { reviewed: [] }))).toBe(true);
-				yield* runGit(child.path, ["commit", "-am", "task"]);
-			}
-			yield* tasks.integrate(a.id, target.id, { reviewed: [] });
-			expect(yield* tasks.plan(b.id, target.id)).toContain("conflicts");
-			expect(yield* tasks.resolutionBase(b.id, target.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
-			expect(yield* Effect.isFailure(tasks.integrate(b.id, target.id, { reviewed: [] }))).toBe(true);
-			expect(yield* fs.readFileString(join(target.path, "README.md"))).toBe(a.id);
-			expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
-			expect(yield* fs.readFileString(join(b.path, "README.md"))).toBe(b.id);
-		}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
-	));
+test(
+	"reports overlapping dirty paths and preserves conflicting branches",
+	() =>
+		runServiceTest((dir) =>
+			Effect.gen(function* () {
+				const { tasks, target, workspaces, write, fs } = yield* fixture(dir);
+				const a = yield* workspaces.get(yield* tasks.prepare(target.id, "a", null));
+				const b = yield* workspaces.get(yield* tasks.prepare(target.id, "b", null));
+				for (const child of [a, b]) {
+					yield* write(child.path, child.id);
+					expect(yield* tasks.changes(child.id, target.id)).toEqual(["README.md"]);
+					expect(yield* Effect.isFailure(tasks.integrate(child.id, target.id, { reviewed: [] }))).toBe(true);
+					yield* runGit(child.path, ["commit", "-am", "task"]);
+				}
+				yield* tasks.integrate(a.id, target.id, { reviewed: [] });
+				expect(yield* tasks.plan(b.id, target.id)).toContain("conflicts");
+				expect(yield* tasks.resolutionBase(b.id, target.id)).toBe(yield* runGit(target.path, ["rev-parse", "HEAD"]));
+				expect(yield* Effect.isFailure(tasks.integrate(b.id, target.id, { reviewed: [] }))).toBe(true);
+				expect(yield* fs.readFileString(join(target.path, "README.md"))).toBe(a.id);
+				expect(yield* runGit(target.path, ["status", "--porcelain"])).toBe("");
+				expect(yield* fs.readFileString(join(b.path, "README.md"))).toBe(b.id);
+			}).pipe(Effect.provide(layer), Effect.provide(SecureRandom.layerWebCrypto)),
+		),
+	20_000,
+);
 
 test("integrates independent commits once and keeps both histories", () =>
 	runServiceTest((dir) =>

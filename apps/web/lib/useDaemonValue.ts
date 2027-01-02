@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "./daemonRuntime.ts";
 
 export type Loaded<A> =
@@ -10,6 +10,7 @@ export type Loaded<A> =
 // previous value until the new one arrives, so panels do not flash empty.
 export const useDaemonValue = <A>(load: () => Promise<A>, key: string) => {
 	const [loaded, setLoaded] = useState<Loaded<A>>({ state: "loading" });
+	const generation = useRef(0);
 	const [round, setRound] = useState(0);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: key names everything load reads.
 	useEffect(() => {
@@ -17,17 +18,21 @@ export const useDaemonValue = <A>(load: () => Promise<A>, key: string) => {
 	}, [key]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: key and round are the reload signals.
 	useEffect(() => {
-		let live = true;
+		const started = generation.current;
 		load().then(
-			(value) => live && setLoaded({ state: "ready", value }),
-			(error: unknown) => live && setLoaded({ state: "failed", message: errorMessage(error) }),
+			(value) => started === generation.current && setLoaded({ state: "ready", value }),
+			(error: unknown) =>
+				started === generation.current && setLoaded({ state: "failed", message: errorMessage(error) }),
 		);
 		return () => {
-			live = false;
+			generation.current++;
 		};
 	}, [key, round]);
 	const reload = useCallback(() => setRound((current) => current + 1), []);
 	// For a newer value that arrived another way, such as a watch.
-	const replace = useCallback((value: A) => setLoaded({ state: "ready", value }), []);
+	const replace = useCallback((value: A) => {
+		generation.current++;
+		setLoaded({ state: "ready", value });
+	}, []);
 	return { loaded, reload, replace };
 };

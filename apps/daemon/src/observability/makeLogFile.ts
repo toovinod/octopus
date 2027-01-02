@@ -26,16 +26,26 @@ export const makeLogFile = Effect.fnUntraced(function* (directory: string, name:
 	let dropped = 0;
 	// Set after a write that failed, which can leave half a line at the end of the file.
 	let failed = false;
-	let rotatedAt = 0;
 	const writerId = randomBytes(4).toString("hex");
 
+	const rotated = fs
+		.readDirectory(directory)
+		.pipe(Effect.map((files) => files.filter((file) => file.startsWith(`${name}.`)).sort()));
 	const rotate = Effect.gen(function* () {
-		rotatedAt = Math.max(yield* Clock.currentTimeMillis, rotatedAt + 1);
+		// After every file already there, also when the clock went back, so the order of names is the order of lines.
+		const newest =
+			Number(
+				(yield* rotated)
+					.at(-1)
+					?.slice(name.length + 1)
+					.split(".")[0],
+			) || 0;
+		const rotatedAt = Math.max(yield* Clock.currentTimeMillis, newest + 1);
 		yield* fs.rename(path, `${path}.${rotatedAt}.${writerId}`).pipe(
 			// The other daemon already renamed it.
 			Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
 		);
-		const old = (yield* fs.readDirectory(directory)).filter((file) => file.startsWith(`${name}.`)).sort();
+		const old = yield* rotated;
 		yield* Effect.forEach(old.slice(0, -(MAX_FILES - 1)), (file) => fs.remove(join(directory, file), { force: true }), {
 			discard: true,
 		});
