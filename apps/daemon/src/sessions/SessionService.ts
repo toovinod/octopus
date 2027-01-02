@@ -304,7 +304,7 @@ const continuesByItself = and(
 	notBusy,
 );
 
-const statusOf = (runtime: Pick<Runtime, "approvals" | "outstanding" | "resting">): AgentSessionStatus =>
+const statusOf = (runtime: Runtime): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
 
 const authModeSetting = (agent: AgentKind) => `agentAuthMode.${agent}`;
@@ -507,13 +507,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		// Stores events at consecutive sequences from first. A patch to the session they change is written in the
-		// same transaction, so a crash keeps both or neither. Returns the patched row.
+		// same transaction, so a crash keeps both or neither. One given as a function is decided inside it. Returns
+		// the patched row.
 		const insertEvents = Effect.fnUntraced(function* (
 			sessionId: string,
 			first: number,
 			events: ReadonlyArray<AgentEvent>,
 			createdAt: string,
-			patch?: SessionPatch,
+			change?: SessionPatch | (() => SessionPatch | undefined),
 		) {
 			const values = yield* Effect.forEach(events, (event, index) =>
 				Effect.map(newId, (id) => ({
@@ -534,6 +535,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				db.transaction((tx) =>
 					Effect.gen(function* () {
 						yield* tx.insert(sessionEvent).values(values);
+						const patch = typeof change === "function" ? change() : change;
 						if (attachments.length > 0) yield* tx.insert(sessionAttachment).values(attachments);
 						// Only the first prompt can supply a title. Never overwrite a concurrent rename.
 						const prompt = events.find((event) => event.type === "user.message");
@@ -705,32 +707,32 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					: event.result.status === "completed"
 						? ("idle" as const)
 						: event.result.status;
-			const ended =
-				resting &&
-				statusOf({ approvals: runtime.approvals, outstanding: Math.max(0, runtime.outstanding - 1), resting });
-			const patch = ended && ended !== runtime.status ? { status: ended } : patchOf(runtime, event);
+			// Decided as it is written, and set on the runtime at once, as refreshStatus does. A message counted before
+			// then keeps the chat running, and one counted after writes its own status behind this one.
+			const endTurnPatch = (end: NonNullable<typeof resting>): SessionPatch | undefined => {
+				runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+				runtime.resting = end;
+				const status = statusOf(runtime);
+				if (status === runtime.status) return undefined;
+				if (!isBusy(status)) runtime.idleSince = clock.currentTimeNanosUnsafe();
+				runtime.status = status;
+				return { status };
+			};
+			const patch = resting ? undefined : patchOf(runtime, event);
 			const changesPause = event.type === "user.message" || event.type === "turn.completed";
 			const patched = yield* Effect.gen(function* () {
 				const limitPause = yield* pauseAfter(sessionId, event, createdAt);
-				return yield* insertEvents(
-					sessionId,
-					sequence,
-					[event],
-					createdAt,
-					limitPause === undefined ? patch : { ...patch, limitPause },
-				);
+				return yield* insertEvents(sessionId, sequence, [event], createdAt, () => {
+					const change = resting ? endTurnPatch(resting) : patch;
+					return limitPause === undefined ? change : { ...change, limitPause };
+				});
 			}).pipe((effect) => (changesPause ? pauseLock.withPermit(effect) : effect));
 			runtime.nextSequence++;
-			if (resting && ended) {
-				runtime.outstanding = Math.max(0, runtime.outstanding - 1);
-				runtime.resting = resting;
-				if (!isBusy(ended) && ended !== runtime.status) runtime.idleSince = clock.currentTimeNanosUnsafe();
-				// What was written. A message sent meanwhile makes the refresh below correct it.
-				runtime.status = ended;
-			}
 			yield* traceTurn(runtime, event);
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
-			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
+			// A message sent since the write has its own status, which is published with the whole session.
+			if (patched !== undefined && (!resting || patched.status === runtime.status))
+				yield* PubSub.publish(sessionChanges, toSession(patched));
 			switch (event.type) {
 				// A plan or a question waits on the user like an approval does, so the chat shows it needs them.
 				case "approval.requested":

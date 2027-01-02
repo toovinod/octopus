@@ -18,7 +18,7 @@ import {
 	project,
 	workspace,
 } from "../database/schema.ts";
-import { getTableColumns, eq, inArray, isNotNull, notExists, and, or, desc, gt, lt, count, sql } from "drizzle-orm";
+import { getTableColumns, eq, inArray, isNotNull, and, or, desc, gt, lt, count, sql } from "drizzle-orm";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
@@ -306,8 +306,8 @@ export const makeTaskStore = Effect.gen(function* () {
 		);
 	// Wakes claimed or marked sent whose message the chat never stored. A send returns before the chat stores the
 	// message, so a daemon that died in between leaves one marked sent that nobody may have received.
-	const unrecorded = (taskId: string, attempt: number, sessionId: string) =>
-		database.query((db) =>
+	const unrecorded = Effect.fn("TaskStore.unrecorded")(function* (taskId: string, attempt: number, sessionId: string) {
+		const candidates = yield* database.query((db) =>
 			db
 				.select()
 				.from(taskEffect)
@@ -320,21 +320,22 @@ export const makeTaskStore = Effect.gen(function* () {
 							eq(taskEffect.status, "dispatching"),
 							and(eq(taskEffect.status, "sent"), isNotNull(taskEffect.generation)),
 						),
-						notExists(
-							db
-								.select({ id: sessionEvent.id })
-								.from(sessionEvent)
-								.where(
-									and(
-										eq(sessionEvent.sessionId, sessionId),
-										eq(sessionEvent.type, "user.message"),
-										sql`instr(json_extract(${sessionEvent.payload}, '$.text'), '(delivery ' || ${taskEffect.generation} || ')') > 0`,
-									),
-								),
-						),
 					),
 				),
 		);
+		if (candidates.length === 0) return [];
+		// Read once for all of them, since a long chat holds many events.
+		const messages = yield* database.query((db) =>
+			db
+				.select({ text: sql<string>`json_extract(${sessionEvent.payload}, '$.text')` })
+				.from(sessionEvent)
+				.where(and(eq(sessionEvent.sessionId, sessionId), eq(sessionEvent.type, "user.message"))),
+		);
+		return candidates.filter(
+			({ generation }) =>
+				generation === null || !messages.some(({ text }) => text.includes(`(delivery ${generation})`)),
+		);
+	});
 	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
 	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string | null) =>
 		database
