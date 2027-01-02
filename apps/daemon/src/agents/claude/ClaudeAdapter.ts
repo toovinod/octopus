@@ -11,6 +11,7 @@ import {
 	type UserMessage,
 } from "../AgentAdapter.ts";
 import {
+	Clock,
 	Config,
 	Context,
 	Deferred,
@@ -43,6 +44,7 @@ import {
 	type AgentMode,
 	type AgentModel,
 	LoginNotPendingError,
+	type UsageWindow,
 } from "@repo/contracts/AgentSession";
 import type {
 	ApprovalDecision,
@@ -57,6 +59,7 @@ import { type AgentSession, makeAgentSession } from "../makeAgentSession.ts";
 import { stopProcessGroup } from "../../processes/stopProcessGroup.ts";
 import { ProcessRegistry } from "../../processes/ProcessRegistry.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { closedWindows, latestReset } from "../closedWindows.ts";
 import { spawnTerminal } from "../../terminals/spawnTerminal.ts";
 import { spawnInProcessGroup } from "./spawnInProcessGroup.ts";
 import { epochSecondsToIso } from "../epochSecondsToIso.ts";
@@ -330,6 +333,8 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 	const cardTools = new Set<string>();
 	const interrupting = yield* Ref.make(false);
 	const assistantFailure = yield* Ref.make<string | null>(null);
+	// The last report of each plan usage window. Only claude.ai subscriptions have them.
+	const usageWindows = new Map<string, UsageWindow>();
 	// The uuid of the last message Octopus sent claude.
 	const lastSent = yield* Ref.make("");
 	// A Stop can leave a steer in claude's queue, which claude then runs as a turn of its own once the stopped turn
@@ -508,6 +513,9 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 					return;
 				}
 				const interrupted = yield* Ref.getAndSet(interrupting, false);
+				// The same error covers short request limits, so only a refused plan window makes it a usage limit.
+				const closed =
+					rejected === "rate_limit" ? closedWindows(usageWindows.values(), yield* Clock.currentTimeMillis) : [];
 				return yield* session.emit({
 					type: "turn.completed",
 					turnId: message.uuid,
@@ -518,20 +526,22 @@ const makeMessageHandler = Effect.fnUntraced(function* (session: AgentSession, i
 							: {
 									status: "failed",
 									message: failure || rejected || message.subtype,
+									...(closed.length > 0 ? { limit: { resetsAt: latestReset(closed) } } : {}),
 								},
 				});
 			}
 			case "rate_limit_event": {
 				if (!("rate_limit_info" in message)) return;
 				const { status, resetsAt, rateLimitType, utilization } = message.rate_limit_info;
-				return yield* session.emit({
-					type: "rateLimit.updated",
+				const usage: UsageWindow = {
 					window: (rateLimitType && windowNames[rateLimitType]) ?? "Usage limit",
 					status: status === "allowed_warning" ? "warning" : status,
 					// The SDK reports utilization as a fraction of the window.
 					usedPercent: utilization === undefined ? null : utilization * 100,
 					resetsAt: resetsAt === undefined ? null : epochSecondsToIso(resetsAt),
-				});
+				};
+				usageWindows.set(usage.window, usage);
+				return yield* session.emit({ type: "rateLimit.updated", ...usage });
 			}
 			default:
 				return yield* Effect.logDebug("Ignoring Claude message").pipe(Effect.annotateLogs({ type: message.type }));

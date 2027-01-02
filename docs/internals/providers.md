@@ -12,6 +12,15 @@ The daemon writes `providerRegistry.v2` in SQLite settings. Updates compare the 
 
 Claude model discovery initializes the SDK without sending a prompt. Codex queries app-server. Validate model IDs and explicit effort against the selected catalog before execution. Account discovery does not exercise a paid key. Display provider-reported usage windows and reset times when present. Claude may only report limits during a turn. Missing data means unknown.
 
+## Usage limits
+
+Each adapter sets `limit` on a failed turn from structured signals only, never from the wording of a reply.
+
+- Codex: `codexErrorInfo` is `usageLimitExceeded` on a subscription. An API key never pauses, because Codex may give a spent quota the same error.
+- Claude: the assistant message's `rate_limit` error together with a `rejected` window that has not reset. Without such a window it is an ordinary failure.
+
+The reset is the latest one among the [windows that still refuse work](../../apps/daemon/src/agents/closedWindows.ts), or null when the provider gave none. Overload, login, network and spending errors stay ordinary failures. Both adapters are tested against the documented shape. A live limit and its reset are unverified.
+
 ## Where protocol differences belong
 
 Begin with [AgentAdapter](../../apps/daemon/src/agents/AgentAdapter.ts), [session coordination](../../apps/daemon/src/agents/makeAgentSession.ts) and [normalized events](../../packages/contracts/src/AgentEvent.ts). Keep native identifiers under their provider session. A child event cannot close a parent turn just because its ID looks familiar.

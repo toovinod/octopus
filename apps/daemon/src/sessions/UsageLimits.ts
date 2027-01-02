@@ -1,4 +1,5 @@
 import { LocalDatabase, type LocalDatabaseError } from "../database/LocalDatabase.ts";
+import { closedWindows, latestReset } from "../agents/closedWindows.ts";
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import type { UsageWindow } from "@repo/contracts/AgentSession";
 import { setting } from "../database/schema.ts";
@@ -34,10 +35,7 @@ export class UsageLimits extends Context.Service<
 				windows: (account) => Effect.sync(() => [...(accounts.get(account)?.values() ?? [])]),
 				blockedUntil: Effect.fnUntraced(function* (account: string) {
 					const now = yield* Clock.currentTimeMillis;
-					const resets = [...(accounts.get(account)?.values() ?? [])].flatMap(({ status, resetsAt }) =>
-						status === "rejected" && resetsAt !== null && Date.parse(resetsAt) > now ? [resetsAt] : [],
-					);
-					return resets.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
+					return latestReset(closedWindows(accounts.get(account)?.values() ?? [], now));
 				}),
 				continueByDefault: database
 					.query((db) => db.select().from(setting).where(eq(setting.key, CONTINUE_SETTING)))
