@@ -16,6 +16,7 @@ Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps
 - Continue now and the timer both claim the pause in the database before they send, so only one message goes out.
 - A send that fails is paused again. An automatic try counts even then, and after three without a completed turn the chat waits for the user.
 - At startup, a chat cut off before its message was stored becomes `uncertain`. Only the user can continue it.
+- Stopping the session turns its automatic continue off and keeps the pause. Daemon shutdown and the idle sweep leave it on.
 - A chat whose account changed or is disabled at the reset has its automatic continue turned off.
 - [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) owns the default for new pauses and each account's last reported windows, which are kept in memory only.
 

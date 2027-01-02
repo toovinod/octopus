@@ -799,8 +799,8 @@ describe("SessionService", () => {
 				),
 			));
 
-		test("does not continue once turned off or after its account changed", () =>
-			runLimited(1, (start, tempDir) =>
+		test("does not continue once turned off or stopped, or after its account changed", () =>
+			runLimited(2, (start, tempDir) =>
 				start(
 					Effect.gen(function* () {
 						const sessions = yield* SessionService;
@@ -808,6 +808,8 @@ describe("SessionService", () => {
 						const changed = yield* pausedSession(workspaceId, "codex");
 						const off = yield* pausedSession(workspaceId, "claude");
 						yield* sessions.setContinueAtReset(off, false);
+						const stopped = yield* pausedSession(workspaceId, "claude");
+						yield* sessions.stop(stopped);
 						yield* sessions.registry.rotate("codex", "subscription");
 						yield* TestClock.adjust("61 minutes");
 						// The chat of the changed account gives up, which also shows the reset was handled.
@@ -820,8 +822,9 @@ describe("SessionService", () => {
 								Effect.timeout("5 seconds"),
 							),
 						);
-						expect(yield* Effect.forEach([changed, off], sent)).toEqual([1, 1]);
+						expect(yield* Effect.forEach([changed, off, stopped], sent)).toEqual([1, 1, 1]);
 						expect(yield* pauseOf(off)).toMatchObject({ state: "waiting", continued: 0 });
+						expect(yield* pauseOf(stopped)).toMatchObject({ state: "waiting", continueAtReset: false });
 					}),
 				),
 			));
