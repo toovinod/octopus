@@ -2,6 +2,7 @@ import {
 	TaskContextUsage,
 	Task,
 	TaskError,
+	TaskErrorCode,
 	type TaskInput,
 	type TaskEvent,
 	type TaskUpdate,
@@ -24,7 +25,17 @@ import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
 
-export const rejectTask = (message: string) => new TaskError({ message });
+// The cause stays in the daemon. Logs and spans read it, and the wire carries only the error's own fields.
+export const rejectTask = (code: TaskErrorCode, message: string, cause?: unknown) =>
+	Object.assign(new TaskError({ code, message }), cause === undefined ? {} : { cause });
+// A refusal kept in a receipt. One written before refusals had codes holds only its sentence.
+export const rejectedReceipt = ({ code, message }: TaskError) => `!rejected:${code}:${message}`;
+const isCode = Schema.is(TaskErrorCode);
+const readRejection = (response: string) => {
+	const text = response.slice("!rejected:".length);
+	const code = text.slice(0, text.indexOf(":"));
+	return isCode(code) ? rejectTask(code, text.slice(code.length + 1)) : rejectTask("internal", text);
+};
 const decodeUsage = Schema.decodeUnknownOption(Schema.fromJsonString(TaskContextUsage));
 const decode = Schema.decodeUnknownEffect(Task);
 type Delivery = typeof taskEffect.$inferInsert;
@@ -45,7 +56,7 @@ export const makeTaskStore = Effect.gen(function* () {
 	});
 	const get = Effect.fnUntraced(function* (id: string) {
 		const [found] = yield* read(eq(task.id, id));
-		if (!found) return yield* rejectTask("Task no longer exists.");
+		if (!found) return yield* rejectTask("notFound", "Task no longer exists.");
 		return found;
 	});
 	const list = (workspaceId: string) => read(eq(task.workspaceId, workspaceId));
@@ -135,10 +146,11 @@ export const makeTaskStore = Effect.gen(function* () {
 	const receipt = Effect.fnUntraced(function* (key: string, fingerprint: string) {
 		const [row] = yield* database.query((db) => db.select().from(taskReceipt).where(eq(taskReceipt.id, key)));
 		if (!row) return null;
-		if (row.fingerprint !== fingerprint) return yield* rejectTask("Request ID already used for a different command.");
+		if (row.fingerprint !== fingerprint)
+			return yield* rejectTask("conflict", "Request ID already used for a different command.");
 		if (row.response === null)
-			return yield* rejectTask("Previous command outcome uncertain. Inspect the task before retrying.");
-		if (row.response.startsWith("!rejected:")) return yield* rejectTask(row.response.slice(10));
+			return yield* rejectTask("uncertain", "Previous command outcome uncertain. Inspect the task before retrying.");
+		if (row.response.startsWith("!rejected:")) return yield* readRejection(row.response);
 		return row.response;
 	});
 	const reserve = Effect.fnUntraced(function* (workspaceId: string, id: string, fingerprint: string) {
@@ -168,10 +180,11 @@ export const makeTaskStore = Effect.gen(function* () {
 		prior?: { changes: readonly Change[]; deliveries: readonly Delivery[] },
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
-			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
+			return yield* rejectTask("invalidInput", "Choose a model and enter a task of up to 64,000 characters.");
 		if (input.team && (!input.team.model.trim() || input.team.model.length > 256 || input.checkpoint))
-			return yield* rejectTask("Choose a worker model and branch from HEAD for team tasks.");
-		if (input.checkpoint && !input.isolated) return yield* rejectTask("Branching needs an isolated workspace.");
+			return yield* rejectTask("invalidInput", "Choose a worker model and branch from HEAD for team tasks.");
+		if (input.checkpoint && !input.isolated)
+			return yield* rejectTask("invalidInput", "Branching needs an isolated workspace.");
 		if (input.isolated) {
 			const [owner] = yield* database.query((db) =>
 				db
@@ -180,11 +193,11 @@ export const makeTaskStore = Effect.gen(function* () {
 					.innerJoin(project, eq(project.id, workspace.projectId))
 					.where(eq(workspace.id, input.workspaceId)),
 			);
-			if (owner?.kind === "folder") return yield* rejectTask(new RequiresGitError({}).message);
+			if (owner?.kind === "folder") return yield* rejectTask("conflict", new RequiresGitError({}).message);
 		}
 		for (const id of new Set([...input.dependsOn, ...(input.parentId ? [input.parentId] : [])])) {
 			if ((yield* get(id)).workspaceId !== input.workspaceId)
-				return yield* rejectTask("Tasks must belong to the same workspace.");
+				return yield* rejectTask("invalidInput", "Tasks must belong to the same workspace.");
 		}
 		const state: Task = {
 			...input,

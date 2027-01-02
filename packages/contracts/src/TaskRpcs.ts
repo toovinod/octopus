@@ -116,7 +116,36 @@ export const waitingFor = (
 	);
 	return holder ? { kind: "workspace", tasks: [holder] } : null;
 };
-export class TaskError extends Schema.TaggedError<TaskError>()("TaskError", { message: Schema.String }) {}
+// Why a task command was refused, for code to act on. The message is for the reader.
+export const TaskErrorCode = Schema.Literals([
+	// What it names does not exist, or not where the caller may look.
+	"notFound",
+	// A rule forbids it for this caller.
+	"notAllowed",
+	// The caller's view is old: a branch moved, or its own session or attempt ended. Read again first.
+	"stale",
+	// The task, branch or project is in a state that refuses it until something else changes.
+	"conflict",
+	// Other work holds what it needs, or a run has to get further first.
+	"busy",
+	// A provider or session it needs does not answer now.
+	"unavailable",
+	"invalidInput",
+	// An earlier try may have taken effect. Inspect before sending anything again.
+	"uncertain",
+	// Octopus failed. Its log has the cause.
+	"internal",
+]);
+export type TaskErrorCode = typeof TaskErrorCode.Type;
+export class TaskError extends Schema.TaggedError<TaskError>()("TaskError", {
+	code: TaskErrorCode,
+	message: Schema.String,
+}) {
+	// Whether the same command, sent as a new request, can succeed later with nothing else changed.
+	get retryable() {
+		return this.code === "busy" || this.code === "unavailable";
+	}
+}
 export const TaskEvent = Schema.Struct({
 	id: Schema.String,
 	taskId: Schema.String,

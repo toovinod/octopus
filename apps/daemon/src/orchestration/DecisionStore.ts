@@ -25,7 +25,9 @@ type EventRow = {
 type Claim = { cursor: number; generation: number };
 const reject = (code: DecisionError["code"]) => new DecisionError({ code });
 const storage = (error: SqlError | DecisionError) =>
-	error instanceof DecisionError ? error : reject(error.isRetryable ? "Busy" : "Storage");
+	error instanceof DecisionError
+		? error
+		: Object.assign(reject(error.isRetryable ? "Busy" : "Storage"), { cause: error });
 const receipt = (row: EventRow) => ({
 	commandId: Schema.decodeUnknownSync(CommandId)(row.commandId),
 	effectId: row.effectId,
@@ -225,7 +227,7 @@ const serveDecisions = Effect.gen(function* () {
 					yield* Effect.sleep("100 millis");
 					yield* Queue.offer(wake, undefined);
 				} else {
-					yield* Effect.logError("Decision projection paused").pipe(Effect.annotateLogs({ code: error.code }));
+					yield* Effect.logError("Decision projection paused", error).pipe(Effect.annotateLogs({ code: error.code }));
 				}
 			}),
 		),

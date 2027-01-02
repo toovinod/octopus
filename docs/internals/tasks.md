@@ -116,6 +116,18 @@ Once the review completes, `reviewed` stays set, so a follow-up or a retry canno
 | Retry                                   | The user can retry failed, interrupted or cancelled tasks. A lead can retry its own failed or interrupted helpers and those it cancelled itself. Missing cancellation records count as user stops. The next attempt waits for session shutdown and keeps the provider, account, model, effort, checkout and files.                                                                                        |
 | Follow-up to completed work             | A lead's task_message can reuse an idle worker session subject to session and workspace checks. A user's message control on a terminal task creates a related task.                                                                                                                                                                                                                                       |
 
+## Refusals
+
+Every refused command is a `TaskError` with a `code` from [TaskRpcs](../../packages/contracts/src/TaskRpcs.ts), a sentence for the reader and `retryable`.
+Branch on the code and never on the sentence.
+A tool reply carries the same three as `error`, `code` and `retryable`.
+
+- `retryable` is true for `busy` and `unavailable`. The same command, sent as a new request, can succeed later without any other change.
+- `uncertain` means an earlier try may have taken effect. Inspect the task before sending anything again.
+- `internal` means that Octopus failed. Only the log has the cause.
+- A repeated request ID of a refused archive, integrate, conflicts or resolve returns the stored refusal with its code. A refusal stored before codes existed reads as `internal`.
+- The Orchestrator logs each refusal once with its code and its cause. The cause never leaves the daemon.
+
 ## Handoff and inspection
 
 The handoff control accepts a paused or terminal source. For a paused source the cancellation and the new task are committed together, and the old session is stopped. Omitting the objective requires explicit instructions when selective context is used. The files option supplies a summary. Choosing a new checkout separately controls which Git state arrives. Copying a separate source worktree requires completed, non-checkpoint work. Context is sliced as text at multiple boundaries. It has no model-aware guarantee that a constraint survives.

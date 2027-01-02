@@ -1060,6 +1060,7 @@ for (const nested of [false, true])
 						const refused = yield* Fiber.join(pending);
 						expect(refused.success).toBe(false);
 						expect(refused.text).toContain(helper ? "Inactive lead" : "Inactive conversation");
+						expect(refused.text).toContain('"code":"stale","retryable":false');
 						expect((yield* (yield* Orchestrator).list(workspaceId)).filter((t) => t.role === "review")).toEqual([]);
 					}),
 				),
@@ -1126,7 +1127,11 @@ test(
 
 					yield* (yield* SessionService).stop(lead);
 					const expected = { source: now.source, target: now.target };
-					const refused = yield* Effect.flip(tasks.control(work, "integrate", JSON.stringify({ expected })));
+					const integrate = tasks.control(work, "integrate", JSON.stringify({ expected }), "stale-review");
+					const refused = yield* Effect.flip(integrate);
+					expect(refused).toMatchObject({ code: "stale", retryable: false });
+					// A repeated request reads the refusal from its receipt.
+					expect(yield* Effect.flip(integrate)).toMatchObject({ code: "stale", message: refused.message });
 					expect(refused.message).toContain("have not been reviewed");
 					expect(yield* Effect.isFailure(tasks.control(work, "integrate", ""))).toBe(true);
 					expect(yield* runGit(target.path, ["rev-parse", "HEAD"])).toBe(now.target);
