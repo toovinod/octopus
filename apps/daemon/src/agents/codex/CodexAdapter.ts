@@ -716,7 +716,9 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 							? yield* client.request("account/rateLimits/read", {}).pipe(
 									Effect.flatMap(decodeCodex(RateLimitsUpdated)),
 									Effect.timeoutOption("3 seconds"),
-									Effect.orElseSucceed(() => Option.none()),
+									Effect.catch((cause) =>
+										Effect.logDebug("Codex usage limits unavailable", cause).pipe(Effect.as(Option.none())),
+									),
 								)
 							: Option.none();
 					const usageWindows = Option.isSome(limits) ? toUsageWindows(limits.value.rateLimits) : undefined;

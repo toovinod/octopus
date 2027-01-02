@@ -636,7 +636,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 							},
 							signal,
 						),
-					catch: () => new AgentProcessError({ message: "Could not discover Claude models.", cause: null }),
+					catch: (cause) => new AgentProcessError({ message: "Could not discover Claude models.", cause }),
 				});
 				const catalog = new Map<string, AgentModel>();
 				for (const m of rows) {

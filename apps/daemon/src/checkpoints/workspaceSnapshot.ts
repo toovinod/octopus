@@ -1,4 +1,4 @@
-import { copyIndex, gitPath, splitNul } from "./workspaceCheckpoints.ts";
+import { copyIndex, gitPath, removeTemporaryIndex, splitNul } from "./workspaceCheckpoints.ts";
 import { Effect, FileSystem, Option, Schema } from "effect";
 import { SnapshotOmitted } from "@repo/contracts/TaskRpcs";
 import { join, relative, resolve } from "node:path";
@@ -115,7 +115,7 @@ export const matchesSnapshot = Effect.fn("matchesSnapshot")(function* (
 	const tree = yield* writeCapturedTree(worktree, include, { GIT_INDEX_FILE: temporary }).pipe(
 		// A named file that is gone can no longer be captured.
 		Effect.catchTag("SnapshotError", () => Effect.succeed(null)),
-		Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))),
+		Effect.ensuring(removeTemporaryIndex(fs, temporary)),
 	);
 	return tree === (yield* runGit(worktree, ["rev-parse", "--verify", `${commit}^{tree}`]));
 });
@@ -154,7 +154,7 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 			...last,
 			omitted: { untracked: untracked.slice(0, PATHS_LISTED), untrackedCount: untracked.length, submodules },
 		};
-	}).pipe(Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))));
+	}).pipe(Effect.ensuring(removeTemporaryIndex(fs, temporary)));
 	const commit = yield* runGit(worktree, [
 		"-c",
 		"user.name=Octopus",

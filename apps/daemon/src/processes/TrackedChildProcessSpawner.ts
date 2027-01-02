@@ -28,6 +28,7 @@ export const TrackedChildProcessSpawner = Layer.effect(
 				// exits: a crash during the stop grace, or while a child the leader left behind runs on, still
 				// leaves it in the registry.
 				yield* handle.exitCode.pipe(
+					// Even if the exit code is unavailable, group liveness still decides when to remove the entry.
 					Effect.ignore,
 					Effect.andThen(
 						signalProcessGroup(handle.pid, 0).pipe(

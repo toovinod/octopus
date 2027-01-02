@@ -258,8 +258,11 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 	const syntheticTurnId = Effect.map(makeUniqueId, (id) => `octopus-${id}`);
 
 	const failTurn = (error: AgentError) =>
-		Effect.flatMap(syntheticTurnId, (turnId) =>
-			emit({ type: "turn.completed", turnId, result: { status: "failed", message: error.message } }),
+		Effect.logWarning("Could not start an agent turn", error).pipe(
+			Effect.andThen(syntheticTurnId),
+			Effect.flatMap((turnId) =>
+				emit({ type: "turn.completed", turnId, result: { status: "failed", message: error.message } }),
+			),
 		);
 
 	// Returns once the running turn has sent nothing for the idle timeout, outside approvals, then stops it.

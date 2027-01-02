@@ -17,9 +17,10 @@ export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 			providerCapabilities: (input) =>
 				Effect.gen(function* () {
 					const registry = yield* sessions.registry.list(input);
-					const agents = yield* sessions
-						.profileAgents(registry)
-						.pipe(Effect.mapError(() => new RegistryError({ code: "Storage" })));
+					const agents = yield* sessions.profileAgents(registry).pipe(
+						Effect.tapError((cause) => Effect.logWarning("Could not load provider capabilities", cause)),
+						Effect.mapError(() => new RegistryError({ code: "Storage" })),
+					);
 					if ((yield* sessions.registry.list(input)).revision !== registry.revision)
 						return yield* new RegistryError({ code: "RevisionConflict" });
 					return { registry, agents };
