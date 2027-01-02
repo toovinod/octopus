@@ -1,14 +1,17 @@
 import {
+	AccountInUseError,
 	AgentCommand,
 	AgentAuthMode,
 	AgentInfo,
 	AgentMode,
 	AgentKind,
+	AgentLoginMethod,
 	AgentLoginResult,
 	AttachmentNotFoundError,
 	AuthModeNotAllowedError,
 	ImageData,
 	ImagesNotSupportedError,
+	LoginMethodNotSupportedError,
 	LoginNotPendingError,
 	ModeNotAllowedError,
 	MAX_IMAGES_PER_MESSAGE,
@@ -54,11 +57,25 @@ export class SessionRpcs extends RpcGroup.make(
 		error: Schema.Union([AuthModeNotAllowedError, DaemonInternalError]),
 	}),
 	// Starts the agent's own sign-in (ChatGPT for Codex, claude.ai for Claude) and returns the URL to open.
-	// The agent keeps the tokens. claude also opens the browser itself.
+	// The agent keeps the tokens. claude also opens the browser itself. Only Claude offers a choice of method.
 	Rpc.make("startAgentLogin", {
-		payload: { agent: AgentKind, providerInstanceId: Schema.optionalKey(Schema.String) },
+		payload: {
+			agent: AgentKind,
+			providerInstanceId: Schema.optionalKey(Schema.String),
+			method: Schema.optionalKey(AgentLoginMethod),
+		},
 		success: Schema.Struct({ authUrl: Schema.String }),
-		error: Schema.Union([AuthModeNotAllowedError, DaemonInternalError]),
+		error: Schema.Union([AuthModeNotAllowedError, LoginMethodNotSupportedError, DaemonInternalError]),
+	}),
+	// Signs one account out through its agent. Chats and their history stay, and a stored API key is never touched.
+	// stopRunning stops the turns running on the account, which otherwise refuse the sign-out.
+	Rpc.make("signOutAgent", {
+		payload: {
+			agent: AgentKind,
+			providerInstanceId: Schema.optionalKey(Schema.String),
+			stopRunning: Schema.optionalKey(Schema.Boolean),
+		},
+		error: Schema.Union([AuthModeNotAllowedError, AccountInUseError, RegistryError, DaemonInternalError]),
 	}),
 	// The code claude.ai shows when the browser cannot hand the sign-in back to claude by itself.
 	Rpc.make("submitAgentLoginCode", {
@@ -69,7 +86,8 @@ export class SessionRpcs extends RpcGroup.make(
 		},
 		error: Schema.Union([LoginNotPendingError, DaemonInternalError]),
 	}),
-	// How each sign-in from startAgentLogin ended, as it ends, so the client can refresh the agents without asking.
+	// How each sign-in from startAgentLogin and each sign-out ended, as it ends, so the client can refresh the agents
+	// without asking.
 	Rpc.make("watchAgentLogins", {
 		success: AgentLoginResult,
 		stream: true,

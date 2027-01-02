@@ -84,8 +84,10 @@ export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 				),
 			setAgentAuthMode: ({ agent, mode }) =>
 				sessions.setAuthMode(agent, mode).pipe(orInternalError("save the sign-in choice")),
-			startAgentLogin: ({ agent, providerInstanceId }) =>
-				sessions.startLogin(agent, providerInstanceId).pipe(orInternalError("start the sign-in")),
+			startAgentLogin: ({ agent, providerInstanceId, method }) =>
+				sessions.startLogin(agent, providerInstanceId, method).pipe(orInternalError("start the sign-in")),
+			signOutAgent: ({ agent, providerInstanceId, stopRunning }) =>
+				sessions.signOut(agent, providerInstanceId, stopRunning).pipe(orInternalError("sign out")),
 			submitAgentLoginCode: ({ agent, code, providerInstanceId }) =>
 				sessions
 					.submitLoginCode(agent, Redacted.value(code), providerInstanceId)

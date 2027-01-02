@@ -10,6 +10,22 @@ The daemon writes `providerRegistry.v2` in SQLite settings. Updates compare the 
 
 [SessionService](../../apps/daemon/src/sessions/SessionService.ts) records the route and credential generation on creation and provider change. Check these again before sending queued work. A successful Octopus login or key change advances the corresponding generation. Start a new conversation if the binding is stale. Discovery and subscription startup compare a digest of the reported account label with the binding for that generation. A changed label invalidates old bindings. An absent or unchanged label cannot prove identity. Recheck after external CLI changes.
 
+## Signing in and out
+
+`startAgentLogin` runs the agent's own sign-in. Claude takes a method: `claudeai` (the default), `console` or `sso`, passed on as `claude auth login --<method>`. Codex offers only its browser sign-in and refuses a method. [ClaudeAdapter](../../apps/daemon/src/agents/claude/ClaudeAdapter.ts) shows only an https authorize link on claude.ai, claude.com or anthropic.com.
+
+A Console sign-in stores an API key that claude manages itself. `claude auth status --json` reports it as `authMethod: "api_key"` with `apiKeySource: "/login managed key"`. This is checked with claude 2.1.358, a temporary config directory and a made-up key. Any other source, such as `ANTHROPIC_API_KEY` or `apiKeyHelper`, is not claude's own sign-in. The account stays on the subscription route, since claude owns the login, and its availability carries `payPerUse`. It has no plan, no usage windows and never pauses for a usage limit. Interactive claude can also sign in to Console without an API key. Its status is `oauth_token`, the same as a setup token, so Octopus cannot mark that one as pay per use.
+
+`signOutAgent` signs one account out with `claude auth logout` or the app-server's `account/logout`. Only the desktop RPC offers it. Never add it to the [agent tools](../../apps/daemon/src/agents/TaskTools.ts).
+
+- It refuses while a turn runs on the account, unless the caller sets `stopRunning`. New turns on the account are refused until it ends.
+- It drops the account's waiting sign-in and closes its idle agents. Chats and history stay, but a chat bound to the old credential generation cannot continue.
+- It reads the login again afterwards. The generation advances only when the login is gone. A failed sign-out is reported even then.
+- It never touches a stored API key, or a key the user gave Codex itself.
+- `watchAgentLogins` reports it with `action: "signOut"`, so clients refresh.
+
+Sign-in codes, links and CLI output never go to logs or into errors, because errors are logged.
+
 Claude model discovery initializes the SDK without sending a prompt. Codex queries app-server. Validate model IDs and explicit effort against the selected catalog before execution. Account discovery does not exercise a paid key. Display provider-reported usage windows and reset times when present. Claude may only report limits during a turn. Missing data means unknown.
 
 ## Usage limits
@@ -17,7 +33,7 @@ Claude model discovery initializes the SDK without sending a prompt. Codex queri
 Each adapter sets `limit` on a failed turn from structured signals only, never from the wording of a reply.
 
 - Codex: `codexErrorInfo` is `usageLimitExceeded` on a subscription. An API key never pauses, because Codex may give a spent quota the same error.
-- Claude: the assistant message's `rate_limit` error together with a `rejected` window that has not reset. Without such a window it is an ordinary failure.
+- Claude: the assistant message's `rate_limit` error together with a `rejected` window that has not reset. Without such a window it is an ordinary failure. An account that pays per use has no windows.
 
 The reset is the latest one among the [windows that still refuse work](../../apps/daemon/src/agents/closedWindows.ts), or null when the provider gave none. Overload, login, network and spending errors stay ordinary failures. Both adapters are tested against the documented shape. A live limit and its reset are unverified.
 

@@ -30,6 +30,14 @@ import {
 	Scope,
 	Stream,
 } from "effect";
+import {
+	type AgentCapabilities,
+	type AgentLoginMethod,
+	type AgentMode,
+	type AgentModel,
+	LoginNotPendingError,
+	type UsageWindow,
+} from "@repo/contracts/AgentSession";
 import type {
 	CanUseTool,
 	Options,
@@ -39,13 +47,6 @@ import type {
 	SDKUserMessage,
 	SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
-import {
-	type AgentCapabilities,
-	type AgentMode,
-	type AgentModel,
-	LoginNotPendingError,
-	type UsageWindow,
-} from "@repo/contracts/AgentSession";
 import type {
 	ApprovalDecision,
 	ApprovalOutcome,
@@ -166,13 +167,19 @@ const ClaudeSettingsFile = Schema.fromJsonString(
 );
 
 // claude prints the sign-in link as an OSC 8 hyperlink and as text. Both hold the same URL, and
-// requiring the character after it keeps a link split across two reads from matching early.
-const loginUrlPattern = /https:\/\/[\w.-]+\/oauth\/authorize\?[\w\-.~%&=+/:]+(?=[^\w\-.~%&=+/:])/;
+// requiring the character after it keeps a link split across two reads from matching early. A subscription signs in at
+// claude.com/cai/oauth/authorize and a Console account at platform.claude.com/oauth/authorize.
+const loginUrlPattern =
+	/https:\/\/(?:[\w-]+\.)*(?:claude\.ai|claude\.com|anthropic\.com)\/(?:[\w-]+\/)*oauth\/authorize\?[\w\-.~%&=+/:]+(?=[^\w\-.~%&=+/:])/;
 const findLoginUrl = (printed: string) => loginUrlPattern.exec(printed)?.[0] ?? null;
 
 // claude waits for the browser, or a pasted code, about as long as Codex does.
 const LOGIN_TIMEOUT = "10 minutes";
 const LOGIN_LINK_TIMEOUT = "30 seconds";
+
+// What claude auth status calls the API key that a Console sign-in creates and stores. A key from the environment or
+// an apiKeyHelper has another source and is not claude's own sign-in.
+const CONSOLE_KEY_SOURCE = "/login managed key";
 
 const fileTools = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
 
@@ -330,6 +337,7 @@ const makeMessageHandler = Effect.fnUntraced(function* (
 	session: AgentSession,
 	currentModel: Effect.Effect<string>,
 	interruptAgain: Effect.Effect<void>,
+	payPerUse: boolean,
 ) {
 	// Stream deltas and finished blocks share an item id: the message id plus the block index.
 	const streamingMessageId = yield* Ref.make("");
@@ -340,7 +348,8 @@ const makeMessageHandler = Effect.fnUntraced(function* (
 	const cardTools = new Set<string>();
 	const interrupting = yield* Ref.make(false);
 	const assistantFailure = yield* Ref.make<string | null>(null);
-	// The last report of each plan usage window. Only claude.ai subscriptions have them.
+	// The last report of each plan usage window. Only claude.ai subscriptions have them, so nothing that claude reports
+	// for an account that pays per use counts as one.
 	const usageWindows = new Map<string, UsageWindow>();
 	// The uuid of the last message Octopus sent claude.
 	const lastSent = yield* Ref.make("");
@@ -540,7 +549,7 @@ const makeMessageHandler = Effect.fnUntraced(function* (
 				});
 			}
 			case "rate_limit_event": {
-				if (!("rate_limit_info" in message)) return;
+				if (!("rate_limit_info" in message) || payPerUse) return;
 				const { status, resetsAt, rateLimitType, utilization } = message.rate_limit_info;
 				// This one also counts a single model, but claude does not say which, so it can only be the chat's own.
 				const model =
@@ -570,9 +579,11 @@ const makeMessageHandler = Effect.fnUntraced(function* (
 // pasted code, and claude stores the tokens itself.
 export interface ClaudeAgentAdapter extends AgentAdapter {
 	// Returns the link to open. claude also opens it in the browser itself.
-	readonly startLogin: Effect.Effect<string, AgentError>;
+	startLogin(method?: AgentLoginMethod): Effect.Effect<string, AgentError>;
 	// The code claude.ai shows when the browser cannot return to claude by itself.
 	submitLoginCode(code: string): Effect.Effect<void, LoginNotPendingError>;
+	// Drops the account's waiting sign-in and has claude forget its login.
+	readonly signOut: Effect.Effect<void, AgentError>;
 	readonly loginResults: Stream.Stream<{ readonly success: boolean; readonly instanceId?: string }>;
 }
 
@@ -682,91 +693,99 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						yield* Effect.logWarning("Could not read claude auth status output");
 						return { status: "unknown" } satisfies AgentAuthStatus;
 					}
-					const { loggedIn, email, authMethod } = decoded.value;
-					const status: AgentAuthStatus =
-						loggedIn && !/^api[_-]?key$/i.test(authMethod ?? "")
-							? {
-									status: "loggedIn",
-									account: email ?? authMethod ?? null,
-									...(decoded.value.subscriptionType ? { plan: decoded.value.subscriptionType } : {}),
-								}
-							: { status: "loggedOut" };
+					const { loggedIn, email, authMethod, apiKeySource, subscriptionType } = decoded.value;
+					// "api_key", or "api_key_helper" for an apiKeyHelper.
+					const byKey = /^api[_-]?key/i.test(authMethod ?? "");
+					if (!loggedIn || (byKey && apiKeySource !== CONSOLE_KEY_SOURCE)) {
+						return { status: "loggedOut" } satisfies AgentAuthStatus;
+					}
+					const status: AgentAuthStatus = byKey
+						? { status: "loggedIn", account: email ?? null, payPerUse: true }
+						: {
+								status: "loggedIn",
+								account: email ?? authMethod ?? null,
+								...(subscriptionType ? { plan: subscriptionType } : {}),
+							};
 					return status;
 				}).pipe(Effect.withSpan("ClaudeAdapter.checkAuth"));
 
-			const startLogin = Effect.gen(function* () {
-				const profile = yield* LoginProfile;
-				const { executable } = yield* ClaudeAdapterConfig;
-				if (Bun.which(executable) === null) {
-					return yield* new AgentNotInstalledError({ executable });
-				}
-				const scope = yield* Scope.make();
-				const closeScope = Scope.close(scope, Exit.void);
-				const linkShown = yield* Deferred.make<string>();
-				const decoder = new TextDecoder();
-				let printed = "";
-				const { terminal, exited } = yield* spawnTerminal({
-					...(profile ? { env: { ...cliEnv, ...privateEnv(profile.dir) } } : {}),
-					command: [executable, "auth", "login", "--claudeai"],
-					cwd: homedir(),
-					// Wide enough that claude never wraps the link.
-					cols: 1000,
-					rows: 40,
-					onData: (data) => {
-						printed = keepOutputTail(printed + decoder.decode(data, { stream: true }));
-						const url = findLoginUrl(printed);
-						if (url !== null) Deferred.doneUnsafe(linkShown, Effect.succeed(url));
-					},
-				}).pipe(
-					Scope.provide(scope),
-					Effect.mapError((cause) => new AgentProcessError({ message: "Could not start claude auth login.", cause })),
-					Effect.onError(() => closeScope),
-				);
-				const stoppedEarly = exited.pipe(
-					// Built once claude has stopped, so the error carries what it printed.
-					Effect.andThen(
-						Effect.suspend(() =>
+			const startLogin = Effect.fn("ClaudeAdapter.startLogin")(
+				function* (method: AgentLoginMethod = "claudeai") {
+					const profile = yield* LoginProfile;
+					const { executable } = yield* ClaudeAdapterConfig;
+					if (Bun.which(executable) === null) {
+						return yield* new AgentNotInstalledError({ executable });
+					}
+					const scope = yield* Scope.make();
+					const closeScope = Scope.close(scope, Exit.void);
+					const linkShown = yield* Deferred.make<string>();
+					const decoder = new TextDecoder();
+					let printed = "";
+					const { terminal, exited } = yield* spawnTerminal({
+						...(profile ? { env: { ...cliEnv, ...privateEnv(profile.dir) } } : {}),
+						command: [executable, "auth", "login", `--${method}`],
+						cwd: homedir(),
+						// Wide enough that claude never wraps the link.
+						cols: 1000,
+						rows: 40,
+						onData: (data) => {
+							printed = keepOutputTail(printed + decoder.decode(data, { stream: true }));
+							const url = findLoginUrl(printed);
+							if (url !== null) Deferred.doneUnsafe(linkShown, Effect.succeed(url));
+						},
+					}).pipe(
+						Scope.provide(scope),
+						Effect.mapError((cause) => new AgentProcessError({ message: "Could not start claude auth login.", cause })),
+						Effect.onError(() => closeScope),
+					);
+					const stoppedEarly = exited.pipe(
+						// Without what claude printed, since errors are logged and it can hold a link or an account.
+						Effect.flatMap((exitCode) =>
 							Effect.fail(
-								new AgentProcessError({ message: "claude stopped before it showed a sign-in link.", cause: printed }),
+								new AgentProcessError({
+									message: "claude stopped before it showed a sign-in link.",
+									cause: { exitCode },
+								}),
 							),
 						),
-					),
-				);
-				const url = yield* Deferred.await(linkShown).pipe(
-					Effect.raceFirst(stoppedEarly),
-					Effect.timeoutOrElse({
-						duration: LOGIN_LINK_TIMEOUT,
-						orElse: () =>
-							Effect.fail(new AgentProcessError({ message: "claude did not show a sign-in link.", cause: printed })),
-					}),
-					Effect.onError(() => closeScope),
-				);
-				// claude must keep running after this call, or the browser sign-in has nothing to return to.
-				pendingProfile = profile?.id;
-				yield* Ref.set(loginTerminal, Option.some(terminal)).pipe(
-					Effect.andThen(exited),
-					// A sign-in the user never finishes also ends, so watchers are not left waiting.
-					Effect.timeoutOption(LOGIN_TIMEOUT),
-					Effect.flatMap((code) =>
-						Effect.gen(function* () {
-							const success = Option.isSome(code) && code.value === 0;
-							if (!success) {
-								yield* Effect.logWarning("Claude sign-in failed").pipe(
-									Effect.annotateLogs({ code: Option.getOrNull(code) }),
-								);
-							}
-							yield* PubSub.publish(loginResults, { success, ...(profile ? { instanceId: profile.id } : {}) });
+					);
+					const url = yield* Deferred.await(linkShown).pipe(
+						Effect.raceFirst(stoppedEarly),
+						Effect.timeoutOrElse({
+							duration: LOGIN_LINK_TIMEOUT,
+							orElse: () =>
+								Effect.fail(new AgentProcessError({ message: "claude did not show a sign-in link.", cause: null })),
 						}),
-					),
-					Effect.ensuring(
-						Ref.update(loginTerminal, (current) =>
-							Option.isSome(current) && current.value === terminal ? Option.none() : current,
-						).pipe(Effect.andThen(closeScope)),
-					),
-					FiberHandle.run(pendingLogin),
-				);
-				return url;
-			}).pipe(Effect.provideService(ProcessRegistry, registry), Effect.withSpan("ClaudeAdapter.startLogin"));
+						Effect.onError(() => closeScope),
+					);
+					// claude must keep running after this call, or the browser sign-in has nothing to return to.
+					pendingProfile = profile?.id;
+					yield* Ref.set(loginTerminal, Option.some(terminal)).pipe(
+						Effect.andThen(exited),
+						// A sign-in the user never finishes also ends, so watchers are not left waiting.
+						Effect.timeoutOption(LOGIN_TIMEOUT),
+						Effect.flatMap((code) =>
+							Effect.gen(function* () {
+								const success = Option.isSome(code) && code.value === 0;
+								if (!success) {
+									yield* Effect.logWarning("Claude sign-in failed").pipe(
+										Effect.annotateLogs({ code: Option.getOrNull(code) }),
+									);
+								}
+								yield* PubSub.publish(loginResults, { success, ...(profile ? { instanceId: profile.id } : {}) });
+							}),
+						),
+						Effect.ensuring(
+							Ref.update(loginTerminal, (current) =>
+								Option.isSome(current) && current.value === terminal ? Option.none() : current,
+							).pipe(Effect.andThen(closeScope)),
+						),
+						FiberHandle.run(pendingLogin),
+					);
+					return url;
+				},
+				Effect.provideService(ProcessRegistry, registry),
+			);
 
 			const submitLoginCode = Effect.fn("ClaudeAdapter.submitLoginCode")(function* (code: string) {
 				const terminal = yield* Ref.get(loginTerminal);
@@ -775,6 +794,29 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				}
 				terminal.value.write(`${code.trim()}\r`);
 			});
+
+			const signOut = Effect.gen(function* () {
+				const profile = yield* LoginProfile;
+				const { executable } = yield* ClaudeAdapterConfig;
+				// Stops its claude first, which could otherwise still save the login.
+				if (pendingProfile === profile?.id) yield* FiberHandle.clear(pendingLogin);
+				const exitCode = yield* spawner
+					.exitCode(
+						ChildProcess.make(executable, ["auth", "logout"], {
+							env: { ...unsetCredentials, ...(profile ? privateEnv(profile.dir) : {}) },
+							extendEnv: true,
+							cwd: homedir(),
+							stdin: "ignore",
+							stdout: "ignore",
+							stderr: "ignore",
+							forceKillAfter: "2 seconds",
+						}),
+					)
+					.pipe(Effect.mapError(toAgentError(executable, "Could not run claude auth logout.")));
+				if (exitCode !== 0) {
+					return yield* new AgentProcessError({ message: "claude could not sign out.", cause: { exitCode } });
+				}
+			}).pipe(Effect.withSpan("ClaudeAdapter.signOut"));
 
 			// The settings files claude reads for this session, as its settingSources pick them.
 			const settingsCredentials = Effect.fnUntraced(function* (input: StartSessionInput) {
@@ -841,6 +883,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						Effect.forkIn(sessionScope),
 						Effect.asVoid,
 					),
+					input.auth.mode === "subscription" && input.auth.payPerUse === true,
 				);
 				let claudePid: number | undefined;
 
@@ -1150,6 +1193,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				checkAuth: (auth) => checkAuth(auth.mode === "subscription" ? auth.profileDir : undefined),
 				startLogin,
 				submitLoginCode,
+				signOut,
 				loginResults: Stream.fromPubSub(loginResults),
 				listModels,
 				startSession,

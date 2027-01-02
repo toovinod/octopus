@@ -98,6 +98,8 @@ export const AgentAvailability = Schema.Union([
 	Schema.Struct({
 		status: Schema.Literal("ready"),
 		plan: Schema.optionalKey(Schema.String),
+		// The signed-in account bills each request, as an Anthropic Console account does, so it has no plan or plan limits.
+		payPerUse: Schema.optionalKey(Schema.Boolean),
 		account: Schema.NullOr(Schema.String),
 	}),
 	Schema.Struct({ status: Schema.Literal("needsApiKey") }),
@@ -108,8 +110,18 @@ export const AgentAvailability = Schema.Union([
 ]);
 export type AgentAvailability = typeof AgentAvailability.Type;
 
-// How an agent's own sign-in ended. Why one failed stays in the daemon's logs.
-export const AgentLoginResult = Schema.Struct({ agent: AgentKind, success: Schema.Boolean });
+// Which of an agent's own sign-ins to run: a Claude subscription, an Anthropic Console account that pays per use, or
+// an organization's single sign-on.
+export const AgentLoginMethod = Schema.Literals(["claudeai", "console", "sso"]);
+export type AgentLoginMethod = typeof AgentLoginMethod.Type;
+
+// How an agent's own sign-in or sign-out ended. Why one failed stays in the daemon's logs.
+export const AgentLoginResult = Schema.Struct({
+	agent: AgentKind,
+	// Without it the result is a sign-in's.
+	action: Schema.optionalKey(Schema.Literals(["signIn", "signOut"])),
+	success: Schema.Boolean,
+});
 export type AgentLoginResult = typeof AgentLoginResult.Type;
 
 export const UsageWindow = Schema.Struct({
@@ -259,6 +271,27 @@ export class AuthModeNotAllowedError extends Schema.TaggedError<AuthModeNotAllow
 	override get message() {
 		const name = this.agent === "claude" ? "Claude Code" : "Codex";
 		return `${name} cannot use ${this.mode} sign-in here.`;
+	}
+}
+
+export class LoginMethodNotSupportedError extends Schema.TaggedError<LoginMethodNotSupportedError>()(
+	"LoginMethodNotSupportedError",
+	{ agent: AgentKind, method: AgentLoginMethod },
+) {
+	override get message() {
+		const name = this.agent === "claude" ? "Claude Code" : "Codex";
+		return `${name} does not offer this sign-in method.`;
+	}
+}
+
+// Signing out would cut off running turns. Wait for them, or sign out with stopRunning.
+export class AccountInUseError extends Schema.TaggedError<AccountInUseError>()("AccountInUseError", {
+	agent: AgentKind,
+	providerInstanceId: Schema.String,
+	running: Schema.Int,
+}) {
+	override get message() {
+		return `${this.running} running chat(s) use this account. Wait for them to finish, or stop them to sign out.`;
 	}
 }
 

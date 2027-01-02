@@ -33,7 +33,12 @@ export const StartSessionInput = Schema.Struct({
 	// Subscription mode uses the CLI's own login. An API key is passed to the child process
 	// as an environment variable and nowhere else.
 	auth: Schema.Union([
-		Schema.Struct({ mode: Schema.Literal("subscription"), profileDir: Schema.optionalKey(Schema.String) }),
+		Schema.Struct({
+			mode: Schema.Literal("subscription"),
+			profileDir: Schema.optionalKey(Schema.String),
+			// The CLI's login bills each request, so its limits are not a plan's.
+			payPerUse: Schema.optionalKey(Schema.Boolean),
+		}),
 		Schema.Struct({
 			mode: Schema.Literal("apiKey"),
 			apiKey: Schema.Redacted(Schema.String),
@@ -48,6 +53,7 @@ export const AgentAuthStatus = Schema.Union([
 		status: Schema.Literal("loggedIn"),
 		usageWindows: Schema.optionalKey(Schema.Array(UsageWindow)),
 		plan: Schema.optionalKey(Schema.String),
+		payPerUse: Schema.optionalKey(Schema.Boolean),
 		account: Schema.NullOr(Schema.String),
 	}),
 	Schema.Struct({ status: Schema.Literal("loggedOut") }),
