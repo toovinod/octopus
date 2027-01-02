@@ -282,6 +282,12 @@ describe("signing in", () => {
 		await sleep(0);
 		expect(watch).toBeDefined();
 		expect(agentLists).toBe(before + 1);
+		// A form waiting for this sign-in closes. A sign-out may be another account's, so it says nothing about it.
+		const ended = getState().endedLogins;
+		watch?.onItem({ agent: "claude", action: "signOut", success: true });
+		expect(getState().endedLogins).toEqual(ended);
+		watch?.onItem({ agent: "claude", success: false });
+		expect(getState().endedLogins).toEqual({ ...ended, claude: ended.claude + 1 });
 	});
 });
 

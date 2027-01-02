@@ -1336,8 +1336,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						...(row.nativeSessionId === null ? {} : { resumeId: row.nativeSessionId }),
 					})
 					.pipe(Scope.provide(scope), Effect.catch(unavailableAfterFailure(row.agent)));
-				// A sign-out that began meanwhile could not see this process to close it.
-				yield* verifyBinding(row);
 				const nextSequence = yield* nextSequenceOf(row.id);
 				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 
@@ -1364,7 +1362,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					status: row.status,
 					turn: undefined,
 				};
-
+				// Last before it is registered: a sign-out that began meanwhile could not see this process to close it.
+				yield* verifyBinding(row);
 				return created;
 			}).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
 			runtimes.set(row.id, runtime);

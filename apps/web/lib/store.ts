@@ -92,6 +92,8 @@ export interface AppState {
 	readonly workspaces: Readonly<Record<string, Workspace>>;
 	readonly sessions: Readonly<Record<string, AgentSession>>;
 	readonly agents: ReadonlyArray<AgentInfo>;
+	// How many sign-ins have ended for each agent, so a form waiting for one knows to close.
+	readonly endedLogins: Readonly<Record<AgentKind, number>>;
 	// Chats closed as tabs. They stay in the sidebar and reopen as a tab when picked.
 	readonly shelf: ThreadShelf;
 	readonly closedTabs: ReadonlySet<string>;
@@ -119,6 +121,7 @@ let state: AppState = {
 	workspaces: {},
 	sessions: {},
 	agents: [],
+	endedLogins: { claude: 0, codex: 0 },
 	shelf: emptyShelf,
 	closedTabs: new Set(),
 	attention: {},
@@ -377,8 +380,11 @@ const watchAgentLogins = () => {
 			if (action === "signOut") {
 				// Whoever asked for it already sees why it failed.
 				if (success) toast(`Signed out of ${name}.`, "info");
-			} else if (success) toast(`Signed in to ${name}.`, "info");
-			else toast(`The ${name} sign-in did not finish. Try again.`);
+			} else {
+				setState(({ endedLogins }) => ({ endedLogins: { ...endedLogins, [agent]: endedLogins[agent] + 1 } }));
+				if (success) toast(`Signed in to ${name}.`, "info");
+				else toast(`The ${name} sign-in did not finish. Try again.`);
+			}
 			void refreshAgents();
 		},
 		onEnd: (error) => {

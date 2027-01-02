@@ -43,7 +43,7 @@ import { Label } from "@repo/ui/components/label";
 import { useDaemonValue } from "../lib/useDaemonValue.ts";
 import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
-import { useState, useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { cn } from "@repo/ui/lib/utils";
 
 import { Responsiveness } from "./Responsiveness.tsx";
@@ -613,7 +613,7 @@ const claudeLoginMethods: ReadonlyArray<{ method: AgentLoginMethod; label: strin
 	{ method: "sso", label: "Single sign-on", description: "Your organization's login" },
 ];
 
-const SignOut = ({ agent }: { readonly agent: AgentInfo }) => {
+const SignOut = ({ agent, onDone }: { readonly agent: AgentInfo; readonly onDone: () => void }) => {
 	const [open, setOpen] = useState(false);
 	const [busy, setBusy] = useState(false);
 	// How many chats the daemon said are working on this account, once it refused to sign out for them.
@@ -623,8 +623,12 @@ const SignOut = ({ agent }: { readonly agent: AgentInfo }) => {
 		setBusy(true);
 		const left = await signOutAgent(agent.kind, agent.providerInstanceId, running > 0);
 		setBusy(false);
-		if (left) setRunning(left);
-		else setOpen(false);
+		if (left) {
+			setRunning(left);
+			return;
+		}
+		setOpen(false);
+		onDone();
 	};
 	return (
 		<>
@@ -683,6 +687,13 @@ const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls
 			openExternal(started.authUrl).catch(() => toast("Could not open the sign-in page. Open the link below instead."));
 		}
 	};
+	const closeLogin = useCallback(() => {
+		setLogin(null);
+		setCode("");
+	}, []);
+	const endedLogins = useAppState((current) => current.endedLogins[agent.kind]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: a sign-in that ended makes its link and code useless.
+	useEffect(closeLogin, [endedLogins]);
 	const signInLabel = ready ? "Switch account" : `Sign in with ${account}`;
 	return (
 		<section className="flex flex-col gap-2.5 rounded-md border p-3">
@@ -743,7 +754,7 @@ const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls
 								{signInLabel}
 							</Button>
 						)}
-						{ready && <SignOut agent={agent} />}
+						{ready && <SignOut agent={agent} onDone={closeLogin} />}
 					</div>
 					{login === null ? null : (
 						<p className="text-xs break-all text-muted-foreground">
