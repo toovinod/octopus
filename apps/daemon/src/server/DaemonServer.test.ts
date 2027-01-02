@@ -279,8 +279,12 @@ describe("DaemonServer", () => {
 				return [inbox, resolve] as const;
 			}).pipe(withClient(baseUrl)),
 		);
-		expect(inbox._tag).toBe("TaskError");
-		expect(resolve).toMatchObject({ _tag: "TaskError", message: "Only uncertain deliveries can be resolved." });
+		expect(inbox).toMatchObject({ _tag: "TaskError", code: "notFound", retryable: false });
+		expect(resolve).toMatchObject({
+			_tag: "TaskError",
+			code: "notFound",
+			message: "Only uncertain deliveries can be resolved.",
+		});
 	});
 
 	test("refuses an empty API key over RPC", async () => {
@@ -526,6 +530,18 @@ describe("Observability", () => {
 				yield* Effect.flip(
 					client.sendMessage({ sessionId: MARKERS.unknownId, text: MARKERS.prompt, images: [], steer: false }),
 				).pipe(Effect.withParentSpan(Tracer.externalSpan({ traceId: MARKERS.traceId, spanId: MARKERS.traceId })));
+				const task = yield* client.createTask({
+					workspaceId,
+					parentId: null,
+					dependsOn: [],
+					agent: "codex",
+					model: "replay",
+					prompt: MARKERS.prompt,
+					isolated: false,
+					checkpoint: null,
+				});
+				const refused = client.controlTask({ id: task.id, action: "delegate", text: `{"${MARKERS.prompt}` });
+				expect(yield* Effect.flip(refused)).toMatchObject({ _tag: "TaskError", code: "invalidInput" });
 				yield* fs.writeFileString(
 					join(path, ".git", "hooks", "pre-commit"),
 					`#!/bin/sh\necho ${MARKERS.hookOutput} >&2; exit 1`,
@@ -549,6 +565,12 @@ describe("Observability", () => {
 		expect(files.log).toContain('"message":"git commit failed"');
 		expect(files.log).toMatch(/"type":"GitCommandError","message":"exitCode=1","at":"git\/runGit\.ts:\d+"/);
 		expect(files.log).toContain('"type":"Error","message":"code=-32000"');
+		// A refused task command is logged once, with its code and what caused it.
+		const refusals = files.log.split("\n").filter((line) => line.includes('"message":"Task command failed"'));
+		expect(refusals).toHaveLength(1);
+		expect(refusals[0]).toContain('"code":"invalidInput","retryable":false');
+		expect(refusals[0]).toMatch(/"type":"TaskError","message":"code=invalidInput.*"type":"SchemaError"/);
+		expect(files.trace).toMatch(/"name":"Orchestrator.control".*"message":"code=invalidInput/);
 		expect(files.trace).toContain("SessionNotFoundError");
 		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"success"/);
 		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"failure"/);

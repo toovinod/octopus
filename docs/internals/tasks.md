@@ -112,9 +112,22 @@ Once the review completes, `reviewed` stays set, so a follow-up or a retry canno
 | Starting with pending launch on restart | Startup can resume that attempt. Check the pinned checkout and pending record.                                                                                                                                                                                                                                                                                                                            |
 | Dispatching without confirmation        | Reconciliation can mark it interrupted. A crash between provider acceptance and local acknowledgement cannot establish whether work ran. Do not resend blindly.                                                                                                                                                                                                                                           |
 | Claimed wake on restart                 | Reconciliation looks for `(delivery <generation>)` in the lead's recent history. Found means `sent`. Otherwise the rows become `uncertain` and are never resent automatically. If the task has nothing else to do it is `interrupted`, so its earlier answer is not reported as the final one. The user resends or dismisses each with `resolveDelivery`. A stopped or retried lead accepts only dismiss. |
+| Wake marked sent on restart             | A send returns before the chat stores the message. If the chat never stored it, reconciliation treats the wake like a claimed one without a message: it becomes `uncertain` and is never resent automatically.                                                                                                                                                                                            |
 | Cancelled but still busy                | Cancellation records state before asynchronous session shutdown finishes. The scheduler tracks stopping sessions. Check process exit and workspace ownership separately.                                                                                                                                                                                                                                  |
 | Retry                                   | The user can retry failed, interrupted or cancelled tasks. A lead can retry its own failed or interrupted helpers and those it cancelled itself. Missing cancellation records count as user stops. The next attempt waits for session shutdown and keeps the provider, account, model, effort, checkout and files.                                                                                        |
 | Follow-up to completed work             | A lead's task_message can reuse an idle worker session subject to session and workspace checks. A user's message control on a terminal task creates a related task.                                                                                                                                                                                                                                       |
+
+## Refusals
+
+Every refused command is a `TaskError` with a `code` from [TaskRpcs](../../packages/contracts/src/TaskRpcs.ts), a sentence for the reader and `retryable`.
+Branch on the code and never on the sentence.
+A tool reply carries the same three as `error`, `code` and `retryable`.
+
+- `retryable` is true for `busy` and `unavailable`. The same command, sent as a new request, can succeed later without any other change.
+- `uncertain` means an earlier try may have taken effect. Inspect the task before sending anything again.
+- `internal` means that Octopus failed. Only the log has the cause.
+- A repeated request ID of a refused archive, integrate, conflicts or resolve returns the stored refusal with its code. A refusal stored before codes existed reads as `internal`.
+- The Orchestrator logs each refusal once with its code and its cause. The cause never leaves the daemon.
 
 ## Handoff and inspection
 

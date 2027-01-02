@@ -16,6 +16,7 @@ import {
 	Schema,
 	type Scope,
 	Stream,
+	Tracer,
 } from "effect";
 import {
 	type AgentAdapter,
@@ -48,6 +49,7 @@ import { DATABASE_FILE_NAME, LocalDatabase } from "../database/LocalDatabase.ts"
 import { SessionService, STREAMED_TEXT_MAX_LENGTH } from "./SessionService.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import { saveDatabaseImage } from "../testing/saveDatabaseImage.ts";
 import { testDaemonConfig } from "../testing/testDaemonConfig.ts";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { ProjectService } from "../projects/ProjectService.ts";
@@ -1170,6 +1172,41 @@ describe("SessionService", () => {
 			}),
 		);
 		expect(statuses).toEqual(["interrupted", "interrupted", "idle"]);
+	});
+
+	test("a daemon that dies as a turn ends keeps the status its history shows", async () => {
+		const result = await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const live = join(tempDir, "data");
+				const image = join(tempDir, "image");
+				yield* fs.makeDirectory(image);
+				// The turn's span ends right after its last event is stored. What the disk holds then is what a restart finds.
+				class TurnSpan extends Tracer.NativeSpan {
+					override end(...args: Parameters<Tracer.Span["end"]>) {
+						super.end(...args);
+						if (this.name === "SessionService.turn") saveDatabaseImage(live, image);
+					}
+				}
+				const tracer = Tracer.make({ span: (options) => new TurnSpan(options) });
+				const sessionId = yield* withServices(live)(
+					Effect.gen(function* () {
+						const session = yield* addSession(tempDir);
+						const sessions = yield* SessionService;
+						yield* sessions.sendMessage(session.id, "run the tests", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						yield* sessions.respondToApproval(session.id, "0", "allowOnce");
+						yield* waitForStatus(session.id, "idle");
+						return session.id;
+					}),
+				).pipe(Effect.withTracer(tracer));
+				return yield* withServices(image)(Effect.all({ status: statusOf(sessionId), stored: storedEvents(sessionId) }));
+			}),
+		);
+		expect(result.status).toBe("idle");
+		expect(result.stored.flatMap(({ type, payload }) => (type === "turn.completed" ? [payload] : []))).toMatchObject([
+			{ result: { status: "completed" } },
+		]);
 	});
 
 	test("a project that loses its trust stops its running agents", async () => {

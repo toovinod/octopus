@@ -7,9 +7,13 @@ import { runGit } from "../git/runGit.ts";
 
 // A snapshot is a hidden commit of uncommitted work, so a reader can get its own checkout of it. Unlike a
 // checkpoint it leaves untracked files out unless they are named, since one may be an unignored .env.
-export class SnapshotError extends Schema.TaggedError<SnapshotError>()("SnapshotError", { message: Schema.String }) {}
+export class SnapshotError extends Schema.TaggedError<SnapshotError>()("SnapshotError", {
+	// Busy when files kept changing, so a later try can work.
+	code: Schema.Literals(["invalidInput", "busy"]),
+	message: Schema.String,
+}) {}
 
-const refused = (message: string) => new SnapshotError({ message });
+const refused = (message: string, code: SnapshotError["code"] = "invalidInput") => new SnapshotError({ code, message });
 const PATHS_LISTED = 40;
 
 // Without the repository's hooks, which could write into the workspace each time Git saves an index or a ref.
@@ -146,7 +150,10 @@ export const captureSnapshot = Effect.fn("captureSnapshot")(function* (
 			const previous = last;
 			last = yield* capture;
 			if (!same(previous, last))
-				return yield* refused("Files keep changing in this workspace. Wait for edits to finish, then try again.");
+				return yield* refused(
+					"Files keep changing in this workspace. Wait for edits to finish, then try again.",
+					"busy",
+				);
 		}
 		const untracked = yield* untrackedFiles(worktree, env);
 		const submodules = yield* changedSubmodules(worktree, env);

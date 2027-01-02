@@ -304,7 +304,7 @@ const continuesByItself = and(
 	notBusy,
 );
 
-const statusOf = (runtime: Runtime): AgentSessionStatus =>
+const statusOf = (runtime: Pick<Runtime, "approvals" | "outstanding" | "resting">): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
 
 const authModeSetting = (agent: AgentKind) => `agentAuthMode.${agent}`;
@@ -686,7 +686,19 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			keepStreamed(runtime.streamed, event);
 			const sequence = runtime.nextSequence;
-			const patch = patchOf(runtime, event);
+			// A turn's end and the status it leaves are stored together, so a crash never shows a finished turn as cut off.
+			// A failed turn leaves the process usable, so the next message runs as usual. The status still says it
+			// failed, so the UI reports a failure rather than a finished turn.
+			const resting =
+				event.type !== "turn.completed"
+					? undefined
+					: event.result.status === "completed"
+						? ("idle" as const)
+						: event.result.status;
+			const ended =
+				resting &&
+				statusOf({ approvals: runtime.approvals, outstanding: Math.max(0, runtime.outstanding - 1), resting });
+			const patch = ended && ended !== runtime.status ? { status: ended } : patchOf(runtime, event);
 			const changesPause = event.type === "user.message" || event.type === "turn.completed";
 			const patched = yield* Effect.gen(function* () {
 				const limitPause = yield* pauseAfter(sessionId, event, createdAt);
@@ -699,6 +711,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				);
 			}).pipe((effect) => (changesPause ? pauseLock.withPermit(effect) : effect));
 			runtime.nextSequence++;
+			if (resting && ended) {
+				runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+				runtime.resting = resting;
+				if (!isBusy(ended) && ended !== runtime.status) runtime.idleSince = clock.currentTimeNanosUnsafe();
+				// What was written. A message sent meanwhile makes the refresh below correct it.
+				runtime.status = ended;
+			}
 			yield* traceTurn(runtime, event);
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
@@ -715,12 +734,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				case "plan.resolved":
 				case "question.resolved":
 					runtime.approvals.delete(event.requestId);
-					break;
-				case "turn.completed":
-					runtime.outstanding = Math.max(0, runtime.outstanding - 1);
-					// A failed turn leaves the process usable, so the next message runs as usual. The status still
-					// says it failed, so the UI reports a failure rather than a finished turn.
-					runtime.resting = event.result.status === "completed" ? "idle" : event.result.status;
 					break;
 			}
 			yield* refreshStatus(runtime);

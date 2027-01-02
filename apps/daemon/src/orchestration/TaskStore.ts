@@ -2,12 +2,14 @@ import {
 	TaskContextUsage,
 	Task,
 	TaskError,
+	TaskErrorCode,
 	type TaskInput,
 	type TaskEvent,
 	type TaskUpdate,
 } from "@repo/contracts/TaskRpcs";
 import {
 	agentSession,
+	sessionEvent,
 	task,
 	taskEvent,
 	taskRun,
@@ -16,7 +18,7 @@ import {
 	project,
 	workspace,
 } from "../database/schema.ts";
-import { getTableColumns, eq, inArray, isNotNull, and, desc, gt, lt, count, sql } from "drizzle-orm";
+import { getTableColumns, eq, inArray, isNotNull, notExists, and, or, desc, gt, lt, count, sql } from "drizzle-orm";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
@@ -24,7 +26,17 @@ import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
 import { newId } from "../database/newId.ts";
 
-export const rejectTask = (message: string) => new TaskError({ message });
+// The cause stays in the daemon. Logs and spans read it, and the wire carries only the error's own fields.
+export const rejectTask = (code: TaskErrorCode, message: string, cause?: unknown) =>
+	Object.assign(new TaskError({ code, message }), cause === undefined ? {} : { cause });
+// A refusal kept in a receipt. One written before refusals had codes holds only its sentence.
+export const rejectedReceipt = ({ code, message }: TaskError) => `!rejected:${code}:${message}`;
+const isCode = Schema.is(TaskErrorCode);
+const readRejection = (response: string) => {
+	const text = response.slice("!rejected:".length);
+	const code = text.slice(0, text.indexOf(":"));
+	return isCode(code) ? rejectTask(code, text.slice(code.length + 1)) : rejectTask("internal", text);
+};
 const decodeUsage = Schema.decodeUnknownOption(Schema.fromJsonString(TaskContextUsage));
 const decode = Schema.decodeUnknownEffect(Task);
 type Delivery = typeof taskEffect.$inferInsert;
@@ -45,7 +57,7 @@ export const makeTaskStore = Effect.gen(function* () {
 	});
 	const get = Effect.fnUntraced(function* (id: string) {
 		const [found] = yield* read(eq(task.id, id));
-		if (!found) return yield* rejectTask("Task no longer exists.");
+		if (!found) return yield* rejectTask("notFound", "Task no longer exists.");
 		return found;
 	});
 	const list = (workspaceId: string) => read(eq(task.workspaceId, workspaceId));
@@ -135,10 +147,11 @@ export const makeTaskStore = Effect.gen(function* () {
 	const receipt = Effect.fnUntraced(function* (key: string, fingerprint: string) {
 		const [row] = yield* database.query((db) => db.select().from(taskReceipt).where(eq(taskReceipt.id, key)));
 		if (!row) return null;
-		if (row.fingerprint !== fingerprint) return yield* rejectTask("Request ID already used for a different command.");
+		if (row.fingerprint !== fingerprint)
+			return yield* rejectTask("conflict", "Request ID already used for a different command.");
 		if (row.response === null)
-			return yield* rejectTask("Previous command outcome uncertain. Inspect the task before retrying.");
-		if (row.response.startsWith("!rejected:")) return yield* rejectTask(row.response.slice(10));
+			return yield* rejectTask("uncertain", "Previous command outcome uncertain. Inspect the task before retrying.");
+		if (row.response.startsWith("!rejected:")) return yield* readRejection(row.response);
 		return row.response;
 	});
 	const reserve = Effect.fnUntraced(function* (workspaceId: string, id: string, fingerprint: string) {
@@ -168,10 +181,11 @@ export const makeTaskStore = Effect.gen(function* () {
 		prior?: { changes: readonly Change[]; deliveries: readonly Delivery[] },
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
-			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
+			return yield* rejectTask("invalidInput", "Choose a model and enter a task of up to 64,000 characters.");
 		if (input.team && (!input.team.model.trim() || input.team.model.length > 256 || input.checkpoint))
-			return yield* rejectTask("Choose a worker model and branch from HEAD for team tasks.");
-		if (input.checkpoint && !input.isolated) return yield* rejectTask("Branching needs an isolated workspace.");
+			return yield* rejectTask("invalidInput", "Choose a worker model and branch from HEAD for team tasks.");
+		if (input.checkpoint && !input.isolated)
+			return yield* rejectTask("invalidInput", "Branching needs an isolated workspace.");
 		if (input.isolated) {
 			const [owner] = yield* database.query((db) =>
 				db
@@ -180,11 +194,11 @@ export const makeTaskStore = Effect.gen(function* () {
 					.innerJoin(project, eq(project.id, workspace.projectId))
 					.where(eq(workspace.id, input.workspaceId)),
 			);
-			if (owner?.kind === "folder") return yield* rejectTask(new RequiresGitError({}).message);
+			if (owner?.kind === "folder") return yield* rejectTask("conflict", new RequiresGitError({}).message);
 		}
 		for (const id of new Set([...input.dependsOn, ...(input.parentId ? [input.parentId] : [])])) {
 			if ((yield* get(id)).workspaceId !== input.workspaceId)
-				return yield* rejectTask("Tasks must belong to the same workspace.");
+				return yield* rejectTask("invalidInput", "Tasks must belong to the same workspace.");
 		}
 		const state: Task = {
 			...input,
@@ -289,6 +303,37 @@ export const makeTaskStore = Effect.gen(function* () {
 					),
 				)
 				.orderBy(taskEffect.createdAt, taskEffect.id),
+		);
+	// Wakes claimed or marked sent whose message the chat never stored. A send returns before the chat stores the
+	// message, so a daemon that died in between leaves one marked sent that nobody may have received.
+	const unrecorded = (taskId: string, attempt: number, sessionId: string) =>
+		database.query((db) =>
+			db
+				.select()
+				.from(taskEffect)
+				.where(
+					and(
+						eq(taskEffect.taskId, taskId),
+						eq(taskEffect.attempt, attempt),
+						inArray(taskEffect.kind, ["result", "message", "redirect"]),
+						or(
+							eq(taskEffect.status, "dispatching"),
+							and(eq(taskEffect.status, "sent"), isNotNull(taskEffect.generation)),
+						),
+						notExists(
+							db
+								.select({ id: sessionEvent.id })
+								.from(sessionEvent)
+								.where(
+									and(
+										eq(sessionEvent.sessionId, sessionId),
+										eq(sessionEvent.type, "user.message"),
+										sql`instr(json_extract(${sessionEvent.payload}, '$.text'), '(delivery ' || ${taskEffect.generation} || ')') > 0`,
+									),
+								),
+						),
+					),
+				),
 		);
 	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
 	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string | null) =>
@@ -407,6 +452,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		respond,
 		id,
 		pendingFor,
+		unrecorded,
 		diagnostics,
 		queuedAt,
 		mark,

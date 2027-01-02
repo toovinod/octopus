@@ -1,5 +1,6 @@
 import { AgentKind, type AgentSession } from "@repo/contracts/AgentSession";
 import { Context, Effect, Layer, Option, Schema } from "effect";
+import type { TaskErrorCode } from "@repo/contracts/TaskRpcs";
 
 export type TaskInvoke = (name: string, args: unknown) => Effect.Effect<string>;
 
@@ -109,14 +110,19 @@ export const taskSpecs = definitions.map(([name, description, schema]) => ({
 	inputSchema: { ...Schema.toJsonSchemaDocument(schema).schema, type: "object" as const, additionalProperties: false },
 }));
 
+// The same shape as a refusal from the orchestrator.
+const toolRefusal = (code: TaskErrorCode, error: string) => ({
+	success: false,
+	text: JSON.stringify({ error, code, retryable: false }),
+});
 const toolFailure = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ error: Schema.String })));
 export const callTask = Effect.fn("callTask")(
 	function* (invoke: TaskInvoke, name: string, args: unknown) {
 		const definition = definitions.find(([tool]) => tool === name);
 		if (!definition || Option.isNone(Schema.decodeUnknownOption(definition[2], { onExcessProperty: "error" })(args)))
-			return { success: false, text: "Unknown task tool or invalid arguments." };
+			return toolRefusal("invalidInput", "Unknown task tool or invalid arguments.");
 		const text = yield* invoke(name, args);
 		return { success: Option.isNone(toolFailure(text)), text };
 	},
-	Effect.catchCause(() => Effect.succeed({ success: false, text: "Task tool failed." })),
+	Effect.catchCause(() => Effect.succeed(toolRefusal("internal", "Task tool failed."))),
 );
