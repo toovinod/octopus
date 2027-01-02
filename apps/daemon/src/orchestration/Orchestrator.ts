@@ -340,17 +340,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (deliveries.some((d) => d.status === "dispatching" && d.kind === "launch"))
 				return yield* finish(task, "interrupted", "Unconfirmed dispatch. Inspect session before retrying.");
 			const claimed = deliveries.filter((d) => d.status === "dispatching");
-			if (claimed.length) {
-				// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
-				// Without it the provider may still have received it, so it is reported rather than sent again.
-				const sent = (yield* sessions.history(session.id, null, 200)).flatMap(({ event }) =>
-					event.type === "user.message" ? [event.text] : [],
-				);
-				const arrived = (d: (typeof claimed)[number]) =>
-					d.generation !== null && sent.some((text) => text.includes(`(delivery ${d.generation})`));
+			// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
+			// Without it the provider may still have received it, so it is reported rather than sent again.
+			const lost = restarting ? yield* store.unrecorded(task.id, task.attempt, session.id) : [];
+			if (claimed.length || lost.length) {
 				const ids = (rows: typeof claimed) => rows.map((d) => d.id);
-				yield* store.mark(ids(claimed.filter(arrived)), "sent", ["dispatching"]);
-				const lost = claimed.filter((d) => !arrived(d));
+				yield* store.mark(ids(claimed.filter((d) => !lost.some((row) => row.id === d.id))), "sent", ["dispatching"]);
+				// One that was already marked sent is open again until the steps below settle it.
+				yield* store.mark(ids(lost), "dispatching", ["sent"]);
 				// The last completed turn ran before a lost wake, so its reply must not pass as the answer to it.
 				// Finishing also marks the wake uncertain, in one commit, so a second stop cannot separate the two.
 				if (

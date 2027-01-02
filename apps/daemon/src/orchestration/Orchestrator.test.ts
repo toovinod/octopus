@@ -5,6 +5,7 @@ import { commandWithApproval, testAgentServices } from "../testing/testAgentServ
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import { saveDatabaseImage } from "../testing/saveDatabaseImage.ts";
 import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
 import { agentSession, taskEffect } from "../database/schema.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
@@ -890,6 +891,59 @@ test(
 						]);
 						yield* tasks.resolveDelivery("lost-message", "dismiss");
 						expect(yield* tasks.inbox(childId)).toEqual([]);
+					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"a follow-up marked sent that the worker's chat never stored is uncertain after a crash",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const data = join(dir, "data");
+				const image = join(dir, "image");
+				const hold = join(dir, "hold");
+				yield* fs.makeDirectory(image);
+				const childId = yield* delegationHarness(
+					dir,
+					({ invoke, workspaceId }) =>
+						Effect.gen(function* () {
+							const store = yield* makeTaskStore;
+							const { path } = yield* (yield* WorkspaceService).get(workspaceId);
+							const id = yield* delegate(invoke, "a");
+							yield* finishChild(id);
+							// A worker's message is stored after its checkpoint. Git holds that checkpoint here, as a slow one would.
+							const hook = join(path, ".git", "hooks", "reference-transaction");
+							yield* fs.makeDirectory(join(path, ".git", "hooks"), { recursive: true });
+							yield* fs.writeFileString(hook, `#!/bin/sh\nwhile [ -e '${hold}' ]; do sleep 0.05; done\n`, {
+								mode: 0o755,
+							});
+							yield* fs.writeFileString(hold, "");
+							const message = { taskId: id, requestId: "more", text: "Also check the tests" };
+							expect((yield* callTask(invoke, "task_message", message)).success).toBe(true);
+							yield* until(store.diagnostics(id, null), ({ dispatches }) =>
+								dispatches.some((d) => d.kind === "message" && d.status === "sent"),
+							);
+							saveDatabaseImage(data, image);
+							return id;
+						}).pipe(Effect.ensuring(Effect.ignore(fs.remove(hold))), Effect.provide(SecureRandom.layerWebCrypto)),
+					data,
+				);
+				yield* withServices(image)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore;
+						const child = yield* until(store.get(childId), (t) => t.status !== "running");
+						const messages = Effect.map(
+							(yield* SessionService).history(child.sessionId ?? "", null, 100),
+							(rows) => rows.filter(({ event }) => event.type === "user.message").length,
+						);
+						expect((yield* store.inbox(childId)).map((d) => [d.kind, d.status])).toEqual([["message", "uncertain"]]);
+						expect(child).toMatchObject({ status: "interrupted", result: expect.stringContaining("follow-up") });
+						expect(yield* messages).toBe(1);
 					}).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
 				);
 			}),

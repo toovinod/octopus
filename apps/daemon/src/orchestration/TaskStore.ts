@@ -9,6 +9,7 @@ import {
 } from "@repo/contracts/TaskRpcs";
 import {
 	agentSession,
+	sessionEvent,
 	task,
 	taskEvent,
 	taskRun,
@@ -17,7 +18,7 @@ import {
 	project,
 	workspace,
 } from "../database/schema.ts";
-import { getTableColumns, eq, inArray, isNotNull, and, desc, gt, lt, count, sql } from "drizzle-orm";
+import { getTableColumns, eq, inArray, isNotNull, notExists, and, or, desc, gt, lt, count, sql } from "drizzle-orm";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
@@ -303,6 +304,37 @@ export const makeTaskStore = Effect.gen(function* () {
 				)
 				.orderBy(taskEffect.createdAt, taskEffect.id),
 		);
+	// Wakes claimed or marked sent whose message the chat never stored. A send returns before the chat stores the
+	// message, so a daemon that died in between leaves one marked sent that nobody may have received.
+	const unrecorded = (taskId: string, attempt: number, sessionId: string) =>
+		database.query((db) =>
+			db
+				.select()
+				.from(taskEffect)
+				.where(
+					and(
+						eq(taskEffect.taskId, taskId),
+						eq(taskEffect.attempt, attempt),
+						inArray(taskEffect.kind, ["result", "message", "redirect"]),
+						or(
+							eq(taskEffect.status, "dispatching"),
+							and(eq(taskEffect.status, "sent"), isNotNull(taskEffect.generation)),
+						),
+						notExists(
+							db
+								.select({ id: sessionEvent.id })
+								.from(sessionEvent)
+								.where(
+									and(
+										eq(sessionEvent.sessionId, sessionId),
+										eq(sessionEvent.type, "user.message"),
+										sql`instr(json_extract(${sessionEvent.payload}, '$.text'), '(delivery ' || ${taskEffect.generation} || ')') > 0`,
+									),
+								),
+						),
+					),
+				),
+		);
 	// Transitions only rows still in an expected state, so a wake and a consuming read cannot both take one.
 	const mark = (ids: readonly string[], status: string, from?: readonly string[], generation?: string | null) =>
 		database
@@ -420,6 +452,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		respond,
 		id,
 		pendingFor,
+		unrecorded,
 		diagnostics,
 		queuedAt,
 		mark,
