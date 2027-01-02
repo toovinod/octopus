@@ -953,7 +953,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 								),
 								options: {
 									...options,
-									...(input.taskInvoke ? taskServer(input.taskInvoke) : {}),
+									...(input.taskInvoke ? taskServer(input.taskInvoke, context) : {}),
 									model,
 									// Always set, so a settings file can never pick bypassPermissions on its own.
 									permissionMode: permissionModes[mode],

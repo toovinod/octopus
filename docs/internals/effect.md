@@ -170,7 +170,11 @@ yield* Effect.logError("Could not restore the checkpoint", cause).pipe(
 - An error passed as a cause prints its fields, so an unsafe field in an error becomes an unsafe log.
 - Do not use `console`. stdout also carries a protocol line that the desktop shell reads.
 
-**Not built yet:** the daemon has no logger of its own, no level setting and no redaction. The desktop shell's log file is small and is deleted when it fills up. Do not tell users that older logs are available.
+The daemon writes logs to `daemon.log` through an allowed list of field names.
+A field that is not on the list is dropped and counted, and an error keeps only its type, a safe message and its place in our source.
+Put a value in an annotation with an allowed name, never in the message text, because the filter does not read the message.
+stdout still gets the full, unfiltered log, and the desktop shell stores that in its own file, so the rules above still matter.
+[Runtime ownership](runtime.md#logs-traces-and-metrics) explains the files and how to allow a new field.
 
 ## Traces
 
@@ -181,7 +185,10 @@ A trace shows which steps an operation took and how long each one was.
 - Add a field only if it helps explain a slow or failed run, such as `yield* Effect.annotateCurrentSpan({ workspaceId })`. The privacy rules for logs apply here too.
 - One span per user action or outside call is right. One per token or event is not, so use `fnUntraced` there.
 
-**Not built yet:** nothing saves or exports spans. Name them correctly now, but do not offer a trace as evidence. The agreed direction is a local file that is always on, with export only if the user turns it on.
+Finished spans are always saved to `daemon.trace.ndjson`, through the same filter as logs.
+A successful database span under 50 ms is left out, and so are span events and links.
+A span exported with `OCTOPUS_OTLP_URL` holds the same filtered data.
+See [Runtime ownership](runtime.md#logs-traces-and-metrics).
 
 ## Tests
 

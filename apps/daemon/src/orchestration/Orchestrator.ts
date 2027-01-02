@@ -27,6 +27,7 @@ import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
 import { snapshotRef } from "../checkpoints/workspaceCheckpoints.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
+import { recordTaskQueueWait } from "../observability/metrics.ts";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { SessionService } from "../sessions/SessionService.ts";
@@ -286,7 +287,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			redirecting.add(id);
 			yield* steer(id, sessionId).pipe(
 				Effect.flatMap((waiting) => (waiting ? Effect.sleep("1 second") : Effect.void)),
-				Effect.catchCause(Effect.logError),
+				Effect.catchCause((cause) => Effect.logError("Could not send kept redirects", cause)),
 				Effect.ensuring(Effect.sync(() => redirecting.delete(id)).pipe(Effect.andThen(notify))),
 				Effect.forkIn(scope),
 			);
@@ -421,7 +422,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								}),
 							);
 						}),
-					).pipe(Effect.catchCause(Effect.logError), Effect.forkIn(scope));
+					).pipe(
+						Effect.catchCause((cause) => Effect.logError("Could not record a delivered message", cause)),
+						Effect.forkIn(scope),
+					);
 					return;
 				}
 				if (coordinator(task) && (yield* owned(task)).some((row) => !terminal(row) && row.status !== "blocked")) {
@@ -471,6 +475,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			);
 		});
 		const launch = Effect.fn("Orchestrator.launch")(function* (task: Task, dependencies: readonly Task[]) {
+			yield* Effect.annotateCurrentSpan({ taskId: task.id, agent: task.agent, attempt: task.attempt });
 			const source = task.sourceTaskId ? yield* store.get(task.sourceTaskId) : undefined;
 			if (source && (!source.executionWorkspaceId || source.status !== "completed"))
 				return yield* rejectTask("Review source unavailable.");
@@ -618,6 +623,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								createdAt: yield* nowIso,
 							},
 						]);
+			if (claimed !== task) {
+				yield* store.queuedAt(task.id).pipe(
+					Effect.flatMap((since) => recordTaskQueueWait(task.agent, Date.parse(claimed.updatedAt) - since)),
+					// A missing measurement is no reason to stop the task.
+					Effect.ignore,
+				);
+			}
 			yield* launch(claimed, deps).pipe(
 				Effect.catchCause((cause) =>
 					Effect.gen(function* () {
@@ -868,6 +880,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			command?: { id: string; fingerprint: string; response?: string },
 		) {
 			const task = yield* store.get(id);
+			yield* Effect.annotateCurrentSpan({ taskId: id, action });
 			if (text.length > 64000) return yield* rejectTask("Message too long.");
 			if (["handoff", "message", "retry"].includes(action)) {
 				for (const workspaceId of new Set([task.workspaceId, task.executionWorkspaceId])) {
@@ -1668,7 +1681,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					}),
 				),
 			),
-			Effect.catchCause(Effect.logError),
+			Effect.catchCause((cause) => Effect.logError("Could not follow session changes", cause)),
 			Effect.andThen(Effect.sleep("1 second")),
 			Effect.forever,
 			Effect.forkScoped,

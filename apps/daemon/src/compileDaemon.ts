@@ -36,6 +36,8 @@ const compile = Effect.fn("compile")(function* (target: keyof typeof rustTargets
 				// a .env or bunfig.toml that happens to sit in its working directory.
 				"--no-compile-autoload-dotenv",
 				"--no-compile-autoload-bunfig",
+				// An error in the log names the source file and line.
+				"--sourcemap",
 				"src/main.ts",
 				"--outfile",
 				`dist/octopusd-${rustTargets[target]}`,

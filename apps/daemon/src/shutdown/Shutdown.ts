@@ -36,6 +36,7 @@ export class Shutdown extends Context.Service<
 			const { deadline } = yield* ShutdownSettings;
 			const { parentExited } = yield* DaemonConfig;
 			const requested = yield* Deferred.make<ShutdownReason>();
+			const services = yield* Effect.context();
 
 			const request = (reason: ShutdownReason) =>
 				Effect.gen(function* () {
@@ -53,7 +54,7 @@ export class Shutdown extends Context.Service<
 			// the deadline and the second signal that exits at once.
 			const onSignal = (signal: "SIGTERM" | "SIGINT") => () => {
 				if (Deferred.isDoneUnsafe(requested)) return forceExit(`${signal} during shutdown, exiting at once`);
-				Effect.runFork(request(signal));
+				Effect.runForkWith(services)(request(signal));
 			};
 			const onTerm = onSignal("SIGTERM");
 			const onInt = onSignal("SIGINT");

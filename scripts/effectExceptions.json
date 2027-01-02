@@ -87,8 +87,7 @@
 		"schemaSyncInEffect": 2
 	},
 	"apps/daemon/src/shutdown/Shutdown.ts": {
-		"globalTimersInEffect": 1,
-		"runEffectInsideEffect": 1
+		"globalTimersInEffect": 1
 	},
 	"apps/daemon/src/testing/dataDirectoryHolder.ts": {
 		"missingReturnYieldStar": 1

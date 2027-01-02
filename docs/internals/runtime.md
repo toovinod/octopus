@@ -39,6 +39,31 @@ Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps
 - Follow [Writing Effect code](effect.md) for functions, errors, logs, traces and the static checks.
 - Serialize conflicting writes at the owning service. Keep external I/O outside database transactions. Identify what can be retried after a crash and what needs reconciliation. [Tasks](tasks.md) has the concrete cases.
 
+## Logs, traces and metrics
+
+[Observability](../../apps/daemon/src/observability/Observability.ts) writes two files in `<dataDir>/logs`.
+The daemon creates that directory at startup, readable only by the user.
+
+| File                  | Content                                                | Kept             |
+| --------------------- | ------------------------------------------------------ | ---------------- |
+| `daemon.log`          | One JSON line per log entry                            | 5 files of 5 MB  |
+| `daemon.trace.ndjson` | One JSON line per finished span, and the metrics lines | 5 files of 10 MB |
+
+- A full file is renamed to `<name>.<time>.<writer>` and the oldest one is deleted. A restart continues the current file.
+- Lines wait in a bounded buffer. When it is full the newest are dropped, and a `dropped` line says how many.
+- Shutdown gives the last lines one second to reach the disk. A full disk or a blocked folder loses lines and never stops a turn or the start.
+- [Metrics](../../apps/daemon/src/observability/metrics.ts) are turn duration by agent and outcome, whose count is the number of turns, and the queue wait of tasks by agent. A summary is written every five minutes and at shutdown if something changed.
+- Setting `OCTOPUS_OTLP_URL` also sends the same filtered data to `/v1/logs`, `/v1/traces` and `/v1/metrics` under that URL. Without it no network code runs.
+
+Everything passes [safeFields](../../apps/daemon/src/observability/safeFields.ts) before the files and the exporter.
+Only field names on its list stay, and only as a number, a boolean or a short word without spaces or slashes.
+Paths, branch names, URLs, commands, output and provider text are never allowed, because they name the user's work.
+An error is written as its type, a message built from allowed fields and the file and line in our source.
+
+To add a field, check every place that sets that name, confirm the value can never hold user or provider text, and add the name to `allowedFields`.
+Prefer an ID or a code over a name.
+The privacy test in [DaemonServer.test.ts](../../apps/daemon/src/server/DaemonServer.test.ts) runs a turn with marker texts and must stay green.
+
 ## Persistence
 
 Follow [migration instructions](../../CONTRIBUTING.md). The packaged daemon embeds SQL through [embeddedMigrations](../../apps/daemon/src/database/embeddedMigrations.ts). Its [consistency check](../../apps/daemon/src/database/embeddedMigrations.test.ts) compares migration metadata with the folder. It cannot prove an old task still decodes. Open a populated disposable prior schema, migrate, reopen and inspect history, attachments, task attempts and receipts. Verify a new database separately.

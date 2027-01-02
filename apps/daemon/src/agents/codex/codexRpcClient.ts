@@ -130,7 +130,7 @@ export const makeCodexRpcClient = Effect.fn("makeCodexRpcClient")(function* (com
 			}
 			if (message.id === null) {
 				return yield* Effect.logWarning("Codex reported an error for no request").pipe(
-					Effect.annotateLogs({ error: "error" in message ? message.error.message : "" }),
+					Effect.annotateLogs({ code: "error" in message ? message.error.code : null }),
 				);
 			}
 			const deferred = pending.get(message.id);

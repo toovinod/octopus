@@ -1,7 +1,7 @@
 import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
+import { DateTime, Deferred, Effect, Fiber, FileSystem, Metric, Schedule, Schema } from "effect";
 import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
-import { DateTime, Deferred, Effect, Fiber, FileSystem, Schedule, Schema } from "effect";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
@@ -115,6 +115,16 @@ test(
 					};
 					expect(yield* Effect.isFailure(tasks.control(original.id, "handoff", JSON.stringify(target)))).toBe(true);
 					const body = JSON.stringify({ ...target, instructions: "Check the README" });
+					const queueWaits = Metric.snapshot.pipe(
+						Effect.map(
+							(metrics) =>
+								metrics.filter(
+									({ id, attributes }) => id === "octopus.task.queue_wait" && attributes?.agent === "codex",
+								)[0],
+						),
+						Effect.map((metric) => (metric?.type === "Histogram" ? metric.state.count : 0)),
+					);
+					const waitsBefore = yield* queueWaits;
 					const id = yield* tasks.control(original.id, "handoff", body, "copy");
 					expect(yield* tasks.control(original.id, "handoff", body, "copy")).toBe(id);
 					const row = yield* store
@@ -123,6 +133,7 @@ test(
 							Effect.repeat({ schedule: Schedule.spaced("30 millis"), until: (r) => !!r.executionWorkspaceId }),
 							Effect.timeout("5 seconds"),
 						);
+					expect(yield* queueWaits).toBe(waitsBefore + 1);
 					expect(row.executionWorkspaceId).not.toBe(workspace.id);
 					expect(row.role).toBe("review");
 					expect(row.agent).toBe("codex");
