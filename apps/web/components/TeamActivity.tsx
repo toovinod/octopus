@@ -146,7 +146,6 @@ function LiveProgress({ sessionId, prompt }: { sessionId: string; prompt: string
 
 export function TeamActivity() {
 	const { origin, feed, failure, connected, refresh } = useTeam();
-	const sessions = useAppState((s) => s.sessions);
 	const [open, setOpen] = useState(true);
 	if (!origin) return null;
 	if (failure)
@@ -229,7 +228,7 @@ export function TeamActivity() {
 								}
 							>
 								{task.status === "awaitingApproval" ? "Needs approval" : task.status}
-								{task.status === "paused" && <ResetNote session={sessions[task.sessionId ?? ""]} />}
+								{task.status === "paused" && <ResetNote sessionId={task.sessionId} />}
 							</span>
 						</button>
 					))}

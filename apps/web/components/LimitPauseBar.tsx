@@ -1,5 +1,5 @@
 import { agentNames, pauseView, resetTime, shownPause } from "../lib/limitPause.ts";
-import { continueSession, setContinueAtReset } from "../lib/store.ts";
+import { continueSession, setContinueAtReset, useAppState } from "../lib/store.ts";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import { Button } from "@repo/ui/components/button";
 import { useNow } from "../lib/useNow.ts";
@@ -87,7 +87,9 @@ function Bar({
 }
 
 // " · resets 3:40 PM" for a paused chat in a list, while its reset is still ahead.
-export function ResetNote({ session }: { readonly session: AgentSession | undefined }) {
+// It follows one chat, so the list around it does not render again for every other chat.
+export function ResetNote({ sessionId }: { readonly sessionId: string | null }) {
+	const session = useAppState((s) => s.sessions[sessionId ?? ""]);
 	const now = useNow();
 	const pause = shownPause(session);
 	const view = pause && pauseView(pause, now);

@@ -17,6 +17,7 @@ import { providers, taskProvider } from "../lib/providers.ts";
 import { AgentKind, type AgentSession } from "@repo/contracts/AgentSession";
 import { LimitPauseBar, LimitWait, ResetNote } from "./LimitPauseBar.tsx";
 import { useNow } from "../lib/useNow.ts";
+import { shownPause } from "../lib/limitPause.ts";
 import { openTaskSession, toast, useAppState } from "../lib/store.ts";
 import { useTeam } from "./TeamActivity.tsx";
 import { taskGraph } from "../lib/taskGraph.ts";
@@ -91,8 +92,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 	const approvals = tasks.filter((t) => t.status === "awaitingApproval");
 	const current = tasks.find((t) => t.id === selected);
 	// The chat owns the pause and the silence, and the store follows it.
-	const sessions = useAppState((s) => s.sessions);
-	const currentSession = sessions[current?.sessionId ?? ""];
+	const currentSession = useAppState((s) => s.sessions[current?.sessionId ?? ""]);
 	const [integration, setIntegration] = useState<{ id: string; value: TaskIntegration } | null>(null);
 	const integrable = visible && connected && current && canIntegrate(current) ? current.id : null;
 	const finishedReviews = tasks.filter((t) => t.role === "review" && t.status === "completed").length;
@@ -269,7 +269,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 										<div className="mt-1 text-muted-foreground">
 											{task.team ? "Lead" : (task.role ?? "Task")} · {task.agent} · {task.model} ·{" "}
 											{task.isolated ? "Isolated" : "Shared"}
-											{task.status === "paused" && <ResetNote session={sessions[task.sessionId ?? ""]} />}
+											{task.status === "paused" && <ResetNote sessionId={task.sessionId} />}
 										</div>
 										<WaitingLine task={task} tasks={tasks} />
 										{task.parentId && <div className="mt-1 flex gap-1">Parent {link(task.parentId)}</div>}
@@ -329,7 +329,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 												: "Open workspace"}
 									</button>
 								)}
-								{current.result && current.status !== "paused" && (
+								{current.result && !(current.status === "paused" && shownPause(currentSession)) && (
 									<details open>
 										<summary className="cursor-pointer font-medium">Result</summary>
 										<pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2">

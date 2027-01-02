@@ -325,6 +325,9 @@ const sameSession = (a: AgentSession, b: AgentSession) =>
 	a.workspaceId === b.workspaceId &&
 	a.agent === b.agent &&
 	a.quiet?.since === b.quiet?.since &&
+	a.limitPause?.since === b.limitPause?.since &&
+	a.limitPause?.state === b.limitPause?.state &&
+	a.limitPause?.continueAtReset === b.limitPause?.continueAtReset &&
 	a.createdAt === b.createdAt;
 
 const watchSessions = () => {
