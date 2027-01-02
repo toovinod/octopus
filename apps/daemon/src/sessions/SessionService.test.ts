@@ -1736,6 +1736,75 @@ describe("SessionService", () => {
 		);
 	});
 
+	test("says once that a working agent went quiet, never while it waits on the user, and clears it on the next event", async () => {
+		const tool = { kind: "command", command: "make", cwd: null } as const;
+		const approval = commandWithApproval.turns.flat().find((event) => event.type === "approval.requested");
+		if (approval === undefined) throw new Error("The recording asks for no approval.");
+		await runInTempDir((tempDir) =>
+			Effect.gen(function* () {
+				const finish = yield* Deferred.make<void>();
+				const codex = makeReplayAdapter(
+					{
+						...commandWithApproval,
+						turns: [
+							[
+								{ type: "tool.started", itemId: "build", tool },
+								{ type: "tool.completed", itemId: "build", tool, status: "completed", output: null },
+								approval,
+								{ type: "turn.completed", turnId: "t1", result: { status: "completed" } },
+							],
+						],
+					},
+					{
+						beforeEvent: (event) =>
+							event.type === "tool.completed"
+								? Deferred.await(finish)
+								: event.type === "turn.completed"
+									? Effect.never
+									: Effect.void,
+						steerTurn: () => Effect.succeed(true),
+					},
+				);
+				yield* withServices(
+					join(tempDir, "data"),
+					testAgentServices({ claude: makeReplayAdapter({ ...commandWithApproval, kind: "claude" }), codex }),
+				)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const { id, workspaceId } = yield* addSession(tempDir);
+						// What a client that starts watching now is told first.
+						const shown = Effect.map(Stream.runHead(sessions.watch), (first) => Option.getOrUndefined(first));
+						yield* sessions.sendMessage(id, "build it", [], false);
+						yield* TestClock.withLive(waitForStored(id, 3));
+						const before = yield* shown;
+						const since = DateTime.formatIso(yield* DateTime.now);
+						const changes: Array<unknown> = [];
+						yield* sessions.watch.pipe(
+							Stream.runForEach((session) => Effect.sync(() => changes.push(session.quiet))),
+							Effect.forkScoped,
+						);
+
+						yield* TestClock.adjust("9 minutes");
+						expect((yield* shown)?.quiet).toBeUndefined();
+						yield* TestClock.adjust("5 minutes");
+						// The same row as before, so nothing was stored.
+						expect(yield* shown).toMatchObject({ updatedAt: before?.updatedAt, quiet: { since, command: true } });
+						yield* Deferred.succeed(finish, undefined);
+						yield* TestClock.withLive(waitForStatus(id, "awaitingApproval"));
+						expect(changes.filter((quiet) => quiet !== undefined)).toEqual([{ since, command: true }]);
+
+						yield* TestClock.adjust("30 minutes");
+						expect((yield* shown)?.quiet).toBeUndefined();
+						yield* sessions.respondToApproval(id, "0", "allowOnce");
+						yield* TestClock.withLive(waitForStatus(id, "running"));
+						yield* TestClock.adjust("11 minutes");
+						expect((yield* sessions.list(workspaceId))[0]?.quiet).toMatchObject({ command: false });
+					}).pipe(Effect.scoped),
+				);
+			}).pipe(Effect.provide(TestClock.layer())),
+		);
+	});
+
 	test("archiving stops agents in parallel and leaves other workspaces responsive", async () => {
 		await runInTempDir((tempDir) =>
 			Effect.gen(function* () {

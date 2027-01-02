@@ -69,7 +69,11 @@ const definitions = [
 			sourceTaskId: Schema.optionalKey(taskId),
 		}),
 	],
-	["task_status", "Check one task or all tasks.", Schema.Struct({ taskId: Schema.optionalKey(taskId) })],
+	[
+		"task_status",
+		"Check one task or all tasks. silentMinutes means a working task has sent nothing for that long, and runningCommand whether it still runs a command.",
+		Schema.Struct({ taskId: Schema.optionalKey(taskId) }),
+	],
 	[
 		"task_wait",
 		"Wait until a task finishes, pauses, needs input or times out.",

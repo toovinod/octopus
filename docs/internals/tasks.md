@@ -66,7 +66,18 @@ The chat owns `limitPause`. Reconciliation reads it before deciding whether a fa
 - `task_list`, `task_status` and `task_wait` report `resetsAt`, `continueAtReset` and `uncertain` for a paused child. The wait returns immediately. Message stays pending until the chat continues and becomes idle. Redirect needs a working turn. Cancel and handoff clear the pause.
 - For queued work the scheduler checks the provider instance and credential generation. A rejected window with a future reset sets `limitResetsAt` and gives `waitingFor` the kind `limit`. The scheduler wakes on changes or the earliest reset, and looks again every minute while a task waits for one. [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) saves windows that refuse work, so the wait survives a restart.
 
+The task panel and the lists read the pause from the task's chat in the client store, which `watchSessions` keeps current. It is never copied onto the task.
+
 Replay covers task recovery and manual continuation. A live provider reset remains unverified.
+
+### When a helper goes silent
+
+After 10 minutes without anything from the agent during a running turn, its session carries `quiet: { since, command }`.
+`command` says that a command is still running. Waiting for an approval, an answer or a plan decision never counts.
+
+- The 30 second sweep in [SessionService](../../apps/daemon/src/sessions/SessionService.ts) sets it, and the next recorded event clears it. Output that Octopus does not record, such as a subagent's, clears it at the next sweep.
+- Each change is published once and nothing is stored. A new `watchSessions` subscriber gets it with the snapshot.
+- `task_list`, `task_status` and `task_wait` report `silentMinutes` and `runningCommand`. Nothing is stopped, because silence does not prove that the agent is stuck.
 
 ### What a review covers
 

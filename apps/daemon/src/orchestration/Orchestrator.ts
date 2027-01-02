@@ -1520,16 +1520,26 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									: {};
 							};
 							const summary = Effect.fnUntraced(function* (t: Task) {
-								const pause =
-									t.status === "paused" && t.sessionId && t.executionWorkspaceId
-										? (yield* sessions.findSession(t.executionWorkspaceId, t.sessionId))?.limitPause
-										: null;
+								const session =
+									(t.status === "paused" || t.status === "running") && t.sessionId && t.executionWorkspaceId
+										? yield* sessions.findSession(t.executionWorkspaceId, t.sessionId)
+										: undefined;
+								const pause = t.status === "paused" ? session?.limitPause : null;
+								const quiet = t.status === "running" ? session?.quiet : undefined;
 								return {
 									...(pause
 										? {
 												resetsAt: pause.resetsAt,
 												continueAtReset: pause.continueAtReset,
 												uncertain: pause.state === "uncertain",
+											}
+										: {}),
+									...(quiet
+										? {
+												silentMinutes: Math.floor(
+													((yield* Clock.currentTimeMillis) - Date.parse(quiet.since)) / 60_000,
+												),
+												runningCommand: quiet.command,
 											}
 										: {}),
 									...reason(t),

@@ -1,5 +1,6 @@
 "use client";
 import { ordinaryWorkspace, threadTitle } from "../lib/threadNavigation.ts";
+import { shownPause } from "../lib/limitPause.ts";
 import { StatusDot } from "./StatusDot.tsx";
 import { Archive, CheckSquare, Clock3, Folders, Pin, PinOff, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -99,7 +100,7 @@ export function ThreadShelf({
 								</span>
 							)}
 						</span>
-						<StatusDot status={session.status} attention={attention[id]} />
+						<StatusDot status={session.status} attention={attention[id]} paused={shownPause(session) !== null} />
 					</button>
 					{!selection && !archived && (
 						<button

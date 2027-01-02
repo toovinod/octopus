@@ -7,22 +7,27 @@ import { cn } from "@repo/ui/lib/utils";
 export const StatusDot = ({
 	status,
 	attention,
+	paused = false,
 	className,
 }: {
 	readonly status: AgentSessionStatus | null;
 	readonly attention?: Attention | undefined;
+	// A usage limit ended the last turn, which can go on later, so it is not a failure.
+	readonly paused?: boolean;
 	readonly className?: string;
 }) => {
 	const shown =
 		status === "awaitingApproval" || attention === "approval"
 			? { tone: "bg-attention", label: "Needs approval" }
-			: status === "failed" || attention === "failed"
-				? { tone: "bg-destructive", label: "Failed" }
-				: status === "running"
-					? { tone: "bg-running animate-pulse", label: "Working" }
-					: attention === "done"
-						? { tone: "bg-success", label: "Finished" }
-						: null;
+			: paused
+				? { tone: "bg-attention", label: "Paused" }
+				: status === "failed" || attention === "failed"
+					? { tone: "bg-destructive", label: "Failed" }
+					: status === "running"
+						? { tone: "bg-running animate-pulse", label: "Working" }
+						: attention === "done"
+							? { tone: "bg-success", label: "Finished" }
+							: null;
 	// Named for screen readers, since the colour alone says nothing to them.
 	return shown === null ? (
 		<span aria-hidden className={cn("size-1.5 shrink-0 rounded-full bg-transparent", className)} />

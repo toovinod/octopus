@@ -39,6 +39,7 @@ import {
 import {
 	type Cause,
 	Clock,
+	DateTime,
 	Context,
 	Deferred,
 	Duration,
@@ -104,6 +105,7 @@ import { LocalDatabase, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../dat
 import { CheckpointNotFoundError, WorkspaceAgentsBusyError } from "@repo/contracts/Checkpoint";
 import { WorkspaceArchivedError, WorkspaceNotFoundError } from "@repo/contracts/Workspace";
 import { makeInstanceRegistry, profileId } from "../agents/InstanceRegistry.ts";
+import type { LimitPause, QuietAgent } from "@repo/contracts/AgentSession";
 import { providerMaintenance } from "../agents/ProviderMaintenance.ts";
 import type { RegistryView } from "@repo/contracts/ProviderRegistry";
 import { ClaudeAdapter } from "../agents/claude/ClaudeAdapter.ts";
@@ -111,7 +113,6 @@ import { CodexAdapter } from "../agents/codex/CodexAdapter.ts";
 import { CredentialStore } from "../agents/CredentialStore.ts";
 import { ProjectService } from "../projects/ProjectService.ts";
 import { WorkspaceLock } from "../workspaces/WorkspaceLock.ts";
-import type { LimitPause } from "@repo/contracts/AgentSession";
 import { credentialSlot } from "../agents/CredentialStore.ts";
 import { AgentProbeSettings } from "./AgentProbeSettings.ts";
 import { unsentNotice } from "../agents/makeAgentSession.ts";
@@ -136,6 +137,7 @@ const SUBSCRIBER_MAX_BYTES = 1_000_000;
 const STOP_GRACE = "5 seconds";
 const IDLE_TIMEOUT = Duration.toNanosUnsafe("5 minutes");
 const IDLE_SWEEP_INTERVAL = "30 seconds";
+const QUIET_AFTER = Duration.toMillis("10 minutes");
 
 const CONTINUE_MESSAGE =
 	"The usage limit has reset. First check what is already done, then carry on with the work from where it stopped.";
@@ -197,6 +199,10 @@ interface Runtime {
 	// The text each reply and thinking item streamed so far, until it completes. Deltas are never stored, so
 	// a subscriber that joins mid-reply gets this first.
 	readonly streamed: Map<string, Streamed>;
+	// Commands the agent started and has not reported as done.
+	readonly commands: Set<string>;
+	// Set while a running turn has been silent for a while.
+	quiet: QuietAgent | undefined;
 	// The status when no turn or approval is pending.
 	resting: RestingStatus;
 	status: AgentSessionStatus;
@@ -413,8 +419,15 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			row.providerInstanceId ?? profileId(row.agent, row.authMode);
 		// The key UsageLimits keeps its windows under.
 		const accountOf = (row: SessionRow) => `${instanceOf(row)}@${row.providerAuthEpoch ?? 0}`;
-		const toSession = (row: SessionRow) =>
-			new AgentSession({ ...row, providerInstanceId: instanceOf(row), mode: row.mode ?? defaultMode(row.agent) });
+		const toSession = (row: SessionRow) => {
+			const quiet = runtimes.get(row.id)?.quiet;
+			return new AgentSession({
+				...row,
+				providerInstanceId: instanceOf(row),
+				mode: row.mode ?? defaultMode(row.agent),
+				...(quiet ? { quiet } : {}),
+			});
+		};
 
 		const getRow = Effect.fn("SessionService.getRow")(function* (sessionId: string) {
 			const [row] = yield* database.query((db) => db.select().from(agentSession).where(eq(agentSession.id, sessionId)));
@@ -438,6 +451,16 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			yield* PubSub.publish(sessionChanges, session);
 			return session;
 		});
+
+		// Tells watchers once that an agent went quiet or is active again. Nothing is stored.
+		const setQuiet = Effect.fnUntraced(
+			function* (runtime: Runtime, quiet: QuietAgent | undefined) {
+				if ((runtime.quiet === undefined) === (quiet === undefined)) return;
+				runtime.quiet = quiet;
+				yield* PubSub.publish(sessionChanges, toSession(yield* getRow(runtime.sessionId)));
+			},
+			Effect.catch((cause) => Effect.logWarning("Could not tell watchers whether an agent is quiet", cause)),
+		);
 
 		const refreshStatus = (runtime: Runtime) => {
 			const status = statusOf(runtime);
@@ -631,6 +654,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 
 		// Stored events are written before they are published, so a subscriber never misses one.
 		const record = Effect.fnUntraced(function* (runtime: Runtime, event: AgentEvent) {
+			if (event.type === "tool.started" && event.tool.kind === "command") runtime.commands.add(event.itemId);
+			if (event.type === "tool.completed") runtime.commands.delete(event.itemId);
+			if (event.type === "turn.completed") runtime.commands.clear();
+			yield* setQuiet(runtime, undefined);
 			if (event.type === "rateLimit.updated") {
 				yield* limits.record(runtime.instanceKey, event);
 			}
@@ -694,6 +721,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.result,
 				);
 				runtime.ending = true;
+				yield* setQuiet(runtime, undefined);
 				yield* Scope.close(runtime.scope, Exit.void);
 				// Nothing can answer what the process left open, so history closes it instead of offering it forever.
 				for (const cancellation of [...runtime.approvals.values()]) yield* record(runtime, cancellation);
@@ -774,6 +802,26 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const cutoff = clock.currentTimeNanosUnsafe() - IDLE_TIMEOUT;
 			return stopRuntimes((runtime) => !isBusy(runtime.status) && runtime.idleSince <= cutoff);
 		});
+
+		// Finds agents that went quiet, and those that are active again without an event to record, such as a subagent's
+		// output.
+		const noticeQuietRuntimes = Effect.suspend(() =>
+			Effect.forEach(
+				[...runtimes.values()].filter((runtime) => !runtime.ending),
+				Effect.fnUntraced(function* (runtime) {
+					const last = yield* runtime.handle.lastActivity;
+					const now = yield* Clock.currentTimeMillis;
+					const quiet = runtime.status === "running" && Option.isSome(last) && now - last.value >= QUIET_AFTER;
+					yield* setQuiet(
+						runtime,
+						quiet
+							? { since: DateTime.formatIso(DateTime.makeUnsafe(last.value)), command: runtime.commands.size > 0 }
+							: undefined,
+					);
+				}),
+				{ discard: true },
+			),
+		);
 
 		const readSetting = Effect.fnUntraced(function* (key: string) {
 			const [stored] = yield* database.query((db) => db.select().from(setting).where(eq(setting.key, key)));
@@ -1127,6 +1175,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					unsent: [],
 					approvals: new Map(),
 					streamed: new Map(),
+					commands: new Set(),
+					quiet: undefined,
 					resting: isBusy(row.status) ? "idle" : row.status,
 					status: row.status,
 				};
@@ -1989,6 +2039,8 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				const changed = yield* Queue.sliding<void>(1);
 				yield* PubSub.take(subscription).pipe(
 					Effect.flatMap((session) => {
+						// A quiet change publishes the row as it read it, which a stored change can overtake.
+						if (session.updatedAt < (latest.get(session.id)?.updatedAt ?? "")) return Effect.void;
 						latest.delete(session.id);
 						latest.set(session.id, session);
 						return Queue.offer(changed, undefined);
@@ -2197,7 +2249,11 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 
 		// Stop the idle sweep first, then release every remaining runtime while consumers can still save events.
 		yield* Effect.addFinalizer(() => stopRuntimes(() => true));
-		yield* stopExpiredRuntimes.pipe(Effect.repeat(Schedule.spaced(IDLE_SWEEP_INTERVAL)), Effect.forkScoped);
+		yield* stopExpiredRuntimes.pipe(
+			Effect.andThen(noticeQuietRuntimes),
+			Effect.repeat(Schedule.spaced(IDLE_SWEEP_INTERVAL)),
+			Effect.forkScoped,
+		);
 
 		const continueByItself = Effect.fn("SessionService.continueByItself")(
 			function* (row: SessionRow) {
