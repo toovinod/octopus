@@ -647,8 +647,11 @@ const SignOut = ({ agent }: { readonly agent: AgentInfo }) => {
 								(running === 1
 									? "1 chat is working and will be stopped. "
 									: `${running} chats are working and will be stopped. `)}
-							{!agent.providerInstanceId && `This also signs you out of ${name} in your terminal. `}
-							Your chats stay.
+							{!agent.providerInstanceId &&
+								(agent.kind === "claude"
+									? "This also signs you out of Claude Code in your terminal and removes its saved MCP logins and plugin secrets. "
+									: `This also signs you out of ${name} in your terminal. `)}
+							You can still read your chats, but not continue them.
 						</DialogDescription>
 					</DialogHeader>
 					<DialogFooter>
