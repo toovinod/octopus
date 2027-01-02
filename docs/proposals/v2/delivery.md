@@ -122,6 +122,12 @@ Still open: questions between agents, resume, deadlines, grants and the full com
 
 ### M08 — Quota, explicit switching and stall recovery
 
+**Limits and silent agents slice local.** See the [design](../../superpowers/specs/2027-01-02-m08-limits-and-stuck-agents-design.md).
+A task or chat that reaches a plan limit pauses, keeps its work and continues by hand or by itself after the reset, and an agent that has been silent for 10 minutes says so.
+Replayed agents and real SQLite cover the pause, a restart, a late reset and two attempts to continue at once.
+A real provider limit and its reset are unverified.
+Still open: switching an ordinary chat to another provider, automatic routes, retries after other failures and loop detection.
+
 - [ ] After M07 extend agents/makeAgentSession.ts, processes/ProcessRegistry.ts and both provider adapters. Add FailureClassifier, RecoveryPolicy and Watchdog. Store cooldown buckets, failure evidence, retry generations, visited routes, minimal transfer manifests and owned process identity.
 - RPC adds pause/recovery policy, inspect, manual retry, cancel recovery and resolution. Client distinguishes failed quota runs, legitimate waits and a required switch decision. Recover after crashes without crossing pins, repeating uncertain work or killing a reused PID.
 - Store global and thread preferences, one-shot intent, snooze, reset and target generation. Route explicit composer switches through recovery.control. Require V07/V08 switch races before enabling recovery.
