@@ -678,6 +678,8 @@ const isMissingThread = (error: AgentError) =>
 export interface CodexAgentAdapter extends AgentAdapter {
 	// Returns the URL to open. Codex stores the tokens itself when the user finishes.
 	readonly startLogin: Effect.Effect<string, AgentError>;
+	// Drops the account's waiting sign-in and has Codex forget its login.
+	readonly signOut: Effect.Effect<void, AgentError>;
 	// How each sign-in ended, so the daemon can refresh the account and its models without being asked.
 	readonly loginResults: Stream.Stream<LoginCompleted & { instanceId?: string }>;
 }
@@ -698,6 +700,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 			const provide = Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner);
 			// Holds the sign-in waiting for the browser. A new sign-in replaces it and stops its app-server.
 			const pendingLogin = yield* FiberHandle.make();
+			let pendingProfile: string | undefined;
 			const loginResults = yield* PubSub.unbounded<LoginCompleted & { instanceId?: string }>();
 			yield* Effect.addFinalizer(() => PubSub.shutdown(loginResults));
 
@@ -803,6 +806,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					Effect.onError(() => Scope.close(scope, Exit.void)),
 				);
 				// The app-server must outlive this call, or the browser sign-in has nothing to return to.
+				pendingProfile = profile?.id;
 				yield* login.client.incoming.pipe(
 					Stream.filter((message) => message._tag === "notification" && message.method === "account/login/completed"),
 					Stream.take(1),
@@ -832,6 +836,24 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 				);
 				return login.authUrl;
 			}).pipe(provide, Effect.withSpan("CodexAdapter.startLogin"));
+
+			const signOut = Effect.gen(function* () {
+				const profile = yield* LoginProfile;
+				// Stops its app-server first, which could otherwise still save the login.
+				if (pendingProfile === profile?.id) yield* FiberHandle.clear(pendingLogin);
+				const client = yield* connect(undefined, profile?.dir);
+				const { account } = yield* client
+					.request("account/read", { refreshToken: false } satisfies GetAccountParams)
+					.pipe(Effect.flatMap(decodeCodex(AccountResponse)));
+				// An API key the user gave Codex is not the ChatGPT sign-in, and account/logout would delete it.
+				if (account?.type === "apiKey") return;
+				yield* client.request("account/logout", undefined).pipe(
+					// Codex's own text about the account stays out of the logs.
+					Effect.catchTag("AgentProtocolError", () =>
+						Effect.fail(new AgentProcessError({ message: "Codex could not sign out.", cause: null })),
+					),
+				);
+			}).pipe(Effect.scoped, provide, Effect.withSpan("CodexAdapter.signOut"));
 
 			const startSession = Effect.fn("CodexAdapter.startSession")(function* (input: StartSessionInput) {
 				const { executable } = yield* CodexAdapterConfig;
@@ -1037,6 +1059,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 				checkAuth,
 				listModels,
 				startLogin,
+				signOut,
 				loginResults: Stream.fromPubSub(loginResults),
 				startSession,
 			});

@@ -20,13 +20,15 @@ export const testAgentServices = (
 ) =>
 	Layer.mergeAll(
 		Layer.succeed(ClaudeAdapter, {
-			startLogin: Effect.succeed(TEST_CLAUDE_LOGIN_URL),
+			startLogin: () => Effect.succeed(TEST_CLAUDE_LOGIN_URL),
 			submitLoginCode: () => Effect.void,
+			signOut: Effect.void,
 			loginResults: Stream.empty,
 			...adapters.claude,
 		}),
 		Layer.succeed(CodexAdapter, {
 			startLogin: Effect.succeed(TEST_LOGIN_URL),
+			signOut: Effect.void,
 			loginResults: Stream.empty,
 			...adapters.codex,
 		}),

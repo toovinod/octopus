@@ -7,6 +7,7 @@ import type { ProjectService } from "../projects/ProjectService.ts";
 import type { SessionService } from "../sessions/SessionService.ts";
 import type { LocalDatabase } from "../database/LocalDatabase.ts";
 import { testProcessRegistry } from "./testProcessRegistry.ts";
+import type { UsageLimits } from "../sessions/UsageLimits.ts";
 import { DaemonServices } from "../server/DaemonServices.ts";
 import { testAgentServices } from "./testAgentServices.ts";
 import type { FileService } from "../files/FileService.ts";
@@ -21,6 +22,7 @@ export type Services =
 	| ProjectService
 	| WorkspaceService
 	| SessionService
+	| UsageLimits
 	| CredentialStore
 	| TerminalService
 	| GitService
