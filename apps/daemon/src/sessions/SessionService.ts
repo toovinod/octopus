@@ -1221,6 +1221,35 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 			return profile;
 		});
+		// A new sign-in or key takes over the account's chats: the next message moves its chat to it. The CLI keeps a
+		// conversation in the account's folder, so the agent goes on where it was. Callers hold the chat's process lock.
+		const moveToCurrentSignIn = Effect.fnUntraced(function* (row: SessionRow) {
+			const { authEpoch } = yield* checkProfile(
+				row.workspaceId,
+				row.agent,
+				row.authMode,
+				row.providerInstanceId ?? undefined,
+			);
+			if (row.providerAuthEpoch === null || row.providerAuthEpoch === authEpoch) return row;
+			const runtime = runtimes.get(row.id);
+			if (runtime !== undefined) {
+				if (isBusy(runtime.status) || runtime.outstanding > 0)
+					return yield* new AgentUnavailableError({
+						agent: row.agent,
+						availability: {
+							status: "unknown",
+							message: "The sign-in changed while this chat works. Wait for it to finish or stop it, then send again.",
+						},
+					});
+				// It still runs on the old sign-in.
+				yield* stopRuntime(runtime);
+			}
+			yield* updateSession(row.id, { providerAuthEpoch: authEpoch });
+			yield* Effect.logInfo("Moved a chat to the account's current sign-in").pipe(
+				Effect.annotateLogs({ sessionId: row.id, agent: row.agent }),
+			);
+			return yield* getRow(row.id);
+		});
 		const validateSelection = Effect.fnUntraced(function* (
 			row: Pick<SessionRow, "agent" | "model" | "effort" | "providerInstanceId" | "authMode">,
 			runtimeAuth?: AgentAuth,
@@ -1258,7 +1287,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 		});
 
-		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
+		const startRuntime = Effect.fnUntraced(function* (found: SessionRow) {
+			let row = found;
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
 			if (target.status === "archived") {
@@ -1288,14 +1318,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 							),
 						))
 				) {
+					// Someone signed in to another account outside Octopus.
 					forgetModels(row.agent);
-					return yield* new AgentUnavailableError({
-						agent: row.agent,
-						availability: {
-							status: "unknown",
-							message: "Provider account changed. Check Settings and start a new conversation.",
-						},
-					});
+					row = yield* moveToCurrentSignIn(row);
 				}
 				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}
@@ -1381,7 +1406,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				// Its last events and status must be saved before the replacement reads them.
 				yield* Deferred.await(existing.done);
 			}
-			const row = yield* getRow(sessionId);
+			const row = yield* moveToCurrentSignIn(yield* getRow(sessionId));
 			if (maintenance.updating.has(row.agent))
 				return yield* new AgentUnavailableError({
 					agent: row.agent,
@@ -1459,8 +1484,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			images: ReadonlyArray<ImageData>,
 			steer: boolean,
 		) {
-			const boundRow = yield* getRow(sessionId);
-			yield* verifyBinding(boundRow);
+			yield* verifyBinding(yield* moveToCurrentSignIn(yield* getRow(sessionId)));
 			if (images.length > 0) yield* checkImagesSupported(sessionId);
 			const current = yield* ensureRuntime(sessionId);
 			const message = {
@@ -1471,6 +1495,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			// The process may have ended while the message was prepared. Its runtime is gone then, and the
 			// message goes to a new one.
 			const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
+			// Starting the agent can have moved the chat to another sign-in.
+			const boundRow = yield* getRow(sessionId);
 			// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
 			const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
 			// A queued message dropped before its turn is never stored, so nothing will ask for its images.

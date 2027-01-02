@@ -892,6 +892,29 @@ test.each([
 );
 
 test(
+	"a stopped helper retries on its account after a new sign-in",
+	() =>
+		runInTempDir((dir) =>
+			delegationHarness(dir, ({ invoke }) =>
+				Effect.gen(function* () {
+					const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+					const id = yield* delegate(invoke, "helper");
+					yield* until(store.get(id), (t) => t.status === "awaitingApproval");
+					yield* callTask(invoke, "task_cancel", { taskId: id });
+					yield* (yield* SessionService).registry.rotate("codex", "subscription");
+					expect((yield* callTask(invoke, "task_retry", { taskId: id, requestId: "again" })).success).toBe(true);
+					const retried = yield* until(
+						store.get(id),
+						(t) => t.attempt > 1 && ["awaitingApproval", "failed"].includes(t.status),
+					);
+					expect(retried).toMatchObject({ status: "awaitingApproval", providerAuthEpoch: 1 });
+				}),
+			),
+		),
+	30000,
+);
+
+test(
 	"restart with an unconfirmed follow-up lists it and does not report the worker's earlier answer",
 	() =>
 		runInTempDir((dir) =>

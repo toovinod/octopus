@@ -984,6 +984,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					if (task.executionWorkspaceId && maintenance.has(task.executionWorkspaceId))
 						return yield* rejectTask("busy", "Workspace operation in progress.");
 					const response = command?.response ?? "Queued.";
+					// The account may have been signed in again since, and a retry means to use it as it is now.
+					const { instances } = yield* sessions.registry.list({ version: 2, projectId: null });
+					const epoch = instances.find((p) => p.id === task.providerInstanceId)?.authEpoch;
 					yield* stopSession(task);
 					yield* store.save(
 						task,
@@ -993,6 +996,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							result: "",
 							cancelledBySessionId: null,
 							failedDependencyId: null,
+							...(task.providerAuthEpoch === undefined || epoch === undefined ? {} : { providerAuthEpoch: epoch }),
 							retryText: owner ? text : "",
 							messages: note(task, `Prior attempt ${task.attempt}: ${task.result}`),
 						},

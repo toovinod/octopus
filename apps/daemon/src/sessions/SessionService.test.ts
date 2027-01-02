@@ -46,10 +46,10 @@ import type { AgentSessionStatus, AgentKind, AgentMode } from "@repo/contracts/A
 import { ClaudeAdapter, ClaudeAdapterConfig } from "../agents/claude/ClaudeAdapter.ts";
 import { makeReplayAdapter, type Recording } from "../agents/replay/ReplayAdapter.ts";
 import { CredentialStore, CredentialStoreError } from "../agents/CredentialStore.ts";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { CodexAdapter, CodexAdapterConfig } from "../agents/codex/CodexAdapter.ts";
 import { DATABASE_FILE_NAME, LocalDatabase } from "../database/LocalDatabase.ts";
 import { SessionService, STREAMED_TEXT_MAX_LENGTH } from "./SessionService.ts";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { memoryCredentialStore } from "../testing/memoryCredentialStore.ts";
 import { testProcessRegistry } from "../testing/testProcessRegistry.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
@@ -3312,7 +3312,7 @@ describe("SessionService", () => {
 		test.each(agents)(
 			"a running %s turn refuses its account's sign-out until told to stop",
 			async (agent) => {
-				await withAccounts(({ tempDir, home }) =>
+				await withAccounts(({ tempDir, home, claudeInputs }) =>
 					Effect.gen(function* () {
 						const sessions = yield* SessionService;
 						const workspace = yield* addWorkspace(tempDir);
@@ -3338,9 +3338,31 @@ describe("SessionService", () => {
 						expect(yield* sessions.list(workspace.id)).toHaveLength(1);
 						const events = yield* storedEvents(session.id);
 						expect(events.map((row) => row.type)).toContain("user.message");
-						expect((yield* Effect.flip(sessions.sendMessage(session.id, "again", [], false)))._tag).toBe(
-							"AgentUnavailableError",
-						);
+						expect(yield* Effect.flip(sessions.sendMessage(session.id, "again", [], false))).toMatchObject({
+							availability: { status: "loggedOut" },
+						});
+
+						// After the next sign-in it goes on with the agent's own conversation.
+						rmSync(join(home(agent), agent === "claude" ? "signed-out" : "logouts"));
+						yield* sessions.registry.rotate(agent, "subscription");
+						yield* sessions.sendMessage(session.id, "approve", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						if (agent === "claude") {
+							expect(claudeInputs.map((input) => input.resumeId)).toEqual([undefined, "thread-replay"]);
+						}
+
+						// A chat that works keeps its sign-in until the turn ends, and then its agent is replaced.
+						yield* sessions.registry.rotate(agent, "subscription");
+						expect(yield* Effect.flip(sessions.sendMessage(session.id, "more", [], false))).toMatchObject({
+							availability: { message: expect.stringContaining("The sign-in changed while this chat works") },
+						});
+						const asked = (yield* storedEvents(session.id)).filter((row) => row.type === "approval.requested").at(-1);
+						const { requestId } = (asked ?? { payload: {} }).payload as { requestId: string };
+						yield* sessions.respondToApproval(session.id, requestId, "allowOnce");
+						yield* waitForStatus(session.id, "idle");
+						yield* sessions.sendMessage(session.id, "approve", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						if (agent === "claude") expect(claudeInputs).toHaveLength(3);
 					}),
 				);
 			},
