@@ -1317,16 +1317,20 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			let auth: AgentAuth = yield* authFor(row);
 			if (auth.mode === "subscription") {
 				const { timeout } = yield* AgentProbeSettings;
-				const status = yield* adapters[row.agent].checkAuth(auth).pipe(
-					Effect.timeoutOrElse({
-						duration: timeout,
-						orElse: () =>
-							Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
-					}),
-					Effect.catch(unavailableAfterFailure(row.agent)),
-				);
-				if (status.status !== "loggedIn")
-					return yield* new AgentUnavailableError({ agent: row.agent, availability: fromAuthStatus(status) });
+				const signedIn = Effect.gen(function* () {
+					const status = yield* adapters[found.agent].checkAuth(auth).pipe(
+						Effect.timeoutOrElse({
+							duration: timeout,
+							orElse: () =>
+								Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
+						}),
+						Effect.catch(unavailableAfterFailure(found.agent)),
+					);
+					if (status.status !== "loggedIn")
+						return yield* new AgentUnavailableError({ agent: found.agent, availability: fromAuthStatus(status) });
+					return status;
+				});
+				let status = yield* signedIn;
 				if (
 					status.account &&
 					!(yield* registry.observe(binding.id, binding.authEpoch, status.account).pipe(
@@ -1343,9 +1347,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						),
 					))
 				) {
-					// Someone signed in to another account outside Octopus.
+					// Someone signed in to another account, here or outside Octopus.
 					forgetModels(row.agent);
 					row = yield* moveToCurrentSignIn(row, sender);
+					// It can also have been a sign-out in Octopus.
+					status = yield* signedIn;
 				}
 				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}

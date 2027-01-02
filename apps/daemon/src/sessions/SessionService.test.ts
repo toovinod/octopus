@@ -890,6 +890,36 @@ describe("SessionService", () => {
 			20_000,
 		);
 
+		test("a chat that starts while its account is signed out does not run", () => {
+			let checks = 0;
+			let signOut: Effect.Effect<void> = Effect.void;
+			const codex: AgentAdapter = {
+				...limitedAgent("codex", 0),
+				// The sign-out finishes after the first check has read the account.
+				checkAuth: () =>
+					++checks === 1
+						? signOut.pipe(Effect.as({ status: "loggedIn", account: "first@example.com" }))
+						: Effect.succeed({ status: "loggedOut" }),
+			};
+			return runInTempDir((tempDir) =>
+				withServices(
+					join(tempDir, "data"),
+					testAgentServices({ claude: limitedAgent("claude", 0), codex }),
+				)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspaceId = (yield* addWorkspace(tempDir)).id;
+						const { id } = yield* sessions.create({ workspaceId, agent: "codex", model: "replay", effort: null });
+						signOut = sessions.registry.rotate("codex", "subscription").pipe(Effect.orDie, Effect.asVoid);
+						expect(yield* Effect.flip(sessions.sendMessage(id, "go", [], false))).toMatchObject({
+							availability: { status: "loggedOut" },
+						});
+						expect(yield* sent(id)).toBe(0);
+					}),
+				),
+			);
+		});
+
 		test("only the user moves a chat onto an account that pays per use", () =>
 			withSignIn((signIn, tempDir) =>
 				Effect.gen(function* () {
