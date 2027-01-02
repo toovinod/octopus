@@ -1,6 +1,7 @@
 import { AgentAuthMode, AgentKind, AgentMode, AgentSessionStatus, type LimitPause } from "@repo/contracts/AgentSession";
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { WorkspaceKind, WorkspaceStatus } from "@repo/contracts/Workspace";
+import type { ChatAgent } from "@repo/contracts/AgentEvent";
 import { ScriptRunKind } from "@repo/contracts/ScriptRun";
 import { JobStatus } from "@repo/contracts/JobStatus";
 import { ProjectKind } from "@repo/contracts/Project";
@@ -69,6 +70,8 @@ export const agentSession = sqliteTable(
 		mode: text({ enum: AgentMode.literals }),
 		title: text(),
 		limitPause: text({ mode: "json" }).$type<LimitPause>(),
+		// What last worked on the chat, from a switch until the new agent gets its first message.
+		handoffFrom: text({ mode: "json" }).$type<ChatAgent>(),
 		createdAt: text().notNull(),
 		updatedAt: text().notNull(),
 	},

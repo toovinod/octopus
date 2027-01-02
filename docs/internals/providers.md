@@ -57,6 +57,9 @@ Trace a request from registration through validation, the service action and the
 | Switch a task session                    | The service rejects an in-place provider change even when idle. Use the explicit [handoff path](tasks.md) for a terminal task.                                                                                     |
 | Fork                                     | The new conversation copies selected user and completed assistant messages. The fork clears user-message attachments and assigns new user item IDs. A fork does not grant access to the original provider process. |
 
+The prior text holds the recent messages, and the end of the latest commands' output in the space they leave.
+`context.handedOff` records the switch in the chat, stored together with the first message the new agent gets. Until then `handoffFrom` on the session keeps which agent and model worked last, so trying several agents adds one line.
+
 A bounded prior conversation is not a model-aware context guarantee. Inspect `priorConversation` and the actual outgoing input when diagnosing missing constraints. A portable task handoff builds its own context separately.
 
 ## Trust and credentials

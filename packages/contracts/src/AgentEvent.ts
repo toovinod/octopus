@@ -1,4 +1,4 @@
-import { AgentMode } from "./AgentSession.ts";
+import { AgentKind, AgentMode } from "./AgentSession.ts";
 import { Schema } from "effect";
 
 // Normalized agent events. The shape follows the Codex app-server protocol, the richer of the two,
@@ -93,6 +93,10 @@ export type TurnResult = typeof TurnResult.Type;
 // the item instead of adding to it, so a chat opened mid-reply shows all of it.
 const SnapshotFlag = Schema.optionalKey(Schema.Literal(true));
 
+// The agent and model that worked on a chat.
+export const ChatAgent = Schema.Struct({ agent: AgentKind, model: Schema.String });
+export type ChatAgent = typeof ChatAgent.Type;
+
 export const AgentEvent = Schema.Union([
 	Schema.Struct({
 		type: Schema.Literal("session.started"),
@@ -104,6 +108,13 @@ export const AgentEvent = Schema.Union([
 		itemId: Schema.String,
 		text: Schema.String,
 		attachments: Schema.Array(Schema.Struct({ id: Schema.String, mediaType: Schema.String })),
+	}),
+	// The chat goes on with another agent, which gets a copy of the recent conversation. Stored just before the first
+	// message that agent gets.
+	Schema.Struct({
+		type: Schema.Literal("context.handedOff"),
+		from: ChatAgent,
+		to: ChatAgent,
 	}),
 	// Context used by the conversation so far, after each model call.
 	Schema.Struct({

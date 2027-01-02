@@ -1,6 +1,8 @@
 "use client";
 
 import {
+	ArrowRightIcon,
+	ArrowRightLeftIcon,
 	GitForkIcon,
 	BrainIcon,
 	CheckIcon,
@@ -19,6 +21,7 @@ import type {
 	AgentQuestion,
 	ApprovalDecision,
 	ApprovalOutcome,
+	ChatAgent,
 	PlanAnswer,
 	PlanOutcome,
 	QuestionAnswers,
@@ -44,6 +47,7 @@ import { callDaemon } from "../lib/daemonRuntime.ts";
 import { logWarning } from "../lib/logWarning.ts";
 import { rememberToggle, toggledRow } from "../lib/rowToggles.ts";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AgentLogo } from "./AgentLogo.tsx";
 import { ExternalLink } from "./ExternalLink.tsx";
 import { Predicate } from "effect";
 import { Button } from "@repo/ui/components/button";
@@ -151,6 +155,18 @@ export const ChatItemView = memo(
 				return <PlanCard item={item} sessionId={sessionId} />;
 			case "question":
 				return <QuestionCard item={item} sessionId={sessionId} />;
+			case "handoff":
+				return (
+					<div className="flex items-center gap-2 text-xs text-muted-foreground">
+						<ArrowRightLeftIcon className="size-3.5 shrink-0" />
+						<span className="flex min-w-0 flex-wrap items-center gap-1.5">
+							Context handoff
+							<HandoffAgent {...item.from} />
+							<ArrowRightIcon role="img" aria-label="to" className="size-3 shrink-0" />
+							<HandoffAgent {...item.to} />
+						</span>
+					</div>
+				);
 			case "notice":
 				return (
 					<div
@@ -166,6 +182,23 @@ export const ChatItemView = memo(
 		}
 	},
 );
+
+const HandoffAgent = ({ agent, model }: ChatAgent) => {
+	const label = useAppState(
+		(current) => current.agents.find(({ kind }) => kind === agent)?.models.find(({ id }) => id === model)?.label,
+	);
+	return (
+		<span
+			className={cn(
+				"inline-flex min-w-0 items-center gap-1",
+				agent === "claude" ? "text-[#b4532f] dark:text-[#d97757]" : "text-foreground/80",
+			)}
+		>
+			<AgentLogo agent={agent} className="size-3.5 shrink-0" />
+			<span className="truncate">{label ?? model}</span>
+		</span>
+	);
+};
 
 // Fenced code arrives as <pre><code class="language-x">, with the text as the code element's children.
 const fencedCode = (node: ExtraProps["node"]) => {
