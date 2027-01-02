@@ -80,7 +80,12 @@ export type ToolKind = ToolCall["kind"];
 export const TurnResult = Schema.Union([
 	Schema.Struct({ status: Schema.Literal("completed") }),
 	Schema.Struct({ status: Schema.Literal("interrupted") }),
-	Schema.Struct({ status: Schema.Literal("failed"), message: Schema.String }),
+	Schema.Struct({
+		status: Schema.Literal("failed"),
+		message: Schema.String,
+		// Set only when the provider itself says a plan usage limit ended the turn.
+		limit: Schema.optionalKey(Schema.Struct({ resetsAt: Schema.NullOr(Schema.String) })),
+	}),
 ]);
 export type TurnResult = typeof TurnResult.Type;
 
@@ -113,6 +118,8 @@ export const AgentEvent = Schema.Union([
 		status: Schema.Literals(["allowed", "warning", "rejected"]),
 		usedPercent: Schema.NullOr(Schema.Number),
 		resetsAt: Schema.NullOr(Schema.String),
+		// As in UsageWindow.
+		model: Schema.optionalKey(Schema.String),
 	}),
 	Schema.Struct({
 		type: Schema.Literal("message.delta"),

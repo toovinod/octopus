@@ -15,6 +15,35 @@ export type AgentMode = typeof AgentMode.Type;
 export const AgentSessionStatus = Schema.Literals(["idle", "running", "awaitingApproval", "interrupted", "failed"]);
 export type AgentSessionStatus = typeof AgentSessionStatus.Type;
 
+// A chat whose last turn hit a plan usage limit. It keeps its files and can continue once the limit resets.
+export const LimitPause = Schema.Struct({
+	// When the turn hit the limit, which tells this pause from a later one with the same reset.
+	since: Schema.String,
+	// Null when the provider gave no reset time, so nothing can continue by itself.
+	resetsAt: Schema.NullOr(Schema.String),
+	continueAtReset: Schema.Boolean,
+	// "continuing" from just before a message goes out until its turn ends. "uncertain" when a crash in between
+	// leaves it unknown whether the message arrived.
+	state: Schema.Literals(["waiting", "continuing", "uncertain"]),
+	// Times it tried to continue by itself since a turn last completed. A try that could not be sent counts too, so
+	// an agent that will not start is not retried forever.
+	continued: Schema.Int,
+});
+export type LimitPause = typeof LimitPause.Type;
+// A chat that waits for the user can rest forever, so only one that is going to continue counts as busy.
+export const continuesLater = (pause: LimitPause | null | undefined) =>
+	!!pause && (pause.state === "continuing" || (pause.state === "waiting" && pause.continueAtReset && !!pause.resetsAt));
+
+// An agent that has sent nothing for a while during a running turn. Live only: it is never stored, and the next
+// event takes it away. Silence does not prove that the agent is stuck.
+export const QuietAgent = Schema.Struct({
+	// When the agent last sent anything.
+	since: Schema.String,
+	// Whether a command is still running, since a long build or test is normal.
+	command: Schema.Boolean,
+});
+export type QuietAgent = typeof QuietAgent.Type;
+
 export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	id: Schema.String,
 	workspaceId: Schema.String,
@@ -28,6 +57,8 @@ export class AgentSession extends Schema.Class<AgentSession>("AgentSession")({
 	effort: Schema.NullOr(Schema.String),
 	status: AgentSessionStatus,
 	title: Schema.NullOr(Schema.String),
+	limitPause: Schema.optionalKey(Schema.NullOr(LimitPause)),
+	quiet: Schema.optionalKey(QuietAgent),
 	createdAt: Schema.String,
 	updatedAt: Schema.String,
 }) {}
@@ -86,6 +117,8 @@ export const UsageWindow = Schema.Struct({
 	usedPercent: Schema.NullOr(Schema.Number),
 	resetsAt: Schema.NullOr(Schema.String),
 	status: Schema.Literals(["allowed", "warning", "rejected"]),
+	// Part of the model ids this window counts, such as "opus". Without it the window counts every model.
+	model: Schema.optionalKey(Schema.String),
 });
 export type UsageWindow = typeof UsageWindow.Type;
 export class AgentInfo extends Schema.Class<AgentInfo>("AgentInfo")({
@@ -106,6 +139,18 @@ export class SessionNotFoundError extends Schema.TaggedError<SessionNotFoundErro
 }) {
 	override get message() {
 		return "This chat no longer exists. Refresh the chat list.";
+	}
+}
+
+// Nothing to continue or change: the chat has no usage limit pause, or its agent is already working again.
+export class SessionNotPausedError extends Schema.TaggedError<SessionNotPausedError>()("SessionNotPausedError", {
+	sessionId: Schema.String,
+	reason: Schema.Literals(["notPaused", "running"]),
+}) {
+	override get message() {
+		return this.reason === "running"
+			? "This chat is already running again."
+			: "This chat is not paused by a usage limit.";
 	}
 }
 

@@ -266,6 +266,33 @@ const makeFakeQuery = (permissions: Array<PermissionResult>) =>
 						};
 						continue;
 					}
+					if (text.includes("rate limit")) {
+						// Not recorded; it follows the SDK's types. Both plan windows are used up unless the limit is a short one.
+						const rejected = (rateLimitType: string, resetsAt: number) => ({
+							type: "rate_limit_event",
+							rate_limit_info: { status: "rejected", resetsAt, rateLimitType },
+						});
+						if (!text.includes("short")) {
+							// Another model's window, which does not hold this chat.
+							yield rejected("seven_day_sonnet", 4103308800);
+							yield rejected("seven_day", 4102963200);
+							yield rejected("five_hour", 4102444800);
+						}
+						yield {
+							type: "assistant",
+							parent_tool_use_id: null,
+							error: "rate_limit",
+							message: { id: "msg_2", content: [{ type: "text", text: "Limit reached" }] },
+						};
+						yield {
+							type: "result",
+							subtype: "success",
+							is_error: true,
+							result: "Limit reached",
+							uuid: `result-${turn}`,
+						};
+						continue;
+					}
 					if (text.includes("bad key")) {
 						yield {
 							type: "assistant",
@@ -900,6 +927,25 @@ describe("ClaudeAdapter", () => {
 			{ permissions },
 		);
 		expect(permissions).toEqual([{ behavior: "deny", message: "The user did not answer the questions." }]);
+	});
+
+	test("a used up plan marks the failed turn with the last reset, and a short rate limit does not", async () => {
+		const [short, plan] = await runSession((handle) =>
+			Effect.gen(function* () {
+				yield* handle.sendMessage(userMessage("short rate limit"));
+				const short = yield* takeUntil(handle, "turn.completed");
+				yield* handle.sendMessage(userMessage("rate limit"));
+				return [short, yield* takeUntil(handle, "turn.completed")];
+			}),
+		);
+		const failed = { status: "failed", message: "Limit reached" };
+		expect(short?.at(-1)).toHaveProperty("result", failed);
+		expect(plan?.at(-1)).toHaveProperty("result", { ...failed, limit: { resetsAt: "2100-01-07T00:00:00.000Z" } });
+		expect(plan?.filter((event) => event.type === "rateLimit.updated")).toMatchObject([
+			{ window: "7 days (Sonnet)", status: "rejected", model: "sonnet" },
+			{ window: "7 days", status: "rejected" },
+			{ window: "5 hours", status: "rejected" },
+		]);
 	});
 
 	test("rejects allowForSession when the SDK offers no session rule", async () => {

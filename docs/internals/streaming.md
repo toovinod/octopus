@@ -11,6 +11,8 @@
 
 Closing a tab leaves the chat in the sidebar. Archiving a thread changes the local shelf. Archiving a workspace is a daemon action that can affect files. Do not substitute one action for another. [Manual Settle](../proposals/orchestration-v2.md) is proposed separately.
 
+`watchSessions` also carries `quiet`, which is live only. Setting or clearing it leaves `updatedAt` as it was, so a client must accept a change with an equal `updatedAt` and drop only older ones. See [silent helpers](tasks.md#when-a-helper-goes-silent).
+
 ## A reconnect during a code block
 
 1. The daemon registers the live subscription and captures partial output under the same lock. It buffers live arrivals while paging stored history, then emits partial snapshots and drains the buffer. Durable sequence numbers permit deduplication. In-flight text has no durable sequence and may be bounded.

@@ -1,12 +1,14 @@
 import { RegistryError, ProviderRpcs } from "@repo/contracts/ProviderRegistry";
 import { SessionService } from "../sessions/SessionService.ts";
 import { SessionRpcs } from "@repo/contracts/SessionRpcs";
+import { UsageLimits } from "../sessions/UsageLimits.ts";
 import { orInternalError } from "./orInternalError.ts";
 import { Effect, Redacted, Stream } from "effect";
 
 export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 	Effect.gen(function* () {
 		const sessions = yield* SessionService;
+		const limits = yield* UsageLimits;
 		return SessionRpcs.merge(ProviderRpcs).of({
 			providerCli: sessions.providerCli,
 			addProviderProfile: sessions.registry.add,
@@ -40,6 +42,13 @@ export const SessionRpcHandlers = SessionRpcs.merge(ProviderRpcs).toLayer(
 				sessions.changeQueuedMessage(sessionId, messageId, change).pipe(orInternalError("change queued message")),
 			sendMessage: ({ sessionId, text, images, steer }) =>
 				sessions.sendMessage(sessionId, text, images, steer).pipe(orInternalError("send the message")),
+			continueSession: ({ sessionId }) =>
+				sessions.continueAfterLimit(sessionId).pipe(orInternalError("continue the chat")),
+			setContinueAtReset: ({ sessionId, enabled }) =>
+				sessions.setContinueAtReset(sessionId, enabled).pipe(orInternalError("change when the chat continues")),
+			getContinueAfterLimits: () => limits.continueByDefault.pipe(orInternalError("read the usage limit setting")),
+			setContinueAfterLimits: ({ enabled }) =>
+				limits.setContinueByDefault(enabled).pipe(orInternalError("save the usage limit setting")),
 			previewRevert: ({ sessionId, messageId }) =>
 				sessions.previewRevert(sessionId, messageId).pipe(orInternalError("read the checkpoint")),
 			revertToMessage: ({ sessionId, messageId }) =>

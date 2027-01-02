@@ -6,6 +6,7 @@ import { Network, ArrowUpLeft, ChevronRight } from "lucide-react";
 import type { TaskUpdate } from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage, followDaemon } from "../lib/daemonRuntime.ts";
 import { followReattaching } from "../lib/followReattaching.ts";
+import { ResetNote } from "./LimitPauseBar.tsx";
 import { mergeRows } from "../lib/taskGraph.ts";
 import { openTaskSession, setPanel, toast, useAppState } from "../lib/store.ts";
 
@@ -217,8 +218,17 @@ export function TeamActivity() {
 							) : (
 								<span className="flex-1 truncate text-muted-foreground">{task.prompt}</span>
 							)}
-							<span className={task.status === "failed" ? "text-destructive" : "text-muted-foreground"}>
+							<span
+								className={
+									task.status === "failed"
+										? "text-destructive"
+										: task.status === "paused"
+											? "text-attention"
+											: "text-muted-foreground"
+								}
+							>
 								{task.status === "awaitingApproval" ? "Needs approval" : task.status}
+								{task.status === "paused" && <ResetNote sessionId={task.sessionId} />}
 							</span>
 						</button>
 					))}

@@ -43,6 +43,7 @@ import {
 	makeCodexRpcClient,
 } from "./codexRpcClient.ts";
 import {
+	Clock,
 	Context,
 	Effect,
 	Exit,
@@ -58,7 +59,7 @@ import {
 	Stream,
 } from "effect";
 import type { CommandExecutionApprovalDecision } from "./generated/v2/CommandExecutionApprovalDecision.ts";
-import type { AgentCapabilities, AgentMode, AgentModel } from "@repo/contracts/AgentSession";
+import type { AgentCapabilities, AgentMode, AgentModel, UsageWindow } from "@repo/contracts/AgentSession";
 import type { ApprovalOutcome, PlanOutcome, ToolCall } from "@repo/contracts/AgentEvent";
 import type { TurnInterruptParams } from "./generated/v2/TurnInterruptParams.ts";
 import codexVersionFile from "./generated/CODEX_VERSION" with { type: "text" };
@@ -76,6 +77,7 @@ import { callTask, taskSpecs, type TaskInvoke } from "../TaskTools.ts";
 import packageJson from "../../../package.json" with { type: "json" };
 import type { SandboxPolicy } from "./generated/v2/SandboxPolicy.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { closedWindows, latestReset } from "../closedWindows.ts";
 import type { UserInput } from "./generated/v2/UserInput.ts";
 import { epochSecondsToIso } from "../epochSecondsToIso.ts";
 import { isAuthFailureText } from "../isAuthFailureText.ts";
@@ -272,6 +274,30 @@ const describeWindow = (minutes: number) => {
 	return `${amount} ${unit}${amount === 1 ? "" : "s"}`;
 };
 
+// Codex reports no warning level, so a window is either open or used up. When it says a limit was reached but no
+// window is full, it does not say which one, so all of them count.
+const toUsageWindows = ({
+	primary,
+	secondary,
+	rateLimitReachedType,
+}: (typeof RateLimitsUpdated.Type)["rateLimits"]): ReadonlyArray<UsageWindow> => {
+	const windows = [primary, secondary].filter((window) => window !== null);
+	const full = windows.some((window) => window.usedPercent >= 100);
+	return windows.map(({ usedPercent, windowDurationMins, resetsAt }) => ({
+		window: windowDurationMins === null ? "Usage limit" : describeWindow(windowDurationMins),
+		status: usedPercent >= 100 || (!full && (rateLimitReachedType ?? null) !== null) ? "rejected" : "allowed",
+		usedPercent,
+		resetsAt: resetsAt === null ? null : epochSecondsToIso(resetsAt),
+	}));
+};
+
+// The last report of each usage window in this process. Plan is false on an API key, where Codex may give a spent
+// quota the same error as a plan limit.
+interface PlanUsage {
+	readonly plan: boolean;
+	readonly windows: Map<string, UsageWindow>;
+}
+
 // Codex names a turn only in its turn/start reply, and the turn may finish before that reply arrives.
 type TurnState =
 	| { readonly _tag: "idle" }
@@ -331,6 +357,7 @@ const handleNotification = Effect.fnUntraced(function* (
 	currentTurn: Ref.Ref<TurnState>,
 	plans: PlanTracking,
 	requests: OpenRequests,
+	usage: PlanUsage,
 	method: string,
 	params: unknown,
 ) {
@@ -448,6 +475,8 @@ const handleNotification = Effect.fnUntraced(function* (
 					Effect.annotateLogs({ status: turn.status }),
 				);
 			}
+			const limited = usage.plan && turn.error?.codexErrorInfo === "usageLimitExceeded";
+			const closed = limited ? closedWindows(usage.windows.values(), yield* Clock.currentTimeMillis) : [];
 			yield* session.emit({
 				type: "turn.completed",
 				turnId: turn.id,
@@ -461,6 +490,7 @@ const handleNotification = Effect.fnUntraced(function* (
 									message: known
 										? (turn.error?.message ?? "The turn failed.")
 										: `Codex ended the turn with an unexpected status: ${turn.status}.`,
+									...(limited ? { limit: { resetsAt: latestReset(closed) } } : {}),
 								},
 			});
 			// A stopped or failed turn offers no plan, as in Codex's own prompt.
@@ -480,17 +510,9 @@ const handleNotification = Effect.fnUntraced(function* (
 		}
 		case "account/rateLimits/updated": {
 			const { rateLimits } = yield* decodeCodex(RateLimitsUpdated)(params);
-			const reached = (rateLimits.rateLimitReachedType ?? null) !== null;
-			for (const window of [rateLimits.primary, rateLimits.secondary]) {
-				if (window === null) continue;
-				// Codex reports no warning level, so a window is either open or used up.
-				yield* session.emit({
-					type: "rateLimit.updated",
-					window: window.windowDurationMins === null ? "Usage limit" : describeWindow(window.windowDurationMins),
-					status: reached || window.usedPercent >= 100 ? "rejected" : "allowed",
-					usedPercent: window.usedPercent,
-					resetsAt: window.resetsAt === null ? null : epochSecondsToIso(window.resetsAt),
-				});
+			for (const window of toUsageWindows(rateLimits)) {
+				usage.windows.set(window.window, window);
+				yield* session.emit({ type: "rateLimit.updated", ...window });
 			}
 			return;
 		}
@@ -697,26 +719,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 									Effect.orElseSucceed(() => Option.none()),
 								)
 							: Option.none();
-					const usageWindows = Option.isSome(limits)
-						? [limits.value.rateLimits.primary, limits.value.rateLimits.secondary].flatMap((window) =>
-								window
-									? [
-											{
-												window:
-													window.windowDurationMins === null
-														? "Usage limit"
-														: describeWindow(window.windowDurationMins),
-												status:
-													limits.value.rateLimits.rateLimitReachedType != null || window.usedPercent >= 100
-														? ("rejected" as const)
-														: ("allowed" as const),
-												usedPercent: window.usedPercent,
-												resetsAt: window.resetsAt === null ? null : epochSecondsToIso(window.resetsAt),
-											},
-										]
-									: [],
-							)
-						: undefined;
+					const usageWindows = Option.isSome(limits) ? toUsageWindows(limits.value.rateLimits) : undefined;
 					const status: AgentAuthStatus =
 						account === null
 							? requiresOpenaiAuth
@@ -843,13 +846,14 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					),
 				);
 
+				const usage: PlanUsage = { plan: input.auth.mode === "subscription", windows: new Map() };
 				const sessionScope = yield* Effect.scope;
 				yield* client.incoming.pipe(
 					Stream.runForEach((message) =>
 						session.touch.pipe(
 							Effect.andThen(
 								message._tag === "notification"
-									? handleNotification(session, currentTurn, plans, requests, message.method, message.params)
+									? handleNotification(session, currentTurn, plans, requests, usage, message.method, message.params)
 									: handleServerRequest(session, client, requests, message, input.taskInvoke, sessionScope),
 							),
 							Effect.catchTag("AgentProtocolError", (error) =>

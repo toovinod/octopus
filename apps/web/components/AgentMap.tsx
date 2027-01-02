@@ -2,6 +2,7 @@
 import { useMemo, useState } from "react";
 import type { Task, TaskEvent } from "@repo/contracts/TaskRpcs";
 import { dependencyLayout, reviewQueue } from "../lib/taskGraph.ts";
+import { ResetNote } from "./LimitPauseBar.tsx";
 import { cn } from "@repo/ui/lib/utils";
 
 const dx = 250,
@@ -95,7 +96,9 @@ export function AgentMap({
 														? "text-destructive"
 														: task.status === "running"
 															? "text-success"
-															: "text-muted-foreground",
+															: task.status === "paused"
+																? "text-attention"
+																: "text-muted-foreground",
 												)}
 											>
 												{task.status === "awaitingApproval" ? "Approval" : task.status}
@@ -103,7 +106,8 @@ export function AgentMap({
 										</span>
 										<span className="line-clamp-2 [overflow-wrap:anywhere]">{task.prompt}</span>
 										<span className="w-full truncate text-[11px] text-muted-foreground">
-											{task.agent} · {task.model}
+											{task.agent}
+											{task.status === "paused" ? <ResetNote sessionId={task.sessionId} /> : ` · ${task.model}`}
 										</span>
 									</button>
 								);

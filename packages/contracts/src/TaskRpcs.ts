@@ -69,6 +69,7 @@ export const Task = Schema.Struct({
 	// Null or absent on a cancelled task means the user stopped it.
 	cancelledBySessionId: Schema.optionalKey(optionalId),
 	failedDependencyId: Schema.optionalKey(optionalId),
+	limitResetsAt: Schema.optionalKey(optionalId),
 	retryText: Schema.optionalKey(Schema.String),
 	sourceTaskId: Schema.optionalKey(Schema.String),
 	id: Schema.String,
@@ -79,6 +80,8 @@ export const Task = Schema.Struct({
 		"starting",
 		"running",
 		"awaitingApproval",
+		// Its chat hit a usage limit. Not final: dependents wait, and the chat owns the reset time and the choice.
+		"paused",
 		"completed",
 		"failed",
 		"interrupted",
@@ -91,12 +94,16 @@ export const Task = Schema.Struct({
 	updatedAt: Schema.String,
 });
 export type Task = typeof Task.Type;
-// Why a queued task has not started: unfinished dependencies, or else the task that is using its checkout.
+// Why a queued task has not started: a closed usage window, unfinished dependencies or the task that is using its checkout.
 export const waitingFor = (
 	task: Task,
 	tasks: readonly Task[],
-): { readonly kind: "tasks" | "workspace"; readonly tasks: readonly Task[] } | null => {
+):
+	| { readonly kind: "tasks" | "workspace"; readonly tasks: readonly Task[] }
+	| { readonly kind: "limit"; readonly resetsAt: string }
+	| null => {
 	if (task.status !== "queued") return null;
+	if (task.limitResetsAt) return { kind: "limit", resetsAt: task.limitResetsAt };
 	const unfinished = tasks.filter((other) => task.dependsOn.includes(other.id) && other.status !== "completed");
 	if (unfinished.length) return { kind: "tasks", tasks: unfinished };
 	const checkout = (row: Task) => row.executionWorkspaceId ?? (row.isolated ? null : row.workspaceId);
@@ -105,7 +112,7 @@ export const waitingFor = (
 		(other) =>
 			workspaceId !== null &&
 			checkout(other) === workspaceId &&
-			["starting", "running", "awaitingApproval"].includes(other.status),
+			["starting", "running", "awaitingApproval", "paused"].includes(other.status),
 	);
 	return holder ? { kind: "workspace", tasks: [holder] } : null;
 };

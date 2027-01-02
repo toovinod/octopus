@@ -636,6 +636,24 @@ describe("CodexAdapter", () => {
 			}),
 		);
 		expect(events.at(-1)).toMatchObject({ result: { status: "failed", message: "Codex is overloaded" } });
+		expect(events.at(-1)).not.toHaveProperty("result.limit");
+	});
+
+	test("a used up plan marks the failed turn with its reset, and a spent API quota does not", async () => {
+		const resultWith = (auth: AgentAuth) =>
+			runSession(
+				(handle) =>
+					Effect.gen(function* () {
+						yield* handle.sendMessage(userMessage("usage limit"));
+						return (yield* takeUntil(handle, "turn.completed")).at(-1);
+					}),
+				{ ...newSession, auth },
+			);
+		const failed = { status: "failed", message: "You've hit your usage limit." };
+		expect(await resultWith(subscription)).toMatchObject({
+			result: { ...failed, limit: { resetsAt: "2100-01-01T00:00:00.000Z" } },
+		});
+		expect(await resultWith({ mode: "apiKey", apiKey: Redacted.make("sk-user") })).toHaveProperty("result", failed);
 	});
 
 	test("a control request Codex never answers fails at its deadline", async () => {

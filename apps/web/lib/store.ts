@@ -25,6 +25,7 @@ import { ordinaryWorkspace } from "./threadNavigation.ts";
 import type { Project } from "@repo/contracts/Project";
 import { beginTiming } from "./responsiveness.ts";
 import { logWarning } from "./logWarning.ts";
+import { shownPause } from "./limitPause.ts";
 import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
 import { Redacted } from "effect";
@@ -51,7 +52,7 @@ export type DialogState =
 	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };
 
-export type Attention = "approval" | "done" | "failed";
+export type Attention = "approval" | "done" | "failed" | "paused";
 
 // A message the daemon refused. It stays apart from the draft, so typing on or switching chats never loses it.
 export interface FailedSend {
@@ -323,6 +324,10 @@ const sameSession = (a: AgentSession, b: AgentSession) =>
 	a.nativeSessionId === b.nativeSessionId &&
 	a.workspaceId === b.workspaceId &&
 	a.agent === b.agent &&
+	a.quiet?.since === b.quiet?.since &&
+	a.limitPause?.since === b.limitPause?.since &&
+	a.limitPause?.state === b.limitPause?.state &&
+	a.limitPause?.continueAtReset === b.limitPause?.continueAtReset &&
 	a.createdAt === b.createdAt;
 
 const watchSessions = () => {
@@ -398,6 +403,7 @@ const ATTENTION_BODIES = {
 	approval: "The agent needs your approval.",
 	done: "The turn finished.",
 	failed: "The turn failed.",
+	paused: "Usage limit reached.",
 } satisfies Record<Attention, string>;
 
 // Marks a chat whose change needs the user, unless they are looking at it. Returns what it needs, or null.
@@ -408,7 +414,9 @@ const markAttention = (before: AgentSession, after: AgentSession): Attention | n
 			: before.status === "running" && after.status === "idle"
 				? "done"
 				: after.status === "failed" && before.status !== "failed"
-					? "failed"
+					? shownPause(after)
+						? "paused"
+						: "failed"
 					: null;
 	if (attention === null) return null;
 	const visible = state.selectedSessionId === after.id && document.visibilityState === "visible";
@@ -791,6 +799,17 @@ const settleSession = (sessionId: string, saved: AgentSession | null, undo: Part
 		if (saved !== null && saved.updatedAt < now.updatedAt) return {};
 		return { sessions: { ...current.sessions, [sessionId]: saved ?? { ...now, ...undo } } };
 	});
+
+// Continue now. The watch shows the chat running again.
+export const continueSession = (sessionId: string) =>
+	attempt(() => callDaemon((daemon) => daemon.continueSession({ sessionId })));
+
+export const setContinueAtReset = async (sessionId: string, enabled: boolean) =>
+	settleSession(
+		sessionId,
+		await attempt(() => callDaemon((daemon) => daemon.setContinueAtReset({ sessionId, enabled }))),
+		{},
+	);
 
 const copying = new Set<string>();
 export async function copyThread(sessionId: string, branch?: { messageId: string; text: string }) {

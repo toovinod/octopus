@@ -1,4 +1,4 @@
-import { AgentAuthMode, AgentKind, AgentMode, AgentSessionStatus } from "@repo/contracts/AgentSession";
+import { AgentAuthMode, AgentKind, AgentMode, AgentSessionStatus, type LimitPause } from "@repo/contracts/AgentSession";
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { WorkspaceKind, WorkspaceStatus } from "@repo/contracts/Workspace";
 import { ScriptRunKind } from "@repo/contracts/ScriptRun";
@@ -68,6 +68,7 @@ export const agentSession = sqliteTable(
 		// Null on sessions made before modes existed: they keep the agent's default mode.
 		mode: text({ enum: AgentMode.literals }),
 		title: text(),
+		limitPause: text({ mode: "json" }).$type<LimitPause>(),
 		createdAt: text().notNull(),
 		updatedAt: text().notNull(),
 	},
@@ -144,9 +145,9 @@ export const task = sqliteTable(
 		index("taskWorkspace").on(table.workspaceId),
 		index("taskStatus").on(table.status),
 		index("taskParentLookup").on(sql`json_extract(${table.state}, '$.parentId')`, table.id),
-		index("taskActiveSessionLookup")
+		index("taskLiveSessionLookup")
 			.on(sql`json_extract(${table.state}, '$.sessionId')`)
-			.where(sql`${table.status} in ('starting','running','awaitingApproval')`),
+			.where(sql`${table.status} in ('starting','running','awaitingApproval','paused')`),
 	],
 );
 

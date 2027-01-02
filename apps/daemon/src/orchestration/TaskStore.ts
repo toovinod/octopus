@@ -6,8 +6,17 @@ import {
 	type TaskEvent,
 	type TaskUpdate,
 } from "@repo/contracts/TaskRpcs";
-import { task, taskEvent, taskRun, taskEffect, taskReceipt, project, workspace } from "../database/schema.ts";
-import { getTableColumns, eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
+import {
+	agentSession,
+	task,
+	taskEvent,
+	taskRun,
+	taskEffect,
+	taskReceipt,
+	project,
+	workspace,
+} from "../database/schema.ts";
+import { getTableColumns, eq, inArray, isNotNull, and, desc, gt, lt, count, sql } from "drizzle-orm";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
@@ -84,6 +93,12 @@ export const makeTaskStore = Effect.gen(function* () {
 								.values({ ...run, taskId: state.id, attempt, startedAt: updatedAt })
 								.onConflictDoUpdate({ target: [taskRun.taskId, taskRun.attempt], set: run });
 						}
+						// Its chat is stopped after this commit. A crash before that must not let the reset start it again.
+						if (status === "cancelled" && sessionId)
+							yield* tx
+								.update(agentSession)
+								.set({ limitPause: sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json('false'))` })
+								.where(and(eq(agentSession.id, sessionId), isNotNull(agentSession.limitPause)));
 						if (["completed", "interrupted", "failed", "cancelled"].includes(status)) {
 							const outstanding = (from: string) =>
 								and(eq(taskEffect.taskId, state.id), eq(taskEffect.attempt, attempt), eq(taskEffect.status, from));
@@ -150,6 +165,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		messages: readonly string[] = [],
 		command?: Omit<Receipt, "response">,
 		conversationSession?: string,
+		prior?: { changes: readonly Change[]; deliveries: readonly Delivery[] },
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
 			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
@@ -185,8 +201,8 @@ export const makeTaskStore = Effect.gen(function* () {
 			updatedAt: yield* nowIso,
 		};
 		yield* commit(
-			[{ state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
-			[],
+			[...(prior?.changes ?? []), { state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
+			prior?.deliveries,
 			command ? { ...command, response: state.id } : undefined,
 		);
 		return state;
@@ -399,9 +415,9 @@ export const makeTaskStore = Effect.gen(function* () {
 				.pipe(Effect.map((rows) => rows[0] ?? null)),
 		activeBySession: (sessionId: string) =>
 			read(
-				sql`${task.status} in ('starting','running','awaitingApproval') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,
+				sql`${task.status} in ('starting','running','awaitingApproval','paused') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,
 			).pipe(Effect.map((rows) => rows[0])),
-		active: read(inArray(task.status, ["starting", "running", "awaitingApproval"])),
+		active: read(inArray(task.status, ["starting", "running", "awaitingApproval", "paused"])),
 		pending: read(inArray(task.status, ["queued", "blocked"])),
 	};
 });

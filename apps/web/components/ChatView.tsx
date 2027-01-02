@@ -21,6 +21,7 @@ import type { AgentSession } from "@repo/contracts/AgentSession";
 import { TeamActivity } from "./TeamActivity.tsx";
 import dynamic from "next/dynamic";
 import { Hint } from "./Hint.tsx";
+import { shownPause } from "../lib/limitPause.ts";
 import { StatusDot } from "./StatusDot.tsx";
 import { Button } from "@repo/ui/components/button";
 import { Composer } from "./Composer.tsx";
@@ -149,7 +150,7 @@ const ThreadHeader = ({ session }: { session: AgentSession }) => {
 	const [editing, setEditing] = useState(false);
 	return (
 		<>
-			<StatusDot status={session.status} attention={attention} />
+			<StatusDot status={session.status} attention={attention} paused={shownPause(session) !== null} />
 			{editing ? (
 				<Input
 					autoFocus

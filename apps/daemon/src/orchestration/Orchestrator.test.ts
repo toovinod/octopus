@@ -1,8 +1,8 @@
 import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
 import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
+import { DateTime, Deferred, Effect, Fiber, FileSystem, Schedule, Schema } from "effect";
 import { runInTempDir, withServices } from "../testing/runServiceTest.ts";
-import { Deferred, Effect, Fiber, FileSystem, Schedule } from "effect";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { callTask, type TaskInvoke } from "../agents/TaskTools.ts";
@@ -1241,7 +1241,7 @@ test(
 					const reason = Effect.fnUntraced(function* (id: string) {
 						const rows = yield* store.list(workspaceId);
 						const waiting = waitingFor(yield* store.get(id), rows);
-						return waiting && [waiting.kind, waiting.tasks.map((row) => row.id)];
+						return waiting && waiting.kind !== "limit" && [waiting.kind, waiting.tasks.map((row) => row.id)];
 					});
 					expect(yield* reason(under)).toEqual(["workspace", [parent.id]]);
 					expect(yield* reason(after.id)).toEqual(["tasks", [parent.id]]);
@@ -1638,3 +1638,185 @@ test("a restart in the middle of a redirect reports it uncertain instead of send
 		}),
 	);
 }, 30000);
+
+const decodeToolReply = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+const limitTurn = (resetsAt: string) => ({
+	type: "turn.completed" as const,
+	turnId: "limited",
+	result: { status: "failed" as const, message: "limit", limit: { resetsAt } },
+});
+const limitedHelper = (resetsAt: string) =>
+	makeReplayAdapter({
+		kind: "claude",
+		nativeSessionId: "limited",
+		turns: [
+			[
+				{ type: "rateLimit.updated", window: "weekly", status: "rejected", usedPercent: 100, resetsAt },
+				limitTurn(resetsAt),
+			],
+			// Waits for an approval, so a continued helper that nobody stopped stays visibly at work.
+			...commandWithApproval.turns,
+		],
+	});
+
+test(
+	"a helper pauses once across restart, holds its messages and releases its dependent after continuing",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const resetsAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+				const paused = yield* delegationHarness(
+					dir,
+					({ invoke, lead, workspaceId }) =>
+						Effect.gen(function* () {
+							const sessions = yield* SessionService;
+							const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+							const taskId = yield* delegateHelper(invoke);
+							const dependent = yield* delegate(invoke, "dependent", { dependsOn: [taskId] });
+							const sibling = yield* delegate(invoke, "sibling");
+							const child = yield* until(store.get(taskId), (t) => t.status === "paused");
+							const info = { taskId, status: "paused", resetsAt, continueAtReset: false, uncertain: false };
+							for (const name of ["task_wait", "task_status"]) {
+								const read = yield* callTask(invoke, name, { taskId }).pipe(Effect.timeout("2 seconds"));
+								expect(yield* decodeToolReply(read.text)).toMatchObject(info);
+							}
+							expect(yield* decodeToolReply((yield* callTask(invoke, "task_list", {})).text)).toContainEqual(
+								expect.objectContaining(info),
+							);
+							yield* finishChild(sibling);
+							expect((yield* store.get(dependent)).status).toBe("queued");
+							yield* (yield* Orchestrator).control(taskId, "message", "check once more");
+							yield* sessions.respondToApproval(lead, "0", "allowOnce");
+							yield* until(sessions.history(lead, null, 100), (rows) =>
+								rows.some(({ event }) => event.type === "message.completed" && event.text === "ack 0"),
+							);
+							yield* until(sessions.findSession(workspaceId, lead), (s) => s?.status === "idle");
+							expect((yield* store.get(child.parentId ?? "")).status).toBe("running");
+							return {
+								lead,
+								taskId,
+								dependent,
+								resetsAt,
+								sessionId: child.sessionId ?? "",
+								workspaceId: child.executionWorkspaceId ?? "",
+							};
+						}),
+					data,
+					true,
+					limitedHelper(resetsAt),
+				);
+				const codex = makeReplayAdapter(commandWithApproval);
+				yield* withServices(
+					data,
+					testAgentServices({
+						claude: makeReplayAdapter({
+							kind: "claude",
+							nativeSessionId: "limited",
+							turns: [[limitTurn(paused.resetsAt)], reply("continued"), reply("verified")],
+						}),
+						codex: {
+							...codex,
+							capabilities: { ...codex.capabilities, modes: [...codex.capabilities.modes, "readOnly"] },
+						},
+					}),
+				)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+						const { lead, taskId, sessionId, dependent, workspaceId } = paused;
+						expect((yield* store.get(taskId)).status).toBe("paused");
+						expect((yield* store.get(dependent)).status).toBe("queued");
+						const messages = (id: string) =>
+							sessions
+								.history(id, null, 100)
+								.pipe(
+									Effect.map((rows) =>
+										rows.flatMap(({ event }) => (event.type === "user.message" ? [event.text] : [])),
+									),
+								);
+						expect(yield* messages(sessionId)).toHaveLength(1);
+						// The same limit again is a new pause, so the lead hears about that one too.
+						const pause = sessions.findSession(workspaceId, sessionId).pipe(Effect.map((s) => s?.limitPause));
+						const first = yield* pause;
+						yield* sessions.continueAfterLimit(sessionId);
+						yield* until(pause, (p) => p?.state === "waiting" && p.since !== first?.since);
+						yield* until(store.get(taskId), (t) => t.status === "paused");
+						yield* sessions.continueAfterLimit(sessionId);
+						const done = yield* until(store.get(taskId), (t) => t.status === "completed");
+						expect(done.result).toBe("verified");
+						expect((yield* messages(sessionId)).slice(1)).toEqual([
+							expect.stringContaining("usage limit has reset"),
+							expect.stringContaining("usage limit has reset"),
+							expect.stringContaining("check once more"),
+						]);
+						yield* until(store.get(dependent), (t) => t.status === "awaitingApproval");
+						expect((yield* messages(lead)).join("").split(resetsAt)).toHaveLength(3);
+					}),
+				);
+			}),
+		),
+	30000,
+);
+
+test(
+	"a rejected account waits through restart while another starts and cancelling clears the chat pause",
+	() =>
+		runInTempDir((dir) =>
+			Effect.gen(function* () {
+				const data = join(dir, "data");
+				const resetsAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { milliseconds: 3500 }));
+				const queued = yield* delegationHarness(
+					dir,
+					({ invoke }) =>
+						Effect.gen(function* () {
+							const sessions = yield* SessionService;
+							const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+							const taskId = yield* delegateHelper(invoke);
+							const child = yield* until(store.get(taskId), (t) => t.status === "paused");
+							const second = yield* callTask(invoke, "delegate_task", {
+								requestId: "second",
+								role: "research",
+								agent: "claude",
+								model: "replay",
+								prompt: "another",
+							});
+							const { taskId: id } = yield* Schema.decodeEffect(
+								Schema.fromJsonString(Schema.Struct({ taskId: Schema.String })),
+							)(second.text);
+							const waiting = yield* until(store.get(id), (t) => t.limitResetsAt === resetsAt);
+							expect(waitingFor(waiting, [])).toEqual({ kind: "limit", resetsAt });
+							yield* finishChild(yield* delegate(invoke, "other"));
+							// Whichever wins, a cancelled helper never keeps working.
+							yield* Effect.all(
+								[
+									Effect.exit(sessions.continueAfterLimit(child.sessionId ?? "")),
+									(yield* Orchestrator).control(taskId, "cancel", ""),
+								],
+								{ concurrency: 2 },
+							);
+							expect((yield* store.get(taskId)).status).toBe("cancelled");
+							const stopped = yield* until(
+								sessions.findSession(child.executionWorkspaceId ?? "", child.sessionId ?? ""),
+								(s) => s?.status !== "running" && s?.status !== "awaitingApproval" && !s?.limitPause,
+							);
+							expect(stopped?.limitPause).toBeNull();
+							expect((yield* store.get(id)).status).toBe("queued");
+							return id;
+						}),
+					data,
+					true,
+					limitedHelper(resetsAt),
+				);
+				yield* withServices(data)(
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+						const started = yield* until(store.get(queued), (t) => t.status === "awaitingApproval");
+						expect(Date.parse(started.updatedAt)).toBeGreaterThanOrEqual(Date.parse(resetsAt));
+						expect(started.limitResetsAt).toBeNull();
+					}),
+				);
+			}),
+		),
+	30000,
+);

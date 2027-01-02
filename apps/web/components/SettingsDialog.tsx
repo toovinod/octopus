@@ -25,6 +25,7 @@ import { Switch } from "@repo/ui/components/switch";
 import { Button } from "@repo/ui/components/button";
 import { Input } from "@repo/ui/components/input";
 import { Label } from "@repo/ui/components/label";
+import { useDaemonValue } from "../lib/useDaemonValue.ts";
 import { PalettePicker } from "./PalettePicker.tsx";
 import { useTheme } from "next-themes";
 import { useState, useEffect, type ReactNode } from "react";
@@ -42,7 +43,7 @@ const sections = [
 		"chat",
 		"Chat",
 		MessagesSquare,
-		"composer send shortcut enter spelling keyboard reasoning thinking summary lead subagent",
+		"composer send shortcut enter spelling keyboard reasoning thinking summary lead subagent usage limit reset continue",
 	],
 	["notifications", "Notifications", Bell, "alerts desktop sound chime"],
 	["diff", "Changes", PanelsTopLeft, "git diff split unified files"],
@@ -180,6 +181,7 @@ function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
 						/>
 					))}
 					<p className="text-xs text-muted-foreground">Applies to summaries shared by the provider when available.</p>
+					<ContinueAfterLimits />
 				</>
 			) : tab === "terminal" ? (
 				<>
@@ -209,6 +211,59 @@ function Options({ tab }: { tab: "chat" | "terminal" | "diff" }) {
 					onChange={(diffMode) => updateSettings({ diffMode })}
 				/>
 			)}
+		</div>
+	);
+}
+
+// The daemon keeps this one, since it continues chats while no window is open.
+function ContinueAfterLimits() {
+	const { loaded, reload, replace } = useDaemonValue(
+		() => callDaemon((daemon) => daemon.getContinueAfterLimits()),
+		"continueAfterLimits",
+	);
+	const [saving, setSaving] = useState<boolean | null>(null);
+	const [failed, setFailed] = useState(false);
+	const save = async (enabled: boolean) => {
+		if (saving !== null) return;
+		setSaving(enabled);
+		setFailed(false);
+		try {
+			await callDaemon((daemon) => daemon.setContinueAfterLimits({ enabled }));
+			replace(enabled);
+		} catch {
+			setFailed(true);
+		} finally {
+			setSaving(null);
+		}
+	};
+	return (
+		<div className="flex items-center justify-between gap-4">
+			<div className="flex min-w-0 flex-col gap-1">
+				<Label htmlFor="continue-after-limits">Continue after usage limits</Label>
+				<p id="continue-after-limits-about" className="text-xs text-muted-foreground">
+					When a limit resets, paused tasks and chats carry on by themselves.
+				</p>
+				{failed && (
+					<p role="alert" className="text-xs">
+						Could not save.
+					</p>
+				)}
+				{loaded.state === "failed" && (
+					<p role="alert" className="flex items-center gap-2 text-xs">
+						Could not load this setting.
+						<Button variant="ghost" size="xs" onClick={reload}>
+							Retry
+						</Button>
+					</p>
+				)}
+			</div>
+			<Switch
+				id="continue-after-limits"
+				aria-describedby="continue-after-limits-about"
+				checked={saving ?? (loaded.state === "ready" && loaded.value)}
+				disabled={loaded.state !== "ready"}
+				onCheckedChange={(enabled) => void save(enabled)}
+			/>
 		</div>
 	);
 }
@@ -449,7 +504,7 @@ function ProviderRows({ projectId, retry }: { projectId: string | null; retry: (
 							<div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground">
 								{agent.usageWindows?.length
 									? agent.usageWindows.map((win) => (
-											<span key={win.window}>
+											<span key={`${win.window} ${win.model}`}>
 												{win.window} · {win.usedPercent === null ? win.status : `${Math.round(win.usedPercent)}% used`}
 												{win.resetsAt ? ` · resets ${new Date(win.resetsAt).toLocaleString()}` : ""}
 											</span>

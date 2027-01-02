@@ -38,7 +38,7 @@ const completeTurn = (status: string, error: object | null = null) =>
 		turn: { id: turnId, status, error, items: [] },
 	});
 
-// Failed turns, the way Codex reports them. All but "overloaded" are refused credentials.
+// Failed turns, the way Codex reports them. All but "overloaded" and "usage limit" are refused credentials.
 const failures: Record<string, object> = {
 	unauthorized: { message: "unexpected status 401 Unauthorized", codexErrorInfo: "unauthorized" },
 	"stream 401": {
@@ -46,6 +46,7 @@ const failures: Record<string, object> = {
 		codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: 401 } },
 	},
 	overloaded: { message: "Codex is overloaded", codexErrorInfo: "serverOverloaded" },
+	"usage limit": { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" },
 	"log in": {
 		message: "Your access token could not be refreshed. Please log in again.",
 		codexErrorInfo: null,
@@ -79,6 +80,16 @@ const runTurn = async (
 	},
 ) => {
 	const failure = failures[text];
+	if (text === "usage limit") {
+		// Only the five hour window is full, so the later weekly reset is not the one to wait for.
+		notify("account/rateLimits/updated", {
+			rateLimits: {
+				primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 4102444800 },
+				secondary: { usedPercent: 60, windowDurationMins: 10080, resetsAt: 4102963200 },
+				rateLimitReachedType: "rate_limit_reached",
+			},
+		});
+	}
 	if (failure !== undefined) return completeTurn("failed", { additionalDetails: null, ...failure });
 	if (text.includes("interrupts")) {
 		notify("item/completed", {

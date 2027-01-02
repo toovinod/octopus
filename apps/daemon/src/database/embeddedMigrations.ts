@@ -3,6 +3,7 @@ import sessionAttachmentBackfill from "./migrations/20261126192017_sessionAttach
 };
 import sessionAttachment from "./migrations/20261126183115_sessionAttachment/migration.sql" with { type: "text" };
 import workspaceFromFork from "./migrations/20261124201152_workspaceFromFork/migration.sql" with { type: "text" };
+import pausedTaskLookup from "./migrations/20270102071026_pausedTaskLookup/migration.sql" with { type: "text" };
 import providerBinding from "./migrations/20261213104702_providerBinding/migration.sql" with { type: "text" };
 import sessionEffort from "./migrations/20261107172147_sessionEffort/migration.sql" with { type: "text" };
 import projectTrust from "./migrations/20261107165335_projectTrust/migration.sql" with { type: "text" };
@@ -11,6 +12,7 @@ import projectKind from "./migrations/20270101171701_projectKind/migration.sql" 
 import sessionMode from "./migrations/20261124194508_sessionMode/migration.sql" with { type: "text" };
 import taskJournal from "./migrations/20261212100258_taskJournal/migration.sql" with { type: "text" };
 import taskLookups from "./migrations/20261212104815_taskLookups/migration.sql" with { type: "text" };
+import limitPause from "./migrations/20270102070713_limitPause/migration.sql" with { type: "text" };
 import decisions from "./migrations/20261213103018_decisions/migration.sql" with { type: "text" };
 import taskInbox from "./migrations/20261218183421_taskInbox/migration.sql" with { type: "text" };
 import tasks from "./migrations/20261212092213_tasks/migration.sql" with { type: "text" };
@@ -36,6 +38,8 @@ const migrationFiles = [
 	{ name: "20261213104702_providerBinding", sql: providerBinding },
 	{ name: "20261218183421_taskInbox", sql: taskInbox },
 	{ name: "20270101171701_projectKind", sql: projectKind },
+	{ name: "20270102070713_limitPause", sql: limitPause },
+	{ name: "20270102071026_pausedTaskLookup", sql: pausedTaskLookup },
 ] as const;
 
 // Mirrors drizzle's readMigrationFiles so hashes match migrations applied from the folder.
