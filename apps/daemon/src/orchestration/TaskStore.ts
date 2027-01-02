@@ -6,8 +6,17 @@ import {
 	type TaskEvent,
 	type TaskUpdate,
 } from "@repo/contracts/TaskRpcs";
-import { task, taskEvent, taskRun, taskEffect, taskReceipt, project, workspace } from "../database/schema.ts";
-import { getTableColumns, eq, inArray, and, desc, gt, lt, count, sql } from "drizzle-orm";
+import {
+	agentSession,
+	task,
+	taskEvent,
+	taskRun,
+	taskEffect,
+	taskReceipt,
+	project,
+	workspace,
+} from "../database/schema.ts";
+import { getTableColumns, eq, inArray, isNotNull, and, desc, gt, lt, count, sql } from "drizzle-orm";
 import { Option, Effect, Schema, Stream, PubSub } from "effect";
 import { LocalDatabase } from "../database/LocalDatabase.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
@@ -84,6 +93,12 @@ export const makeTaskStore = Effect.gen(function* () {
 								.values({ ...run, taskId: state.id, attempt, startedAt: updatedAt })
 								.onConflictDoUpdate({ target: [taskRun.taskId, taskRun.attempt], set: run });
 						}
+						// Its chat is stopped after this commit. A crash before that must not let the reset start it again.
+						if (status === "cancelled" && sessionId)
+							yield* tx
+								.update(agentSession)
+								.set({ limitPause: sql`json_set(${agentSession.limitPause}, '$.continueAtReset', json('false'))` })
+								.where(and(eq(agentSession.id, sessionId), isNotNull(agentSession.limitPause)));
 						if (["completed", "interrupted", "failed", "cancelled"].includes(status)) {
 							const outstanding = (from: string) =>
 								and(eq(taskEffect.taskId, state.id), eq(taskEffect.attempt, attempt), eq(taskEffect.status, from));

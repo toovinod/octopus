@@ -54,6 +54,7 @@ import { AgentProbeSettings } from "./AgentProbeSettings.ts";
 import { AgentEvent } from "@repo/contracts/AgentEvent";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
+import { UsageLimits } from "./UsageLimits.ts";
 import { asc, eq, sql } from "drizzle-orm";
 import { TestClock } from "effect/testing";
 import { runGit } from "../git/runGit.ts";
@@ -834,7 +835,17 @@ describe("SessionService", () => {
 				runLimited(1, (start, tempDir) =>
 					Effect.gen(function* () {
 						const id = yield* start(Effect.flatMap(addWorkspace(tempDir), (workspace) => pausedSession(workspace.id)));
-						if (closed) yield* TestClock.adjust("2 hours");
+						if (closed) {
+							// As if the daemon died after storing the turn's end and before the chat's status.
+							yield* start(
+								Effect.flatMap(LocalDatabase, (database) =>
+									database.query((db) =>
+										db.update(agentSession).set({ status: "running" }).where(eq(agentSession.id, id)),
+									),
+								),
+							);
+							yield* TestClock.adjust("2 hours");
+						}
 						yield* start(
 							Effect.gen(function* () {
 								if (!closed) yield* TestClock.adjust("61 minutes");
@@ -846,6 +857,32 @@ describe("SessionService", () => {
 					}),
 				));
 		}
+
+		test("a closed usage window survives a restart and other windows, until its account reports it open", () =>
+			runInTempDir((tempDir) =>
+				Effect.gen(function* () {
+					const run = <A, E>(program: Effect.Effect<A, E, UsageLimits>) =>
+						Effect.provide(
+							program,
+							UsageLimits.layer.pipe(
+								Layer.provide(LocalDatabase.layer),
+								Layer.provide([testDaemonConfig(tempDir), BunServices.layer]),
+							),
+						);
+					const resetsAt = "2099-01-01T00:00:00.000Z";
+					const weekly = { window: "1 week", status: "rejected", usedPercent: 100, resetsAt } as const;
+					yield* run(Effect.flatMap(UsageLimits, (limits) => limits.record("a@0", weekly)));
+					yield* run(
+						Effect.gen(function* () {
+							const limits = yield* UsageLimits;
+							yield* limits.record("a@0", { ...weekly, window: "5 hours", status: "allowed" });
+							expect(yield* limits.blockedUntil("a@0")).toBe(resetsAt);
+							yield* limits.record("a@0", { ...weekly, status: "allowed" });
+						}),
+					);
+					expect(yield* run(Effect.flatMap(UsageLimits, (limits) => limits.blockedUntil("a@0")))).toBeNull();
+				}),
+			));
 
 		test("waits for the user after continuing three times without a completed turn", () =>
 			runLimited(4, (start, tempDir) =>

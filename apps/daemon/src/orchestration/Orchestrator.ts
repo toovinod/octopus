@@ -637,9 +637,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				Effect.forkIn(scope),
 			);
 		});
+		// When the earliest queued task that waits for a usage limit can start.
 		let nextReset: number | undefined;
 		const schedule = Effect.gen(function* () {
-			nextReset = undefined;
+			let earliest: number | undefined;
 			const initial = yield* store.active;
 			for (const previous of initial) {
 				const row = yield* store.get(previous.id);
@@ -674,19 +675,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					(yield* sessions.registry.list({ version: 2, projectId: null })).instances.find((p) => p.id === instance)
 						?.authEpoch;
 				const account = `${instance}@${epoch ?? 0}`;
-				const now = yield* Clock.currentTimeMillis;
-				let reset = yield* limits.blockedUntil(account);
-				// Usage windows are in memory. Preserve a queued wait across restart until fresh evidence arrives.
-				if (
-					!reset &&
-					task.limitResetsAt &&
-					Date.parse(task.limitResetsAt) > now &&
-					!(yield* limits.windows(account)).length
-				)
-					reset = task.limitResetsAt;
+				const reset = yield* limits.blockedUntil(account);
 				if (reset !== (task.limitResetsAt ?? null)) task = yield* store.save(task, { limitResetsAt: reset }, "limit");
 				if (reset) {
-					nextReset = Math.min(nextReset ?? Infinity, Date.parse(reset));
+					earliest = Math.min(earliest ?? Infinity, Date.parse(reset));
 					continue;
 				}
 				const workspace = task.executionWorkspaceId ?? (task.isolated ? null : task.workspaceId);
@@ -700,6 +692,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (workspace) busy.add(workspace);
 				yield* start(task, deps);
 			}
+			nextReset = earliest;
 		});
 
 		const enqueue = Effect.fnUntraced(function* (
@@ -1673,7 +1666,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (delay > 0) yield* Queue.take(wake).pipe(Effect.timeoutOption(Math.min(delay, 2147483647)));
 		}).pipe(
 			Effect.andThen(lock.withPermit(schedule)),
-			Effect.catchCause(Effect.logError),
+			Effect.catchCause((cause) =>
+				Effect.gen(function* () {
+					yield* Effect.logError("Could not schedule tasks, trying again in 30 seconds", cause);
+					nextReset = (yield* Clock.currentTimeMillis) + 30_000;
+				}),
+			),
 			Effect.forever,
 			Effect.forkScoped,
 		);

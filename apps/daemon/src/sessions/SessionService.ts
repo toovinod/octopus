@@ -1237,9 +1237,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			// The process may have ended while the message was prepared. Its runtime is gone then, and the
 			// message goes to a new one.
 			const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
-			// Counted before sending, so the turn's own completion can never arrive first.
-			runtime.outstanding++;
-			yield* refreshStatus(runtime);
 			// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
 			const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
 			// A queued message dropped before its turn is never stored, so nothing will ask for its images.
@@ -1254,7 +1251,12 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const outgoing = runtime.priorConversation
 				? { ...message, priorConversation: runtime.priorConversation }
 				: message;
-			const sent = yield* runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
+			// Counted before sending, so the turn's own completion can never arrive first.
+			const count = Effect.suspend(() => {
+				runtime.outstanding++;
+				return refreshStatus(runtime);
+			});
+			const send = runtime.handle.sendMessage(outgoing, { ...queue, steer }).pipe(
 				// The turn can end between the agent saying it runs and the steer reaching it, and Codex then
 				// refuses the steer. The message waits for its own turn instead of failing.
 				Effect.catchTag("AgentProtocolError", (error) =>
@@ -1265,17 +1267,21 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						: Effect.fail(error),
 				),
 				Effect.mapError((error) => (error._tag === "SessionBusyError" ? error : toUnavailable(runtime.agent)(error))),
-				// Also on interruption, for example when the client disconnects mid-send.
-				Effect.onExit((exit) =>
-					Exit.isSuccess(exit)
-						? Effect.void
-						: Effect.gen(function* () {
-								// The process may have ended meanwhile, which already cleared the count.
-								runtime.outstanding = Math.max(0, runtime.outstanding - 1);
-								yield* refreshStatus(runtime);
-								// The message was not stored, so nothing will ever ask for its images.
-								yield* Effect.forEach(message.images, ({ path }) => removeImage(path));
-							}),
+			);
+			// Also uncounted on interruption, for example when the client disconnects mid-send.
+			const sent = yield* Effect.uninterruptibleMask((restore) =>
+				Effect.andThen(count, restore(send)).pipe(
+					Effect.onExit((exit) =>
+						Exit.isSuccess(exit)
+							? Effect.void
+							: Effect.gen(function* () {
+									// The process may have ended meanwhile, which already cleared the count.
+									runtime.outstanding = Math.max(0, runtime.outstanding - 1);
+									yield* refreshStatus(runtime);
+									// The message was not stored, so nothing will ever ask for its images.
+									yield* Effect.forEach(message.images, ({ path }) => removeImage(path));
+								}),
+					),
 				),
 			);
 			runtime.priorConversation = "";
@@ -1293,21 +1299,23 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		// Claims the pause before it sends, so Continue now and the timer cannot both send. A crash in between leaves
 		// it "continuing", which the next start turns into "uncertain".
 		const continuePaused = Effect.fn("SessionService.continuePaused")(
-			function* (sessionId: string, automatic: boolean) {
+			// The timer names the reset it waited for, so it cannot continue a newer pause by mistake.
+			function* (sessionId: string, dueReset: string | undefined) {
 				const row = yield* getRow(sessionId);
 				const pause = row.limitPause;
 				if (pause === null) return yield* new SessionNotPausedError({ sessionId, reason: "notPaused" });
-				const claim = automatic
-					? changePause(
-							sessionId,
-							sql`json_set(${setPauseState("continuing")}, '$.continued', ${pause.continued + 1})`,
-							and(continuesByItself, sql`${pauseField("resetsAt")} = ${pause.resetsAt}`),
-						)
-					: changePause(
-							sessionId,
-							setPauseState("continuing"),
-							and(inArray(pauseField("state"), ["waiting", "uncertain"]), notBusy),
-						);
+				const claim =
+					dueReset !== undefined
+						? changePause(
+								sessionId,
+								sql`json_set(${setPauseState("continuing")}, '$.continued', ${pause.continued + 1})`,
+								and(continuesByItself, sql`${pauseField("resetsAt")} = ${dueReset}`),
+							)
+						: changePause(
+								sessionId,
+								setPauseState("continuing"),
+								and(inArray(pauseField("state"), ["waiting", "uncertain"]), notBusy),
+							);
 				// A failed delivery never reached the agent, so the chat is paused as before.
 				const release = changePause(
 					sessionId,
@@ -2163,7 +2171,9 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				({ id, limitPause }) =>
 					Effect.gen(function* () {
 						if (limitPause === null || (yield* messageArrived(id))) return yield* closeCutOffHistory(id);
-						yield* updateSession(id, { status: "failed", limitPause: { ...limitPause, state: "uncertain" } });
+						// A turn that ended at the limit just before the crash sent nothing since, so its pause stands.
+						const state = limitPause.state === "continuing" ? "uncertain" : limitPause.state;
+						yield* updateSession(id, { status: "failed", limitPause: { ...limitPause, state } });
 					}),
 				{ discard: true },
 			);
@@ -2191,7 +2201,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				);
 				// Another account never takes over, so the chat stops offering to continue by itself.
 				if (!bound) return yield* setContinueAtReset(row.id, false);
-				yield* workspaceLock.starting(row.workspaceId, continuePaused(row.id, true));
+				yield* workspaceLock.starting(row.workspaceId, continuePaused(row.id, row.limitPause?.resetsAt ?? ""));
 				yield* Effect.logInfo("Continued a chat after its usage limit reset");
 			},
 			Effect.timeout(CONTINUE_TIMEOUT),
@@ -2331,7 +2341,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			// Continue now. It can start the agent, so like sendMessage it may not race an archive.
 			continueAfterLimit: (sessionId: string) =>
 				Effect.flatMap(getRow(sessionId), (row) =>
-					workspaceLock.starting(row.workspaceId, continuePaused(sessionId, false)),
+					workspaceLock.starting(row.workspaceId, continuePaused(sessionId, undefined)),
 				),
 			setContinueAtReset,
 			clearLimitPause,

@@ -18,7 +18,7 @@ Follow [Composer](../../apps/web/components/Composer.tsx) → [store](../../apps
 - At startup, a chat cut off before its message was stored becomes `uncertain`. Only the user can continue it.
 - Stopping the session turns its automatic continue off and keeps the pause. Daemon shutdown and the idle sweep leave it on.
 - A chat whose account changed or is disabled at the reset has its automatic continue turned off.
-- [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) owns the default for new pauses and each account's last reported windows, which are kept in memory only.
+- [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) owns the default for new pauses and each account's last reported windows. Only windows that refuse work are saved, so a restart still waits for their reset.
 
 ## Terms that change decisions
 

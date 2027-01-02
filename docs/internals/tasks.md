@@ -64,7 +64,7 @@ The chat owns `limitPause`. Reconciliation reads it before deciding whether a fa
 
 - Each transition to `paused` records one result delivery to the lead in the same transaction. It gives the reset time when known. A paused lead keeps incoming results pending. An idle lead with unfinished helpers stays open.
 - `task_list`, `task_status` and `task_wait` report `resetsAt`, `continueAtReset` and `uncertain` for a paused child. The wait returns immediately. Message stays pending until the chat continues and becomes idle. Redirect needs a working turn. Cancel and handoff clear the pause.
-- For queued work the scheduler checks the provider instance and credential generation. A rejected window with a future reset sets `limitResetsAt` and gives `waitingFor` the kind `limit`. The scheduler wakes on changes or the earliest reset. The stored time survives a restart even when the in-memory windows are gone.
+- For queued work the scheduler checks the provider instance and credential generation. A rejected window with a future reset sets `limitResetsAt` and gives `waitingFor` the kind `limit`. The scheduler wakes on changes or the earliest reset. [UsageLimits](../../apps/daemon/src/sessions/UsageLimits.ts) saves windows that refuse work, so the wait survives a restart.
 
 Replay covers task recovery and manual continuation. A live provider reset remains unverified.
 
