@@ -1318,7 +1318,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 											agent: a.kind,
 											environmentId: "local",
 											providerInstanceId: profile.id,
-											billing: profile.billing,
+											// A Console account signs in like a subscription, but each request costs money.
+											billing:
+												a.availability.status === "ready" && a.availability.payPerUse ? "payPerUse" : profile.billing,
 											status: a.availability.status,
 											capabilities: a.capabilities,
 											models: a.models.map((m) => ({ id: m.id, efforts: m.efforts })),

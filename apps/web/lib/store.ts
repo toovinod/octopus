@@ -1,4 +1,13 @@
 import {
+	AccountInUseError,
+	type AgentAuthMode,
+	type AgentInfo,
+	type AgentKind,
+	type AgentLoginMethod,
+	type AgentSession,
+	type ImageData,
+} from "@repo/contracts/AgentSession";
+import {
 	applyFontSize,
 	defaultSettings,
 	loadSettings,
@@ -7,7 +16,6 @@ import {
 	saveSettings,
 	writeStored,
 } from "./settings.ts";
-import type { AgentAuthMode, AgentInfo, AgentKind, AgentSession, ImageData } from "@repo/contracts/AgentSession";
 import type { ApprovalDecision, QuestionAnswers, PlanAnswer } from "@repo/contracts/AgentEvent";
 import { emptyShelf, loadShelf, saveShelf, movePin, type ThreadShelf } from "./threadShelf.ts";
 import { applyEvents, type ChatState, emptyChat, prependEvents } from "./chatReducer.ts";
@@ -28,7 +36,7 @@ import { logWarning } from "./logWarning.ts";
 import { shownPause } from "./limitPause.ts";
 import { useSyncExternalStore } from "react";
 import { toast as showToast } from "sonner";
-import { Redacted } from "effect";
+import { Redacted, Schema } from "effect";
 
 export type PanelTab = "home" | "diff" | "files" | "terminal" | "run" | "pr" | "tasks";
 
@@ -364,9 +372,12 @@ const watchSessions = () => {
 // A dropped socket ends this watch too, and the reconnect in watchSessions starts it again.
 const watchAgentLogins = () => {
 	followDaemon((daemon) => daemon.watchAgentLogins(), {
-		onItem: ({ agent, success }) => {
+		onItem: ({ agent, action, success }) => {
 			const name = agent === "claude" ? "Claude Code" : "Codex";
-			if (success) toast(`Signed in to ${name}.`, "info");
+			if (action === "signOut") {
+				// Whoever asked for it already sees why it failed.
+				if (success) toast(`Signed out of ${name}.`, "info");
+			} else if (success) toast(`Signed in to ${name}.`, "info");
 			else toast(`The ${name} sign-in did not finish. Try again.`);
 			void refreshAgents();
 		},
@@ -1225,9 +1236,29 @@ export const setAgentAuthMode = async (agent: AgentKind, mode: AgentAuthMode) =>
 	await refreshAgents();
 };
 
-export const startAgentLogin = (agent: AgentKind, providerInstanceId?: string) =>
+export const startAgentLogin = (agent: AgentKind, providerInstanceId?: string, method?: AgentLoginMethod) =>
 	attempt(() =>
-		callDaemon((daemon) => daemon.startAgentLogin({ agent, ...(providerInstanceId ? { providerInstanceId } : {}) })),
+		callDaemon((daemon) =>
+			daemon.startAgentLogin({
+				agent,
+				...(providerInstanceId ? { providerInstanceId } : {}),
+				...(method ? { method } : {}),
+			}),
+		),
+	);
+
+// Returns how many working chats hold the account when it is in use and stopRunning is not set.
+export const signOutAgent = async (agent: AgentKind, providerInstanceId?: string, stopRunning = false) =>
+	attempt(() =>
+		callDaemon((daemon) =>
+			daemon.signOutAgent({ agent, ...(providerInstanceId ? { providerInstanceId } : {}), stopRunning }),
+		).then(
+			() => 0,
+			(error: unknown) => {
+				if (Schema.is(AccountInUseError)(error)) return error.running;
+				throw error;
+			},
+		),
 	);
 
 export const submitAgentLoginCode = async (agent: AgentKind, code: string, providerInstanceId?: string) =>
