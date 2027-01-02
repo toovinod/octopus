@@ -42,6 +42,25 @@ describe("applyEvents", () => {
 		expect(done.lastSequence).toBe(6);
 	});
 
+	test("shows a handoff above the message that went to the new agent, also when it loads with an older page", () => {
+		nextSequence = 0;
+		const from = { agent: "codex", model: "a" } as const;
+		const to = { agent: "claude", model: "b" } as const;
+		const older = [
+			stored({ type: "user.message", itemId: "u1", text: "one", attachments: [] }),
+			stored({ type: "context.handedOff", from, to }),
+		];
+		const latest = [
+			stored({ type: "user.message", itemId: "u2", text: "two", attachments: [] }),
+			stored({ type: "context.handedOff", from: to, to: from }),
+			stored({ type: "user.message", itemId: "u3", text: "three", attachments: [] }),
+		];
+		const state = prependEvents(applyEvents(emptyChat("s"), latest), older);
+		expect(state.items.map((item) => item.kind)).toEqual(["user", "handoff", "user", "handoff", "user"]);
+		expect(state.items[1]).toMatchObject({ from, to });
+		expect(timelineRows(state.positions, false).keys).toEqual(state.items.map((item) => item.key));
+	});
+
 	test("streams thinking into its own item above the reply and stores the completed text", () => {
 		nextSequence = 0;
 		const state = applyEvents(emptyChat("s"), [

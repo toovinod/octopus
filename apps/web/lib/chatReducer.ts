@@ -3,6 +3,7 @@ import type {
 	AgentQuestion,
 	ApprovalDecision,
 	ApprovalOutcome,
+	ChatAgent,
 	PlanOutcome,
 	QuestionOutcome,
 	ToolCall,
@@ -55,6 +56,7 @@ export type ChatItem =
 			readonly questions: ReadonlyArray<AgentQuestion>;
 			readonly outcome: QuestionOutcome | null;
 	  }
+	| { readonly kind: "handoff"; readonly key: string; readonly from: ChatAgent; readonly to: ChatAgent }
 	| { readonly kind: "notice"; readonly key: string; readonly tone: "error" | "warning"; readonly text: string };
 
 export interface ChatState {
@@ -263,6 +265,9 @@ export const applyEvents = (state: ChatState, events: ReadonlyArray<SessionEvent
 					tone: event.willRetry ? "warning" : "error",
 					text: event.message,
 				});
+				break;
+			case "context.handedOff":
+				put({ kind: "handoff", key: `handoff:${sequence}`, from: event.from, to: event.to });
 				break;
 			case "usage.updated":
 				usage = { contextTokens: event.contextTokens, contextWindow: event.contextWindow };

@@ -65,6 +65,7 @@ import { AgentEvent } from "@repo/contracts/AgentEvent";
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
 import { UsageLimits } from "./UsageLimits.ts";
+import { isDeepStrictEqual } from "node:util";
 import { asc, eq, sql } from "drizzle-orm";
 import { TestClock } from "effect/testing";
 import { runGit } from "../git/runGit.ts";
@@ -1779,6 +1780,195 @@ describe("SessionService", () => {
 					expect(yield* sessions.list(workspaceId)).toHaveLength(1);
 					expect(claude.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
 					expect(codex.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
+				}),
+			),
+		);
+	});
+
+	test("a new agent gets the recent messages and commands, and the chat shows the handoff once", async () => {
+		const contexts: Array<string> = [];
+		const agent = (kind: AgentKind): AgentAdapter => {
+			const replay = makeReplayAdapter({ ...commandWithApproval, kind });
+			return {
+				...replay,
+				startSession: (input) =>
+					Effect.map(replay.startSession(input), (handle) => ({
+						...handle,
+						sendMessage: (message, options) => {
+							contexts.push(message.priorConversation ?? "");
+							return handle.sendMessage(message, options);
+						},
+					})),
+			};
+		};
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex: agent("codex"), claude: agent("claude") }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const database = yield* LocalDatabase;
+					const { id } = yield* addSession(tempDir);
+					const change = (kind: AgentKind) =>
+						sessions.updateSettings(id, { model: "replay", effort: null, mode: "ask" }, kind);
+					const send = (text: string) =>
+						sessions
+							.sendMessage(id, text, [], false)
+							.pipe(Effect.andThen(waitForStatus(id, "awaitingApproval")), Effect.andThen(sessions.stop(id)));
+					// Stored behind what the chat holds, while no agent runs.
+					const store = (events: ReadonlyArray<AgentEvent>) =>
+						Effect.gen(function* () {
+							const next = (yield* storedEvents(id)).length;
+							yield* database.query((db) =>
+								db.insert(sessionEvent).values(
+									events.map((event, index) => ({
+										id: `extra-${next + index}`,
+										sessionId: id,
+										sequence: next + index,
+										type: event.type,
+										payload: event,
+										createdAt: "",
+									})),
+								),
+							);
+						});
+					const command = (itemId: string, output: string): AgentEvent => ({
+						type: "tool.completed",
+						itemId,
+						tool: { kind: "command", command: "bun test", cwd: null },
+						status: "failed",
+						output,
+					});
+
+					// A switch before the first message hands nothing over.
+					yield* change("claude");
+					yield* change("codex");
+					yield* send("first prompt");
+					yield* store([command("long", `START${"x".repeat(5000)}1 fail`), command("short", "2 pass")]);
+					// Trying another agent without a message leaves no trace.
+					yield* change("claude");
+					yield* change("codex");
+					yield* change("claude");
+					yield* send("second prompt");
+					yield* send("third prompt");
+
+					const payloads = (yield* storedEvents(id)).map((row) => row.payload);
+					const handoff = {
+						type: "context.handedOff",
+						from: { agent: "codex", model: "replay" },
+						to: { agent: "claude", model: "replay" },
+					};
+					const at = payloads.findIndex((payload) => isDeepStrictEqual(payload, handoff));
+					expect(payloads[at + 1]).toMatchObject({ type: "user.message", text: "second prompt" });
+					expect((yield* storedEvents(id)).filter((row) => row.type === "context.handedOff")).toHaveLength(1);
+					expect(contexts[0]).toBe("");
+					expect(contexts[1]).toContain("first prompt");
+					expect(contexts[1]).toContain("[truncated]\\nxxx");
+					expect(contexts[1]).toContain('1 fail"');
+					expect(contexts[1]).toContain('"status":"failed","output":"2 pass"');
+					expect(contexts[1]).not.toContain("START");
+					expect(contexts[1]?.length).toBeLessThan(3000);
+					expect(contexts[2]).toBe("");
+
+					// Messages come first, so commands only get the space they leave.
+					yield* store([
+						...Array.from(
+							{ length: 10 },
+							(_, index): AgentEvent => ({
+								type: "message.completed",
+								itemId: `reply-${index}`,
+								text: `reply ${index} ${"y".repeat(7800)}`,
+							}),
+						),
+						command("late", "3 pass"),
+					]);
+					yield* change("codex");
+					yield* send("fourth prompt");
+					expect(contexts[3]?.length).toBeLessThanOrEqual(48_000);
+					expect(contexts[3]?.match(/reply \d/g)).toEqual([
+						"reply 4",
+						"reply 5",
+						"reply 6",
+						"reply 7",
+						"reply 8",
+						"reply 9",
+					]);
+					expect(contexts[3]).not.toContain("3 pass");
+				}),
+			),
+		);
+	});
+
+	test("names the model that worked last, and hands over again when the new agent never worked", async () => {
+		const contexts: Array<string> = [];
+		const codex = makeReplayAdapter(commandWithApproval);
+		const failing = makeReplayAdapter({
+			kind: "claude",
+			nativeSessionId: "claude",
+			turns: [[{ type: "turn.completed", turnId: "t", result: { status: "failed", message: "Overloaded" } }]],
+		});
+		const claude = spyOn({
+			...failing,
+			startSession: (input) =>
+				Effect.map(failing.startSession(input), (handle) => ({
+					...handle,
+					sendMessage: (message, options) => {
+						contexts.push(message.priorConversation ?? "");
+						return handle.sendMessage(message, options);
+					},
+				})),
+		});
+		const listModels: AgentAdapter["listModels"] = (input) =>
+			Effect.map(codex.listModels(input), (found) => ({
+				...found,
+				models: found.models.flatMap((model) => [model, { ...model, id: "other" }]),
+			}));
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex: { ...codex, listModels }, claude: claude.spy }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const { id } = yield* addSession(tempDir);
+					const change = (agent: AgentKind, model: string) =>
+						sessions.updateSettings(id, { model, effort: null, mode: "ask" }, agent);
+					yield* sessions.sendMessage(id, "first prompt", [], false);
+					yield* waitForStatus(id, "awaitingApproval");
+					yield* sessions.stop(id);
+					// Picked, but never sent anything.
+					yield* change("codex", "other");
+					yield* change("claude", "replay");
+					for (const prompt of ["second prompt", "third prompt"]) {
+						yield* sessions.sendMessage(id, prompt, [], false);
+						yield* waitForStatus(id, "failed");
+						yield* sessions.stop(id);
+					}
+					expect(contexts[0]).toContain("first prompt");
+					expect(contexts[1]).toContain("first prompt");
+					expect(claude.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
+					const handoffs = (yield* storedEvents(id)).filter((row) => row.type === "context.handedOff");
+					expect(handoffs.map((row) => row.payload)).toMatchObject([
+						{ from: { agent: "codex", model: "replay" }, to: { agent: "claude", model: "replay" } },
+					]);
+
+					// A copy that ends before Claude got a message does not name it, and a whole copy does.
+					yield* change("codex", "replay");
+					const second = (yield* storedEvents(id))
+						.map((row) => Schema.decodeUnknownSync(AgentEvent)(row.payload))
+						.find((event) => event.type === "user.message" && event.text === "second prompt");
+					const before = second?.type === "user.message" ? second.itemId : "";
+					for (const [cut, expected] of [
+						[before, 0],
+						[null, 1],
+					] as const) {
+						const copy = yield* sessions.fork(id, cut);
+						yield* sessions.sendMessage(copy.id, "in the copy", [], false);
+						yield* waitForStatus(copy.id, "awaitingApproval");
+						const lines = (yield* storedEvents(copy.id)).filter((row) => row.type === "context.handedOff");
+						expect(lines).toHaveLength(expected);
+					}
 				}),
 			),
 		);
