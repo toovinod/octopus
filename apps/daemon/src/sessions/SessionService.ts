@@ -2037,6 +2037,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				status: "idle",
 				nativeSessionId: null,
 				limitPause: null,
+				// Who worked last may have done so after the message this copy ends before.
+				workedBy: beforeMessageId === null ? source.workedBy : null,
 				title: `${beforeMessageId === null ? "Copy" : "Fork"} · ${source.title ?? source.agent}`.slice(0, 120),
 			};
 			const failure = yield* database.query((db) =>

@@ -1952,6 +1952,23 @@ describe("SessionService", () => {
 					expect(handoffs.map((row) => row.payload)).toMatchObject([
 						{ from: { agent: "codex", model: "replay" }, to: { agent: "claude", model: "replay" } },
 					]);
+
+					// A copy that ends before Claude got a message does not name it, and a whole copy does.
+					yield* change("codex", "replay");
+					const second = (yield* storedEvents(id))
+						.map((row) => Schema.decodeUnknownSync(AgentEvent)(row.payload))
+						.find((event) => event.type === "user.message" && event.text === "second prompt");
+					const before = second?.type === "user.message" ? second.itemId : "";
+					for (const [cut, expected] of [
+						[before, 0],
+						[null, 1],
+					] as const) {
+						const copy = yield* sessions.fork(id, cut);
+						yield* sessions.sendMessage(copy.id, "in the copy", [], false);
+						yield* waitForStatus(copy.id, "awaitingApproval");
+						const lines = (yield* storedEvents(copy.id)).filter((row) => row.type === "context.handedOff");
+						expect(lines).toHaveLength(expected);
+					}
 				}),
 			),
 		);
