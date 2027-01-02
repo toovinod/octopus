@@ -14,7 +14,9 @@ import {
 } from "@repo/contracts/TaskRpcs";
 import { callDaemon, errorMessage } from "../lib/daemonRuntime.ts";
 import { providers, taskProvider } from "../lib/providers.ts";
-import { AgentKind } from "@repo/contracts/AgentSession";
+import { AgentKind, type AgentSession } from "@repo/contracts/AgentSession";
+import { LimitPauseBar, LimitWait, ResetNote } from "./LimitPauseBar.tsx";
+import { useNow } from "../lib/useNow.ts";
 import { openTaskSession, toast, useAppState } from "../lib/store.ts";
 import { useTeam } from "./TeamActivity.tsx";
 import { taskGraph } from "../lib/taskGraph.ts";
@@ -25,7 +27,13 @@ const primary = `${button} bg-primary text-primary-foreground hover:bg-primary/9
 const shortName = (task: Task | undefined) => task?.prompt.trim().slice(0, 64);
 function WaitingLine({ task, tasks }: { readonly task: Task; readonly tasks: readonly Task[] }) {
 	const waiting = waitingFor(task, tasks);
-	if (!waiting || waiting.kind === "limit") return null;
+	if (!waiting) return null;
+	if (waiting.kind === "limit")
+		return (
+			<p className="mt-1 text-muted-foreground">
+				<LimitWait agent={task.agent} resetsAt={waiting.resetsAt} />
+			</p>
+		);
 	const [first, ...others] = waiting.tasks;
 	return (
 		<p className="mt-1 truncate text-muted-foreground">
@@ -35,8 +43,18 @@ function WaitingLine({ task, tasks }: { readonly task: Task; readonly tasks: rea
 		</p>
 	);
 }
+// A long build or test is normal, so a running command is named instead of the silence.
+function QuietLine({ quiet }: { readonly quiet: NonNullable<AgentSession["quiet"]> }) {
+	const minutes = Math.floor((useNow() - Date.parse(quiet.since)) / 60_000);
+	return quiet.command ? (
+		<p className="text-muted-foreground">Running a command for {minutes} min</p>
+	) : (
+		<p className="text-attention">No activity for {minutes} min</p>
+	);
+}
 const label = (task: Task) => `${task.prompt.trim().slice(0, 64)} · ${task.id.slice(-6)}`;
-const isActive = (task: Task) => ["queued", "starting", "running", "awaitingApproval", "blocked"].includes(task.status);
+const isActive = (task: Task) =>
+	["queued", "starting", "running", "awaitingApproval", "paused", "blocked"].includes(task.status);
 const canIntegrate = (task: Task) =>
 	task.status === "completed" && task.isolated && !!task.executionWorkspaceId && !task.checkpoint && !task.snapshot;
 const status = (task: Task) => (task.status === "awaitingApproval" ? "Needs approval" : task.status);
@@ -72,6 +90,9 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 	const graph = taskGraph(tasks);
 	const approvals = tasks.filter((t) => t.status === "awaitingApproval");
 	const current = tasks.find((t) => t.id === selected);
+	// The chat owns the pause and the silence, and the store follows it.
+	const sessions = useAppState((s) => s.sessions);
+	const currentSession = sessions[current?.sessionId ?? ""];
 	const [integration, setIntegration] = useState<{ id: string; value: TaskIntegration } | null>(null);
 	const integrable = visible && connected && current && canIntegrate(current) ? current.id : null;
 	const finishedReviews = tasks.filter((t) => t.role === "review" && t.status === "completed").length;
@@ -237,7 +258,9 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 														? "rounded bg-primary px-1.5 py-1 text-primary-foreground"
 														: task.status === "failed"
 															? "text-destructive"
-															: "text-muted-foreground"
+															: task.status === "paused"
+																? "text-attention"
+																: "text-muted-foreground"
 												}
 											>
 												{status(task)}
@@ -246,6 +269,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 										<div className="mt-1 text-muted-foreground">
 											{task.team ? "Lead" : (task.role ?? "Task")} · {task.agent} · {task.model} ·{" "}
 											{task.isolated ? "Isolated" : "Shared"}
+											{task.status === "paused" && <ResetNote session={sessions[task.sessionId ?? ""]} />}
 										</div>
 										<WaitingLine task={task} tasks={tasks} />
 										{task.parentId && <div className="mt-1 flex gap-1">Parent {link(task.parentId)}</div>}
@@ -279,6 +303,10 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 									)}
 								</h3>
 								<p className="whitespace-pre-wrap">{current.prompt}</p>
+								{current.status === "paused" && (
+									<LimitPauseBar key={current.id} session={currentSession} note=" Files and chat are kept." />
+								)}
+								{current.status === "running" && currentSession?.quiet && <QuietLine quiet={currentSession.quiet} />}
 								{(current.sessionId || current.executionWorkspaceId) && (
 									<button
 										type="button"
@@ -301,7 +329,7 @@ export function TaskPanel({ workspaceId, visible }: { workspaceId: string; visib
 												: "Open workspace"}
 									</button>
 								)}
-								{current.result && (
+								{current.result && current.status !== "paused" && (
 									<details open>
 										<summary className="cursor-pointer font-medium">Result</summary>
 										<pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2">
@@ -642,12 +670,15 @@ function Controls({
 						Retry
 					</button>
 				)}
-				{(["message", "handoff", "delegate"] as const).map((action) => (
+				{(task.status === "paused"
+					? (["message", "handoff"] as const)
+					: (["message", "handoff", "delegate"] as const)
+				).map((action) => (
 					<button
 						type="button"
 						className={button}
 						key={action}
-						disabled={action === "handoff" && active}
+						disabled={action === "handoff" && active && task.status !== "paused"}
 						aria-expanded={mode === action}
 						onClick={() => toggle(action)}
 					>
@@ -659,7 +690,7 @@ function Controls({
 						Archive worktree…
 					</button>
 				)}
-				{task.isolated && task.executionWorkspaceId && (
+				{task.status !== "paused" && task.isolated && task.executionWorkspaceId && (
 					<>
 						<button type="button" className={button} onClick={() => void checkConflicts()}>
 							Check conflicts

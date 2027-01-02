@@ -44,6 +44,7 @@ import {
 import { modeLabels, nextMode, orderedModes } from "../lib/agentModes.ts";
 import { type Suggestion, SuggestionList, suggestionOptionId, useSuggestions } from "./ComposerSuggestions.tsx";
 import { insertSuggestion, tokenAt } from "../lib/composerSuggestions.ts";
+import { LimitPauseBar } from "./LimitPauseBar.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { Hint } from "./Hint.tsx";
 import { Button } from "@repo/ui/components/button";
@@ -163,6 +164,7 @@ export const Composer = memo(
 						))}
 					</div>
 				)}
+				<LimitPauseBar session={session} className="mb-2" />
 				{/* biome-ignore lint/a11y/noStaticElementInteractions: dropping images is an extra way in, the + button is the accessible one. */}
 				<div
 					className={cn(

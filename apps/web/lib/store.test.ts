@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import { errorMessage, errorTag } from "./errorMessage.ts";
+import { pauseView, shownPause } from "./limitPause.ts";
 import { draftOf, keepDraft } from "./drafts.ts";
 import type { Follow } from "./daemonRuntime.ts";
 import { toast as sonnerToast } from "sonner";
@@ -488,6 +489,46 @@ describe("queued messages", () => {
 		await interruptSession("s");
 		expect(queuedTexts()).toEqual([]);
 	});
+});
+
+describe("a chat paused by a usage limit", () => {
+	const limitPause = { resetsAt: null, continueAtReset: false, state: "waiting", continued: 0 } as const;
+
+	test("is announced as paused, not as a failure", async () => {
+		await boot();
+		await sleep(0);
+		lastWatch()?.onItem({ ...session, id: "other", status: "running", updatedAt: "5" });
+		lastWatch()?.onItem({ ...session, id: "other", status: "failed", limitPause, updatedAt: "6" });
+		expect(getState().attention.other).toBe("paused");
+	});
+
+	test("shows its pause until it runs again, and waits only for a reset that is known and ahead", () => {
+		expect(shownPause({ status: "failed", limitPause })).toEqual(limitPause);
+		expect(shownPause({ status: "running", limitPause })).toBeNull();
+		expect(shownPause({ status: "failed", limitPause: { ...limitPause, state: "continuing" } })).toBeNull();
+
+		const now = new Date(2027, 2, 3, 15, 0).getTime();
+		const at = (day: number, hour: number) => new Date(2027, 2, day, hour, 40).toISOString();
+		const view = (resetsAt: string | null) => pauseView({ ...limitPause, resetsAt }, now);
+		expect(view(null)).toEqual({ kind: "unknownReset" });
+		expect(view(at(3, 14))).toEqual({ kind: "reset" });
+		expect(view(at(3, 16))).toMatchObject({ kind: "waiting", reset: { today: true } });
+		const tomorrow = view(at(4, 1));
+		expect(tomorrow).toMatchObject({ kind: "waiting", reset: { today: false } });
+		expect(tomorrow.kind === "waiting" && tomorrow.reset.text).toContain("4");
+		expect(pauseView({ ...limitPause, resetsAt: at(3, 16), state: "uncertain" }, now)).toEqual({ kind: "uncertain" });
+	});
+});
+
+test("shows and clears a quiet agent, though the stored chat did not change", async () => {
+	await boot();
+	await sleep(0);
+	const running = { ...session, status: "running", updatedAt: "5" };
+	lastWatch()?.onItem(running);
+	lastWatch()?.onItem({ ...running, quiet: { since: "4", command: false } });
+	expect(getState().sessions.s?.quiet).toEqual({ since: "4", command: false });
+	lastWatch()?.onItem(running);
+	expect(getState().sessions.s?.quiet).toBeUndefined();
 });
 
 describe("reconnecting after deletions", () => {
