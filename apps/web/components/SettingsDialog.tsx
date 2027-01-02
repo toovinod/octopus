@@ -729,7 +729,7 @@ const AgentAccount = ({ agent, controls }: { readonly agent: AgentInfo; controls
 			) : null}
 			{agent.authMode === "subscription" ? (
 				<div className="flex flex-col gap-1.5">
-					<div className="flex items-center gap-2">
+					<div className="flex flex-wrap items-center gap-2">
 						{agent.kind === "claude" ? (
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild>
