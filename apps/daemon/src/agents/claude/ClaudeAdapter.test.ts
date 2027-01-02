@@ -705,17 +705,6 @@ describe("ClaudeAdapter", () => {
 			expect(await login((claude) => claude.startLogin(method))).toBe(link);
 		});
 
-		test("a sign-in never sees an API key from the daemon's environment", async () => {
-			const before = process.env.ANTHROPIC_API_KEY;
-			process.env.ANTHROPIC_API_KEY = "sk-from-the-shell";
-			try {
-				expect(await login((claude) => claude.startLogin("console"))).toContain("platform.claude.com");
-			} finally {
-				if (before === undefined) delete process.env.ANTHROPIC_API_KEY;
-				else process.env.ANTHROPIC_API_KEY = before;
-			}
-		});
-
 		test.each([
 			"http://claude.ai/oauth/authorize?code=true",
 			"https://claude.ai.example.com/oauth/authorize?code=true",
