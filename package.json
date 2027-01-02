@@ -5,7 +5,7 @@
 	"scripts": {
 		"build": "turbo run build",
 		"dev": "turbo run dev",
-		"lint": "biome check . && bun scripts/sortImports.ts && bun scripts/boundaries.ts",
+		"lint": "biome check . && bun scripts/sortImports.ts && bun scripts/boundaries.ts && bun scripts/effectRules.ts",
 		"format": "bun scripts/sortImports.ts --write && biome check --write .",
 		"check-types": "turbo run check-types",
 		"prepare": "husky",
@@ -16,6 +16,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.6",
+		"@effect/tsgo": "0.80.0",
 		"husky": "9.1.7",
 		"turbo": "2.11.10",
 		"typescript": "7.0.2"
