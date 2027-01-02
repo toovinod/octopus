@@ -107,7 +107,8 @@ test("journal restores missing task and run projections, isolates receipts and c
 			const running = yield* store.save(integrated, { status: "running", sessionId: "first-session" });
 			expect(running.worktreeOutcome).toBeNull();
 			// Cancelling disarms the chat in the same commit, so a crash before it is stopped cannot restart it later.
-			const limitPause = { resetsAt: row.updatedAt, continueAtReset: true, state: "waiting", continued: 0 } as const;
+			const pause = { since: row.updatedAt, resetsAt: row.updatedAt, state: "waiting", continued: 0 } as const;
+			const limitPause = { ...pause, continueAtReset: true };
 			yield* db.query((client) => client.update(agentSession).set({ limitPause }));
 			yield* store.save(running, { status: "cancelled" });
 			const [chat] = yield* db.query((client) => client.select().from(agentSession));

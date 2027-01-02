@@ -492,7 +492,7 @@ describe("queued messages", () => {
 });
 
 describe("a chat paused by a usage limit", () => {
-	const limitPause = { resetsAt: null, continueAtReset: false, state: "waiting", continued: 0 } as const;
+	const limitPause = { since: "5", resetsAt: null, continueAtReset: false, state: "waiting", continued: 0 } as const;
 
 	test("is announced as paused, not as a failure", async () => {
 		await boot();

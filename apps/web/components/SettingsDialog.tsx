@@ -504,7 +504,7 @@ function ProviderRows({ projectId, retry }: { projectId: string | null; retry: (
 							<div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground">
 								{agent.usageWindows?.length
 									? agent.usageWindows.map((win) => (
-											<span key={win.window}>
+											<span key={`${win.window} ${win.model}`}>
 												{win.window} · {win.usedPercent === null ? win.status : `${Math.round(win.usedPercent)}% used`}
 												{win.resetsAt ? ` · resets ${new Date(win.resetsAt).toLocaleString()}` : ""}
 											</span>

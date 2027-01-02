@@ -1,5 +1,8 @@
 import type { UsageWindow } from "@repo/contracts/AgentSession";
 
+// Claude gives the windows of different models the same name, so the name alone does not tell them apart.
+export const windowKey = ({ window, model = "" }: UsageWindow) => `${window} ${model}`;
+
 // The windows that refuse work now, for one model or for any. A rejection whose reset has passed is old news.
 export const closedWindows = (windows: Iterable<UsageWindow>, now: number, forModel?: string) =>
 	[...windows].filter(

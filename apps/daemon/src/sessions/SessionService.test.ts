@@ -708,7 +708,7 @@ describe("SessionService", () => {
 				const pause = Effect.map(sessions.list(session.workspaceId), ([row]) => row?.limitPause);
 				yield* sessions.sendMessage(session.id, "go", [], false);
 				yield* waitForStatus(session.id, "failed");
-				expect(yield* pause).toEqual({ resetsAt, continueAtReset: false, state: "waiting", continued: 0 });
+				expect(yield* pause).toMatchObject({ resetsAt, continueAtReset: false, state: "waiting", continued: 0 });
 				yield* sessions.sendMessage(session.id, "again", [], false);
 				yield* waitForStatus(session.id, "idle");
 				expect(yield* pause).toBeNull();
@@ -879,7 +879,9 @@ describe("SessionService", () => {
 							expect(yield* limits.blockedUntil("a@0", "claude-opus-5-6")).toBe(resetsAt);
 							yield* limits.record("a@0", { ...weekly, status: "allowed" });
 							// A window of one model holds only that model.
-							yield* limits.record("a@0", { ...weekly, window: "7 days (Opus)", model: "opus" });
+							const own = { ...weekly, window: "7 days (with extra usage)" };
+							yield* limits.record("a@0", { ...own, model: "claude-opus-5-6" });
+							yield* limits.record("a@0", { ...own, model: "claude-sonnet-5-6", status: "allowed" });
 						}),
 					);
 					const blocked = (model: string) =>

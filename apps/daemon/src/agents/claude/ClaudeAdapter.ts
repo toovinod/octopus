@@ -56,10 +56,10 @@ import type {
 import { BashInput, ClaudeAuthStatus, ClaudeMessage, FileInput } from "./claudeMessages.ts";
 import { discoverClaudeModels, ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { type AgentSession, makeAgentSession } from "../makeAgentSession.ts";
+import { closedWindows, latestReset, windowKey } from "../closedWindows.ts";
 import { stopProcessGroup } from "../../processes/stopProcessGroup.ts";
 import { ProcessRegistry } from "../../processes/ProcessRegistry.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { closedWindows, latestReset } from "../closedWindows.ts";
 import { spawnTerminal } from "../../terminals/spawnTerminal.ts";
 import { spawnInProcessGroup } from "./spawnInProcessGroup.ts";
 import { epochSecondsToIso } from "../epochSecondsToIso.ts";
@@ -555,7 +555,7 @@ const makeMessageHandler = Effect.fnUntraced(function* (
 					resetsAt: resetsAt === undefined ? null : epochSecondsToIso(resetsAt),
 					...(model === undefined ? {} : { model }),
 				};
-				usageWindows.set(usage.window, usage);
+				usageWindows.set(windowKey(usage), usage);
 				return yield* session.emit({ type: "rateLimit.updated", ...usage });
 			}
 			default:

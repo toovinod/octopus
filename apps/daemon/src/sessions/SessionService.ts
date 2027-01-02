@@ -633,7 +633,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		// What a stored event does to the chat's usage limit pause. Undefined leaves it as it is.
-		const pauseAfter = Effect.fnUntraced(function* (sessionId: string, event: AgentEvent) {
+		const pauseAfter = Effect.fnUntraced(function* (sessionId: string, event: AgentEvent, createdAt: string) {
 			if (event.type !== "user.message" && event.type !== "turn.completed") return undefined;
 			const [row] = yield* database.query((db) =>
 				db.select({ pause: agentSession.limitPause }).from(agentSession).where(eq(agentSession.id, sessionId)),
@@ -649,6 +649,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			}
 			const continued = pause?.continued ?? 0;
 			return {
+				since: createdAt,
 				resetsAt: limit.resetsAt,
 				continueAtReset:
 					continued < MAX_AUTOMATIC_CONTINUES && (pause?.continueAtReset ?? (yield* limits.continueByDefault)),
@@ -681,7 +682,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const patch = patchOf(runtime, event);
 			const changesPause = event.type === "user.message" || event.type === "turn.completed";
 			const patched = yield* Effect.gen(function* () {
-				const limitPause = yield* pauseAfter(sessionId, event);
+				const limitPause = yield* pauseAfter(sessionId, event, createdAt);
 				return yield* insertEvents(
 					sessionId,
 					sequence,

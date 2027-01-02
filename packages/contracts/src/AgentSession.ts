@@ -17,6 +17,8 @@ export type AgentSessionStatus = typeof AgentSessionStatus.Type;
 
 // A chat whose last turn hit a plan usage limit. It keeps its files and can continue once the limit resets.
 export const LimitPause = Schema.Struct({
+	// When the turn hit the limit, which tells this pause from a later one with the same reset.
+	since: Schema.String,
 	// Null when the provider gave no reset time, so nothing can continue by itself.
 	resetsAt: Schema.NullOr(Schema.String),
 	continueAtReset: Schema.Boolean,

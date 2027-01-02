@@ -1,5 +1,5 @@
 import { LocalDatabase, type LocalDatabaseError } from "../database/LocalDatabase.ts";
-import { closedWindows, latestReset } from "../agents/closedWindows.ts";
+import { closedWindows, latestReset, windowKey } from "../agents/closedWindows.ts";
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import { UsageWindow } from "@repo/contracts/AgentSession";
 import { setting } from "../database/schema.ts";
@@ -37,13 +37,13 @@ export class UsageLimits extends Context.Service<
 			for (const [account, windows] of Object.entries(Option.getOrElse(decodeClosed(stored?.value), () => ({}))))
 				accounts.set(
 					account,
-					new Map(closedWindows(windows, yield* Clock.currentTimeMillis).map((window) => [window.window, window])),
+					new Map(closedWindows(windows, yield* Clock.currentTimeMillis).map((window) => [windowKey(window), window])),
 				);
 			return UsageLimits.of({
 				record: Effect.fnUntraced(function* (account: string, window: UsageWindow) {
 					const seen = accounts.get(account) ?? new Map<string, UsageWindow>();
-					const before = seen.get(window.window);
-					accounts.set(account, seen.set(window.window, window));
+					const before = seen.get(windowKey(window));
+					accounts.set(account, seen.set(windowKey(window), window));
 					// Agents report usage all the time, so only a window that closes, opens or moves its reset is saved.
 					const closed = window.status === "rejected";
 					if (closed === (before?.status === "rejected") && (!closed || before?.resetsAt === window.resetsAt)) return;

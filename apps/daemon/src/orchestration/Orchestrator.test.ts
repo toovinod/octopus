@@ -1640,6 +1640,11 @@ test("a restart in the middle of a redirect reports it uncertain instead of send
 }, 30000);
 
 const decodeToolReply = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+const limitTurn = (resetsAt: string) => ({
+	type: "turn.completed" as const,
+	turnId: "limited",
+	result: { status: "failed" as const, message: "limit", limit: { resetsAt } },
+});
 const limitedHelper = (resetsAt: string) =>
 	makeReplayAdapter({
 		kind: "claude",
@@ -1647,11 +1652,7 @@ const limitedHelper = (resetsAt: string) =>
 		turns: [
 			[
 				{ type: "rateLimit.updated", window: "weekly", status: "rejected", usedPercent: 100, resetsAt },
-				{
-					type: "turn.completed",
-					turnId: "limited",
-					result: { status: "failed", message: "limit", limit: { resetsAt } },
-				},
+				limitTurn(resetsAt),
 			],
 			// Waits for an approval, so a continued helper that nobody stopped stays visibly at work.
 			...commandWithApproval.turns,
@@ -1692,7 +1693,14 @@ test(
 							);
 							yield* until(sessions.findSession(workspaceId, lead), (s) => s?.status === "idle");
 							expect((yield* store.get(child.parentId ?? "")).status).toBe("running");
-							return { lead, taskId, dependent, sessionId: child.sessionId ?? "" };
+							return {
+								lead,
+								taskId,
+								dependent,
+								resetsAt,
+								sessionId: child.sessionId ?? "",
+								workspaceId: child.executionWorkspaceId ?? "",
+							};
 						}),
 					data,
 					true,
@@ -1705,7 +1713,7 @@ test(
 						claude: makeReplayAdapter({
 							kind: "claude",
 							nativeSessionId: "limited",
-							turns: [reply("continued"), reply("verified")],
+							turns: [[limitTurn(paused.resetsAt)], reply("continued"), reply("verified")],
 						}),
 						codex: {
 							...codex,
@@ -1716,7 +1724,7 @@ test(
 					Effect.gen(function* () {
 						const sessions = yield* SessionService;
 						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
-						const { lead, taskId, sessionId, dependent } = paused;
+						const { lead, taskId, sessionId, dependent, workspaceId } = paused;
 						expect((yield* store.get(taskId)).status).toBe("paused");
 						expect((yield* store.get(dependent)).status).toBe("queued");
 						const messages = (id: string) =>
@@ -1728,15 +1736,22 @@ test(
 									),
 								);
 						expect(yield* messages(sessionId)).toHaveLength(1);
+						// The same limit again is a new pause, so the lead hears about that one too.
+						const pause = sessions.findSession(workspaceId, sessionId).pipe(Effect.map((s) => s?.limitPause));
+						const first = yield* pause;
+						yield* sessions.continueAfterLimit(sessionId);
+						yield* until(pause, (p) => p?.state === "waiting" && p.since !== first?.since);
+						yield* until(store.get(taskId), (t) => t.status === "paused");
 						yield* sessions.continueAfterLimit(sessionId);
 						const done = yield* until(store.get(taskId), (t) => t.status === "completed");
 						expect(done.result).toBe("verified");
 						expect((yield* messages(sessionId)).slice(1)).toEqual([
 							expect.stringContaining("usage limit has reset"),
+							expect.stringContaining("usage limit has reset"),
 							expect.stringContaining("check once more"),
 						]);
 						yield* until(store.get(dependent), (t) => t.status === "awaitingApproval");
-						expect((yield* messages(lead)).join("").split(resetsAt)).toHaveLength(2);
+						expect((yield* messages(lead)).join("").split(resetsAt)).toHaveLength(3);
 					}),
 				);
 			}),

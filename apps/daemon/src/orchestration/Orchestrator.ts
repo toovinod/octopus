@@ -357,8 +357,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (restarting && coordinator(task) && !task.conversation)
 					yield* tools.register(session.id, (name, args) => invoke(task, name, args));
 				if (task.status !== "paused") {
-					// The lead hears once per reset, also when a continue fails before the agent got its message.
-					const key = `paused:${pause.resetsAt}`;
+					// The lead hears once per limit, also when a continue fails before the agent got its message.
+					const key = `paused:${pause.since}`;
 					const message = pause.resetsAt ? `Paused until ${pause.resetsAt}.` : "Paused. Reset time unknown.";
 					const { changes, deliveries } = yield* ending(task, "paused", message, key);
 					yield* store.commit(changes, deliveries);
