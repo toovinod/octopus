@@ -6,6 +6,7 @@ import {
 	FileSystem,
 	Layer,
 	Logger,
+	Metric,
 	Option,
 	Redacted,
 	Stream,
@@ -476,6 +477,8 @@ const runObserved = <A, E>(
 				),
 			),
 			Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({ OCTOPUS_OTLP_URL: otlpUrl })),
+			// Turns other test files ran in this process would be counted too.
+			Effect.provideService(Metric.MetricRegistry, new Map()),
 		);
 		const read = (name: string) => fs.readFileString(join(tempDir, "data", LOG_DIRECTORY_NAME, name));
 		return {
