@@ -445,7 +445,11 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 						yield* entry.authorize;
 						const accepted = yield* driver
 							.steerTurn(entry.message)
-							.pipe(Effect.match({ onFailure: () => null, onSuccess: (value) => value }));
+							.pipe(
+								Effect.catch((cause) =>
+									Effect.logWarning("A queued steer may not have arrived", cause).pipe(Effect.as(null)),
+								),
+							);
 						if (accepted === false) return "unavailable" as const;
 						// An ambiguous transport failure must not dispatch the same input again on the next turn.
 						yield* remove;
