@@ -358,7 +358,8 @@ fn spawn_daemon(
       failure = failure_reason(&event).or(failure);
       let status = status_after(&event, &token, &daemon.status.borrow(), failure.as_deref());
       match &event {
-        CommandEvent::Stdout(line) if status.is_none() => {
+        // Unfiltered, so an installed app never saves it. octopusd writes its own filtered log.
+        CommandEvent::Stdout(line) if cfg!(debug_assertions) && status.is_none() => {
           log::info!("octopusd: {}", String::from_utf8_lossy(line).trim_end())
         }
         CommandEvent::Stderr(line) => log::warn!("octopusd: {}", String::from_utf8_lossy(line).trim_end()),

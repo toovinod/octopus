@@ -173,7 +173,8 @@ yield* Effect.logError("Could not restore the checkpoint", cause).pipe(
 The daemon writes logs to `daemon.log` through an allowed list of field names.
 A field that is not on the list is dropped and counted, and an error keeps only its type, a safe message and its place in our source.
 Put a value in an annotation with an allowed name, never in the message text, because the filter does not read the message.
-stdout still gets the full, unfiltered log, and the desktop shell stores that in its own file, so the rules above still matter.
+stdout still gets the full, unfiltered log for development.
+A debug build of the desktop shell saves it and an installed one does not, but it still saves stderr, so the rules above still matter.
 [Runtime ownership](runtime.md#logs-traces-and-metrics) explains the files and how to allow a new field.
 
 ## Traces
