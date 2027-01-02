@@ -21,7 +21,8 @@ export const WorkspaceRpcHandlers = WorkspaceRpcs.toLayer(
 			Effect.forEach(terminals.shellPids(), (pid) => terminalIsBusy(pid), { concurrency: 8 }),
 		).pipe(
 			Effect.map((busy) => busy.filter(Boolean).length),
-			Effect.catchTag("PlatformError", (cause) => {
+			Effect.timeout("3 seconds"),
+			Effect.catchTag(["PlatformError", "TimeoutError"], (cause) => {
 				const first = !busyCheckFailed;
 				busyCheckFailed = true;
 				return (first ? Effect.logWarning("Could not check whether terminals are busy", cause) : Effect.void).pipe(

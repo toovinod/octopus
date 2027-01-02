@@ -28,6 +28,8 @@ const readStdin = Effect.gen(function* () {
 		Stream.splitLines,
 		Stream.peel(Sink.head()),
 		Effect.orDie,
+		// The desktop writes immediately after spawn. Only the first line is required for startup.
+		Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(new DaemonTokenMissingError()) }),
 	);
 	const token = Option.getOrElse(firstLine, () => "").trim();
 	if (token === "") {
