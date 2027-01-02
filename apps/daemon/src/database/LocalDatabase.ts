@@ -13,10 +13,8 @@ export type LocalDrizzle = SQLiteBunDrizzle.EffectSQLiteBunDatabase;
 
 type DriverError = EffectDrizzleQueryError | SqlError;
 
-const isRetryableDriverError = (error: DriverError) => {
-	const sqlError = error instanceof SqlError ? error : error.cause;
-	return sqlError instanceof SqlError && sqlError.isRetryable;
-};
+// Drizzle wraps the driver's error in one whose message holds the query's values, such as a prompt.
+const withoutValues = (error: DriverError) => (error instanceof SqlError ? error : error.cause);
 
 export class LocalDatabaseError extends Schema.TaggedError<LocalDatabaseError>()("LocalDatabaseError", {
 	// A busy or locked database is retryable. Everything else is permanent.
@@ -139,13 +137,10 @@ export class LocalDatabase extends Context.Service<
 				sql: client,
 				query: (run) =>
 					run(db).pipe(
-						Effect.mapError(
-							(cause) =>
-								new LocalDatabaseError({
-									retryable: isRetryableDriverError(cause),
-									cause,
-								}),
-						),
+						Effect.mapError((error) => {
+							const cause = withoutValues(error);
+							return new LocalDatabaseError({ retryable: cause instanceof SqlError && cause.isRetryable, cause });
+						}),
 					),
 			});
 		}),

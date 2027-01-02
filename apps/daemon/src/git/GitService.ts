@@ -638,7 +638,7 @@ export class GitService extends Context.Service<GitService>()("octopus/daemon/gi
 				.filter((line) => line.startsWith("https://"))
 				.at(-1);
 			if (url === undefined) {
-				yield* Effect.logError("gh pr create printed no URL").pipe(Effect.annotateLogs({ output }));
+				yield* Effect.logError("gh pr create printed no URL").pipe(Effect.annotateLogs({ workspaceId }));
 				return yield* new PullRequestCreateError({ branch: current.branch });
 			}
 			yield* Effect.logInfo("Opened pull request").pipe(Effect.annotateLogs({ workspaceId, url }));

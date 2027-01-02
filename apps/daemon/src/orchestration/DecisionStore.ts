@@ -224,7 +224,9 @@ const serveDecisions = Effect.gen(function* () {
 				if (error.code === "Busy") {
 					yield* Effect.sleep("100 millis");
 					yield* Queue.offer(wake, undefined);
-				} else yield* Effect.logError("Decision projection paused", error.code);
+				} else {
+					yield* Effect.logError("Decision projection paused").pipe(Effect.annotateLogs({ code: error.code }));
+				}
 			}),
 		),
 		Effect.forever,
