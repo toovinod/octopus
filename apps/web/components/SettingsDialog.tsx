@@ -655,7 +655,7 @@ const SignOut = ({ agent, onDone }: { readonly agent: AgentInfo; readonly onDone
 								(agent.kind === "claude"
 									? "This also signs you out of Claude Code in your terminal and removes its saved MCP logins and plugin secrets. "
 									: `This also signs you out of ${name} in your terminal. `)}
-							You can still read your chats, but not continue them.
+							You can continue your chats after signing in again.
 						</DialogDescription>
 					</DialogHeader>
 					<DialogFooter>

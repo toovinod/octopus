@@ -1,4 +1,9 @@
-import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
+import {
+	AgentProcessError,
+	AgentProtocolError,
+	type AgentAdapter,
+	type AgentAuthStatus,
+} from "../agents/AgentAdapter.ts";
 import { DateTime, Deferred, Effect, Fiber, FileSystem, Metric, Schedule, Schema } from "effect";
 import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
@@ -210,7 +215,14 @@ const until = <A, E, R>(read: Effect.Effect<A, E, R>, done: (a: A) => boolean, t
 const delegate = (
 	invoke: TaskInvoke,
 	requestId: string,
-	extra: { dependsOn?: string[]; coordinate?: boolean; isolation?: "isolated"; effort?: string } = {},
+	extra: {
+		dependsOn?: string[];
+		coordinate?: boolean;
+		isolation?: "isolated";
+		effort?: string;
+		agent?: "claude" | "codex";
+		model?: string;
+	} = {},
 ) =>
 	callTask(invoke, "delegate_task", { requestId, role: "research", prompt: `read ${requestId}`, ...extra }).pipe(
 		Effect.map((r) => {
@@ -881,6 +893,52 @@ test.each([
 							if (!allowed) expect(reply.text).toContain("Select the metered provider instance explicitly");
 						}
 						expect(yield* ask("exact", { providerInstanceId: "claude:subscription" })).toMatchObject({ success: true });
+					}),
+				undefined,
+				true,
+				claude,
+			),
+		);
+	},
+	30000,
+);
+
+test.each([
+	["another plan", { status: "loggedIn", account: null } as const, true],
+	["an account that pays per use", { status: "loggedIn", account: null, payPerUse: true } as const, false],
+	["nothing, as it is signed out", { status: "loggedOut" } as const, false],
+])(
+	"a lead retries a stopped helper only on a plan, after its account changed to %s",
+	(_case, next, allowed) => {
+		let status: AgentAuthStatus = { status: "loggedIn", account: null };
+		const claude: AgentAdapter = {
+			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
+			checkAuth: () => Effect.sync(() => status),
+		};
+		return runInTempDir((dir) =>
+			delegationHarness(
+				dir,
+				({ invoke }) =>
+					Effect.gen(function* () {
+						const store = yield* makeTaskStore.pipe(Effect.provide(SecureRandom.layerWebCrypto));
+						const id = yield* delegate(invoke, "helper", { agent: "claude", model: "replay" });
+						yield* until(store.get(id), (t) => t.status === "awaitingApproval");
+						yield* callTask(invoke, "task_cancel", { taskId: id });
+						status = next;
+						yield* (yield* SessionService).registry.rotate("claude", "subscription");
+						const retry = yield* callTask(invoke, "task_retry", { taskId: id, requestId: "again" });
+						expect(retry.success).toBe(allowed);
+						if (!allowed) {
+							expect(retry.text).toContain("may pay per use");
+							if (next.status === "loggedOut") return;
+							// The user may still retry it.
+							yield* (yield* Orchestrator).control(id, "retry", "");
+						}
+						const retried = yield* until(
+							store.get(id),
+							(t) => t.attempt > 1 && ["awaitingApproval", "failed"].includes(t.status),
+						);
+						expect(retried).toMatchObject({ status: "awaitingApproval", providerAuthEpoch: 1 });
 					}),
 				undefined,
 				true,

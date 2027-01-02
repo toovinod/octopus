@@ -46,10 +46,10 @@ import type { AgentSessionStatus, AgentKind, AgentMode } from "@repo/contracts/A
 import { ClaudeAdapter, ClaudeAdapterConfig } from "../agents/claude/ClaudeAdapter.ts";
 import { makeReplayAdapter, type Recording } from "../agents/replay/ReplayAdapter.ts";
 import { CredentialStore, CredentialStoreError } from "../agents/CredentialStore.ts";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { CodexAdapter, CodexAdapterConfig } from "../agents/codex/CodexAdapter.ts";
 import { DATABASE_FILE_NAME, LocalDatabase } from "../database/LocalDatabase.ts";
 import { SessionService, STREAMED_TEXT_MAX_LENGTH } from "./SessionService.ts";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { memoryCredentialStore } from "../testing/memoryCredentialStore.ts";
 import { testProcessRegistry } from "../testing/testProcessRegistry.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
@@ -838,6 +838,111 @@ describe("SessionService", () => {
 						expect(yield* pauseOf(stopped)).toMatchObject({ state: "waiting", continueAtReset: false });
 					}),
 				),
+			));
+
+		// The user signs in elsewhere while the chat waits for its reset.
+		const withSignIn = <A, E>(
+			program: (
+				signIn: (status: { readonly account: string | null; readonly payPerUse?: boolean }) => void,
+				tempDir: string,
+			) => Effect.Effect<A, E, Services>,
+		) => {
+			let status: { readonly account: string | null; readonly payPerUse?: boolean } = { account: "first@example.com" };
+			const codex: AgentAdapter = {
+				...limitedAgent("codex", 1),
+				checkAuth: () => Effect.sync(() => ({ status: "loggedIn", ...status })),
+			};
+			return runInTempDir((tempDir) =>
+				withServices(
+					join(tempDir, "data"),
+					testAgentServices({ claude: limitedAgent("claude", 0), codex }),
+				)(
+					program((next) => {
+						status = next;
+					}, tempDir),
+				).pipe(Effect.provide(TestClock.layer())),
+			);
+		};
+
+		test.each([
+			["another account", { account: "second@example.com" }],
+			["a Console account without a name", { account: null, payPerUse: true }],
+		])(
+			"does not continue by itself on %s signed in to outside Octopus",
+			(_case, next) =>
+				withSignIn((signIn, tempDir) =>
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+						yield* sessions.stop(id);
+						yield* sessions.setContinueAtReset(id, true);
+						signIn(next);
+						// The first try finds the other account, and the next one gives up.
+						yield* TestClock.adjust("20 minutes").pipe(
+							Effect.andThen(TestClock.withLive(Effect.sleep("50 millis"))),
+							Effect.andThen(pauseOf(id)),
+							Effect.repeat({ until: (pause) => pause?.continueAtReset === false, times: 60 }),
+						);
+						expect(yield* pauseOf(id)).toMatchObject({ continueAtReset: false });
+						expect(yield* sent(id)).toBe(1);
+						yield* sessions.sendMessage(id, "go on", [], false);
+						yield* until(id, "idle");
+						expect(yield* sent(id)).toBe(2);
+					}),
+				),
+			20_000,
+		);
+
+		test("a chat that starts while its account is signed out does not run", () => {
+			let checks = 0;
+			let signOut: Effect.Effect<void> = Effect.void;
+			const codex: AgentAdapter = {
+				...limitedAgent("codex", 0),
+				// The sign-out finishes after the first check has read the account.
+				checkAuth: () =>
+					++checks === 1
+						? signOut.pipe(Effect.as({ status: "loggedIn", account: "first@example.com" }))
+						: Effect.succeed({ status: "loggedOut" }),
+			};
+			return runInTempDir((tempDir) =>
+				withServices(
+					join(tempDir, "data"),
+					testAgentServices({ claude: limitedAgent("claude", 0), codex }),
+				)(
+					Effect.gen(function* () {
+						const sessions = yield* SessionService;
+						const workspaceId = (yield* addWorkspace(tempDir)).id;
+						const { id } = yield* sessions.create({ workspaceId, agent: "codex", model: "replay", effort: null });
+						signOut = sessions.registry.rotate("codex", "subscription").pipe(Effect.orDie, Effect.asVoid);
+						expect(yield* Effect.flip(sessions.sendMessage(id, "go", [], false))).toMatchObject({
+							availability: { status: "loggedOut" },
+						});
+						expect(yield* sent(id)).toBe(0);
+					}),
+				),
+			);
+		});
+
+		test("only the user moves a chat onto an account that pays per use", () =>
+			withSignIn((signIn, tempDir) =>
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
+					signIn({ account: "paid@example.com", payPerUse: true });
+					yield* sessions.registry.rotate("codex", "subscription");
+					expect(yield* Effect.flip(sessions.sendMessage(id, "a result", [], false, "agent"))).toMatchObject({
+						availability: { message: "The sign-in changed. Send a message to continue with it." },
+					});
+					expect(yield* sent(id)).toBe(1);
+					// Looking at the commands moves the chat, but it must not then continue by itself on the new account.
+					yield* sessions.stop(id);
+					yield* sessions.setContinueAtReset(id, true);
+					yield* sessions.listCommands(id);
+					expect(yield* pauseOf(id)).toMatchObject({ continueAtReset: false });
+					yield* sessions.sendMessage(id, "go on", [], false);
+					yield* until(id, "idle");
+					expect(yield* sent(id)).toBe(2);
+				}),
 			));
 
 		for (const closed of [false, true]) {
@@ -3312,7 +3417,7 @@ describe("SessionService", () => {
 		test.each(agents)(
 			"a running %s turn refuses its account's sign-out until told to stop",
 			async (agent) => {
-				await withAccounts(({ tempDir, home }) =>
+				await withAccounts(({ tempDir, home, claudeInputs }) =>
 					Effect.gen(function* () {
 						const sessions = yield* SessionService;
 						const workspace = yield* addWorkspace(tempDir);
@@ -3338,9 +3443,31 @@ describe("SessionService", () => {
 						expect(yield* sessions.list(workspace.id)).toHaveLength(1);
 						const events = yield* storedEvents(session.id);
 						expect(events.map((row) => row.type)).toContain("user.message");
-						expect((yield* Effect.flip(sessions.sendMessage(session.id, "again", [], false)))._tag).toBe(
-							"AgentUnavailableError",
-						);
+						expect(yield* Effect.flip(sessions.sendMessage(session.id, "again", [], false))).toMatchObject({
+							availability: { status: "loggedOut" },
+						});
+
+						// After the next sign-in it goes on with the agent's own conversation.
+						rmSync(join(home(agent), agent === "claude" ? "signed-out" : "logouts"));
+						yield* sessions.registry.rotate(agent, "subscription");
+						yield* sessions.sendMessage(session.id, "approve", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						if (agent === "claude") {
+							expect(claudeInputs.map((input) => input.resumeId)).toEqual([undefined, "thread-replay"]);
+						}
+
+						// A chat that works keeps its sign-in until the turn ends, and then its agent is replaced.
+						yield* sessions.registry.rotate(agent, "subscription");
+						expect(yield* Effect.flip(sessions.sendMessage(session.id, "more", [], false))).toMatchObject({
+							availability: { message: expect.stringContaining("The sign-in changed while this chat works") },
+						});
+						const asked = (yield* storedEvents(session.id)).filter((row) => row.type === "approval.requested").at(-1);
+						const { requestId } = (asked ?? { payload: {} }).payload as { requestId: string };
+						yield* sessions.respondToApproval(session.id, requestId, "allowOnce");
+						yield* waitForStatus(session.id, "idle");
+						yield* sessions.sendMessage(session.id, "approve", [], false);
+						yield* waitForStatus(session.id, "awaitingApproval");
+						if (agent === "claude") expect(claudeInputs).toHaveLength(3);
 					}),
 				);
 			},

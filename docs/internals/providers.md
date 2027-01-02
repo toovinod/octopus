@@ -8,7 +8,7 @@ An agent kind selects an adapter. A model belongs to that adapter. The [local re
 
 The daemon writes `providerRegistry.v2` in SQLite settings. Updates compare the expected registry revision inside a write transaction. On a conflict reload before editing. Enablement grants neither login nor workspace access. The desktop discovery RPC returns the registry and adapter inventory. The agent tool filters this inventory to enabled current routes and omits account names. API mode checks local key presence and CLI availability. Discovery cannot establish paid model access.
 
-[SessionService](../../apps/daemon/src/sessions/SessionService.ts) records the route and credential generation on creation and provider change. Check these again before sending queued work. A successful Octopus login or key change advances the corresponding generation. Start a new conversation if the binding is stale. Discovery and subscription startup compare a digest of the reported account label with the binding for that generation. A changed label invalidates old bindings. An absent or unchanged label cannot prove identity. Recheck after external CLI changes.
+[SessionService](../../apps/daemon/src/sessions/SessionService.ts) records the route and credential generation on creation and provider change. Check these again before sending queued work. A successful Octopus login or key change advances the corresponding generation. The next message of a chat with a stale binding moves the chat to the current sign-in and resumes the native conversation, since the CLI keeps it in the account's folder. A chat that is still working refuses the message until its turn ends. A paused chat with a stale binding does not continue by itself. A message from another agent of the team does not move a chat onto an account that pays per use, and a lead cannot retry a helper onto one. Discovery and subscription startup compare a digest of the reported account label with the binding for that generation. A changed label advances the generation too, so chats move the same way. An absent or unchanged label cannot prove identity. Recheck after external CLI changes.
 
 ## Signing in and out
 
@@ -19,7 +19,7 @@ A Console sign-in stores an API key that claude manages itself. `claude auth sta
 `signOutAgent` signs one account out with `claude auth logout` or the app-server's `account/logout`. Only the desktop RPC offers it. Never add it to the [agent tools](../../apps/daemon/src/agents/TaskTools.ts).
 
 - It refuses while a turn runs on the account, unless the caller sets `stopRunning`. New turns on the account are refused until it ends.
-- It drops the account's waiting sign-in and closes its idle agents. Chats and history stay, but a chat bound to the old credential generation cannot continue.
+- It drops the account's waiting sign-in and closes its idle agents. Chats and history stay, and continue after the next sign-in.
 - It reads the login again afterwards. The generation advances only when the login is gone. A failed sign-out is reported even then.
 - It never touches a stored API key, or a key the user gave Codex itself.
 - `watchAgentLogins` reports it with `action: "signOut"`, so clients refresh.

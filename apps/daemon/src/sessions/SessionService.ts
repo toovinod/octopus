@@ -308,6 +308,19 @@ const continuesByItself = and(
 	notBusy,
 );
 
+const signInChanged = (agent: AgentKind) =>
+	new AgentUnavailableError({
+		agent,
+		availability: { status: "unknown", message: "The sign-in changed. Send a message to continue with it." },
+	});
+
+// What tells one account from another. A Console account may have no name, or the same one as a plan.
+const identityOf = (auth: Extract<AgentAuthStatus, { status: "loggedIn" }>) =>
+	auth.payPerUse ? `${auth.account ?? ""} (pays per use)` : auth.account;
+
+// Who a message is from: the user, another agent of its team, or the timer that continues a paused chat.
+type MessageSender = "user" | "agent" | "timer";
+
 const statusOf = (runtime: Runtime): AgentSessionStatus =>
 	runtime.approvals.size > 0 ? "awaitingApproval" : runtime.outstanding > 0 ? "running" : runtime.resting;
 
@@ -1022,18 +1035,20 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				Effect.ensuring(Effect.sync(() => signingOut.delete(instance))),
 			);
 		});
-		// Whether work on the agent's own sign-in costs money per request. Also true when nobody can tell.
-		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind) {
+		// How work on a sign-in is billed. Without an instance it is the agent's own sign-in.
+		const billingOf = Effect.fn("SessionService.billingOf")(function* (agent: AgentKind, instance?: string) {
 			const { timeout } = yield* AgentProbeSettings;
-			const status = yield* adapters[agent].checkAuth({ mode: "subscription" }).pipe(
+			const status = yield* Effect.gen(function* () {
+				const profile = instance && named(instance) ? { profileDir: yield* privateHome(instance) } : {};
+				return yield* adapters[agent].checkAuth({ mode: "subscription", ...profile });
+			}).pipe(
 				Effect.timeout(timeout),
 				Effect.catch((cause) =>
 					Effect.logWarning("Could not check how an account is billed", cause).pipe(Effect.as(null)),
 				),
 			);
-			return (
-				status === null || status.status === "unknown" || (status.status === "loggedIn" && status.payPerUse === true)
-			);
+			if (status?.status === "loggedIn") return status.payPerUse ? ("payPerUse" as const) : ("plan" as const);
+			return status?.status === "loggedOut" ? ("loggedOut" as const) : ("unknown" as const);
 		});
 
 		// A client that disconnects must not leave an account signed out with its chats still bound to it.
@@ -1221,6 +1236,46 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 			return profile;
 		});
+		// A new sign-in or key takes over the account's chats: the next message moves its chat to it. The CLI keeps a
+		// conversation in the account's folder, so the agent goes on where it was. Callers hold the chat's process lock.
+		// Only what the user does may move it onto any account. A message from a helper or a lead never moves it onto one
+		// that pays per use, and a paused chat that continues by itself never moves.
+		const moveToCurrentSignIn = Effect.fnUntraced(function* (row: SessionRow, sender: MessageSender) {
+			const { authEpoch } = yield* checkProfile(
+				row.workspaceId,
+				row.agent,
+				row.authMode,
+				row.providerInstanceId ?? undefined,
+			);
+			if (row.providerAuthEpoch === null || row.providerAuthEpoch === authEpoch) return row;
+			if (
+				sender === "timer" ||
+				(sender === "agent" &&
+					row.authMode === "subscription" &&
+					(yield* billingOf(row.agent, instanceOf(row))) !== "plan")
+			)
+				return yield* signInChanged(row.agent);
+			const runtime = runtimes.get(row.id);
+			if (runtime !== undefined) {
+				if (isBusy(runtime.status) || runtime.outstanding > 0)
+					return yield* new AgentUnavailableError({
+						agent: row.agent,
+						availability: {
+							status: "unknown",
+							message: "The sign-in changed while this chat works. Wait for it to finish or stop it, then send again.",
+						},
+					});
+				// It still runs on the old sign-in.
+				yield* stopRuntime(runtime);
+			}
+			yield* updateSession(row.id, { providerAuthEpoch: authEpoch });
+			// Agreed to for the sign-in before.
+			if (row.limitPause !== null) yield* changePause(row.id, setContinues(false));
+			yield* Effect.logInfo("Moved a chat to the account's current sign-in").pipe(
+				Effect.annotateLogs({ sessionId: row.id, agent: row.agent }),
+			);
+			return yield* getRow(row.id);
+		});
 		const validateSelection = Effect.fnUntraced(function* (
 			row: Pick<SessionRow, "agent" | "model" | "effort" | "providerInstanceId" | "authMode">,
 			runtimeAuth?: AgentAuth,
@@ -1258,7 +1313,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 		});
 
-		const startRuntime = Effect.fnUntraced(function* (row: SessionRow) {
+		const startRuntime = Effect.fnUntraced(function* (found: SessionRow, sender: MessageSender) {
+			let row = found;
 			const target = yield* workspaceTrust(row.workspaceId);
 			// An archived worktree folder is gone, and an archived in-place workspace should stay quiet.
 			if (target.status === "archived") {
@@ -1268,34 +1324,44 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			let auth: AgentAuth = yield* authFor(row);
 			if (auth.mode === "subscription") {
 				const { timeout } = yield* AgentProbeSettings;
-				const status = yield* adapters[row.agent].checkAuth(auth).pipe(
-					Effect.timeoutOrElse({
-						duration: timeout,
-						orElse: () =>
-							Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
-					}),
-					Effect.catch(unavailableAfterFailure(row.agent)),
-				);
-				if (status.status !== "loggedIn")
-					return yield* new AgentUnavailableError({ agent: row.agent, availability: fromAuthStatus(status) });
+				const signedIn = Effect.gen(function* () {
+					const status = yield* adapters[found.agent].checkAuth(auth).pipe(
+						Effect.timeoutOrElse({
+							duration: timeout,
+							orElse: () =>
+								Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
+						}),
+						Effect.catch(unavailableAfterFailure(found.agent)),
+					);
+					if (status.status !== "loggedIn")
+						return yield* new AgentUnavailableError({ agent: found.agent, availability: fromAuthStatus(status) });
+					return status;
+				});
+				let status = yield* signedIn;
+				const identity = identityOf(status);
 				if (
-					status.account &&
-					!(yield* registry
-						.observe(binding.id, binding.authEpoch, status.account)
-						.pipe(
-							Effect.catch((cause) =>
-								Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
-							),
-						))
+					identity &&
+					!(yield* registry.observe(binding.id, binding.authEpoch, identity).pipe(
+						Effect.tapError((cause) => Effect.logWarning("Could not verify the provider identity", cause)),
+						Effect.mapError(
+							() =>
+								new AgentUnavailableError({
+									agent: row.agent,
+									availability: {
+										status: "unknown",
+										message: "Could not check which account is signed in. Try again.",
+									},
+								}),
+						),
+					))
 				) {
+					// Someone signed in to another account, here or outside Octopus.
 					forgetModels(row.agent);
-					return yield* new AgentUnavailableError({
-						agent: row.agent,
-						availability: {
-							status: "unknown",
-							message: "Provider account changed. Check Settings and start a new conversation.",
-						},
-					});
+					row = yield* moveToCurrentSignIn(row, sender);
+					// It can also have been a sign-out in Octopus.
+					status = yield* signedIn;
+					// Or changed once more since the move allowed it.
+					if (sender === "agent" && status.payPerUse) return yield* signInChanged(row.agent);
 				}
 				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}
@@ -1374,14 +1440,14 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			return runtime;
 		});
 
-		const ensureRuntime = Effect.fnUntraced(function* (sessionId: string) {
+		const ensureRuntime = Effect.fnUntraced(function* (sessionId: string, sender: MessageSender = "user") {
 			const existing = runtimes.get(sessionId);
 			if (existing !== undefined) {
 				if (!existing.ending) return existing;
 				// Its last events and status must be saved before the replacement reads them.
 				yield* Deferred.await(existing.done);
 			}
-			const row = yield* getRow(sessionId);
+			const row = yield* moveToCurrentSignIn(yield* getRow(sessionId), sender);
 			if (maintenance.updating.has(row.agent))
 				return yield* new AgentUnavailableError({
 					agent: row.agent,
@@ -1389,7 +1455,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				});
 			const key = row.agent + ":" + row.id;
 			maintenance.starting.add(key);
-			return yield* startRuntime(row).pipe(
+			return yield* startRuntime(row, sender).pipe(
 				Effect.ensuring(
 					Effect.sync(() => {
 						maintenance.starting.delete(key);
@@ -1458,11 +1524,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			text: string,
 			images: ReadonlyArray<ImageData>,
 			steer: boolean,
+			sender: MessageSender = "user",
 		) {
-			const boundRow = yield* getRow(sessionId);
-			yield* verifyBinding(boundRow);
+			yield* verifyBinding(yield* moveToCurrentSignIn(yield* getRow(sessionId), sender));
 			if (images.length > 0) yield* checkImagesSupported(sessionId);
-			const current = yield* ensureRuntime(sessionId);
+			const current = yield* ensureRuntime(sessionId, sender);
 			const message = {
 				id: yield* newId.pipe(Effect.provide(services)),
 				text,
@@ -1470,7 +1536,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			};
 			// The process may have ended while the message was prepared. Its runtime is gone then, and the
 			// message goes to a new one.
-			const runtime = current.ending ? yield* ensureRuntime(sessionId) : current;
+			const runtime = current.ending ? yield* ensureRuntime(sessionId, sender) : current;
+			// Starting the agent can have moved the chat to another sign-in.
+			const boundRow = yield* getRow(sessionId);
 			// Taken when the message's turn starts, so a queued message's checkpoint holds the turns before it.
 			const beforeTurn = saveTurnCheckpoint(sessionId, message.id);
 			// A queued message dropped before its turn is never stored, so nothing will ask for its images.
@@ -1578,7 +1646,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						if ((yield* claim) === undefined) {
 							return yield* new SessionNotPausedError({ sessionId, reason: "running" });
 						}
-						yield* restore(deliver(sessionId, CONTINUE_MESSAGE, [], false)).pipe(Effect.onError(() => release));
+						yield* restore(
+							deliver(sessionId, CONTINUE_MESSAGE, [], false, dueReset === undefined ? "user" : "timer"),
+						).pipe(Effect.onError(() => release));
 					}),
 				);
 			},
@@ -2323,15 +2393,13 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				yield* Effect.logWarning("Could not check agent sign-in", auth.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),
 				);
-			if (
-				authMode === "subscription" &&
-				view &&
-				Result.isSuccess(auth) &&
-				auth.success.status === "loggedIn" &&
-				auth.success.account
-			) {
+			const identity =
+				authMode === "subscription" && Result.isSuccess(auth) && auth.success.status === "loggedIn"
+					? identityOf(auth.success)
+					: null;
+			if (view && identity) {
 				const unchanged = yield* registry
-					.observe(id, view.authEpoch, auth.success.account)
+					.observe(id, view.authEpoch, identity)
 					.pipe(
 						Effect.catch((cause) =>
 							Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
@@ -2588,7 +2656,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			fork: (id: string, before: string | null) =>
 				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			authModeOf,
-			mayPayPerUse,
+			billingOf,
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			findSession: (workspaceId: string, id: string) =>

@@ -416,7 +416,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									Effect.gen(function* () {
 										const latest = yield* store.get(task.id);
 										if (terminal(latest) || latest.attempt !== task.attempt) return;
-										yield* sessions.sendMessage(session.id, body, [], false);
+										yield* sessions.sendMessage(session.id, body, [], false, "agent");
 									}),
 								)
 								.pipe(Effect.result);
@@ -603,7 +603,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								// Cancellation closes pending launches. Never reopen one after losing the claim.
 								if (!ids.length || !(yield* store.mark(ids, "dispatching", ["pending"])).length) return;
 
-								yield* sessions.sendMessage(id, prompt, [], false);
+								yield* sessions.sendMessage(id, prompt, [], false, "agent");
 								yield* store.mark(ids, "sent", ["dispatching"]);
 							}
 						}),
@@ -984,6 +984,19 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					if (task.executionWorkspaceId && maintenance.has(task.executionWorkspaceId))
 						return yield* rejectTask("busy", "Workspace operation in progress.");
 					const response = command?.response ?? "Queued.";
+					// The account may have been signed in again since, and a retry means to use it as it is now.
+					const { instances } = yield* sessions.registry.list({ version: 2, projectId: null });
+					const epoch = instances.find((p) => p.id === task.providerInstanceId)?.authEpoch;
+					if (
+						owner &&
+						task.billing === "subscription" &&
+						epoch !== task.providerAuthEpoch &&
+						(yield* sessions.billingOf(task.agent, task.providerInstanceId)) !== "plan"
+					)
+						return yield* rejectTask(
+							"notAllowed",
+							"The account's sign-in changed and it is signed out or may pay per use. Delegate again and name the provider instance.",
+						);
 					yield* stopSession(task);
 					yield* store.save(
 						task,
@@ -993,6 +1006,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							result: "",
 							cancelledBySessionId: null,
 							failedDependencyId: null,
+							...(task.providerAuthEpoch === undefined || epoch === undefined ? {} : { providerAuthEpoch: epoch }),
 							retryText: owner ? text : "",
 							messages: note(task, `Prior attempt ${task.attempt}: ${task.result}`),
 						},
@@ -1462,10 +1476,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								const { billing } = instance;
 								if (agent !== current.agent && input.providerInstanceId !== instance.id) {
 									if (billing === "subscription" && metered === undefined)
-										return sessions.mayPayPerUse(agent).pipe(
-											Effect.flatMap((paid) =>
+										return sessions.billingOf(agent).pipe(
+											Effect.flatMap((found) =>
 												Effect.sync(() => {
-													metered = paid;
+													// Also when nobody can tell.
+													metered = found === "payPerUse" || found === "unknown";
 												}),
 											),
 										);
