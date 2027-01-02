@@ -42,10 +42,15 @@ const allowedFields = new Set([
 // A second check for an allowed field that is given the wrong value: a sentence or a path never fits.
 const SAFE_TEXT = /^[\w.:-]{1,100}$/;
 
+// Octopus makes every ID. A caller can send any word as one, and a failed lookup would record it.
+const OWN_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+
 const isSafeValue = (name: string, value: unknown): value is string | number | boolean =>
 	typeof value === "string"
-		? // Codex names its methods like "turn/start".
-			SAFE_TEXT.test(name === "method" ? value.replace("/", ".") : value)
+		? name.endsWith("Id")
+			? OWN_ID.test(value)
+			: // Codex names its methods like "turn/start".
+				SAFE_TEXT.test(name === "method" ? value.replace("/", ".") : value)
 		: typeof value === "number" || typeof value === "boolean";
 
 export type SafeFields = Record<string, string | number | boolean>;
@@ -72,7 +77,7 @@ const NO_SAFE_DETAILS = "details left out";
 
 // The packaged daemon's stack traces hold paths relative to apps/daemon, and the others absolute ones.
 const SOURCE_ROOTS = [join(import.meta.dir, ".."), "src"].map((root) => root.replaceAll(/[^\w/]/g, "\\$&"));
-const OWN_FRAME = new RegExp(`^\\s*at .*?\\(?(?:${SOURCE_ROOTS.join("|")})/([\\w./-]+\\.ts:\\d+)`, "m");
+const OWN_FRAME = new RegExp(`^\\s*at (?:[^/\\n]* )?\\(?(?:${SOURCE_ROOTS.join("|")})/([\\w./-]+\\.ts:\\d+)`, "m");
 
 const locate = (error: Error) => {
 	const stack = error.stack ?? "";

@@ -186,8 +186,15 @@ class SafeSpan implements Tracer.Span {
 	}
 }
 
+// A request can name its own parent span, with any text as its IDs.
+const hasOwnIds = ({ traceId, spanId }: Tracer.AnySpan) =>
+	/^[\da-f]{32}$/.test(traceId) && /^[\da-f]{16}$/.test(spanId);
+
 const makeTracer = (file: LogFile, inner: Tracer.Tracer) =>
-	Tracer.make({ span: (options) => new SafeSpan(inner.span({ ...options, links: [] }), file) });
+	Tracer.make({
+		span: (options) =>
+			new SafeSpan(inner.span({ ...options, parent: Option.filter(options.parent, hasOwnIds), links: [] }), file),
+	});
 
 const writeMetrics = (file: LogFile) => {
 	let last = "";

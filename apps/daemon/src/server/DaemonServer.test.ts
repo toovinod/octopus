@@ -1,5 +1,17 @@
+import {
+	ConfigProvider,
+	Effect,
+	Exit,
+	Fiber,
+	FileSystem,
+	Layer,
+	Logger,
+	Option,
+	Redacted,
+	Stream,
+	Tracer,
+} from "effect";
 import { LOG_DIRECTORY_NAME, LOG_FILE_NAME, Observability, TRACE_FILE_NAME } from "../observability/Observability.ts";
-import { ConfigProvider, Effect, Exit, Fiber, FileSystem, Layer, Logger, Option, Redacted, Stream } from "effect";
 import { TEST_ORIGIN, TEST_TOKEN, testDaemonConfig } from "../testing/testDaemonConfig.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
 import { makeReplayAdapter, type Recording } from "../agents/replay/ReplayAdapter.ts";
@@ -398,6 +410,8 @@ const MARKERS = {
 	branch: "markerbranch",
 	commitMessage: "markercommit",
 	hookOutput: "markerhook",
+	unknownId: "markerid",
+	traceId: "markertrace",
 	token: TEST_TOKEN,
 };
 
@@ -440,7 +454,7 @@ const runObserved = <A, E>(
 				listModels: () =>
 					Effect.fail(
 						new AgentProtocolError({
-							message: `${MARKERS.failure}\n    at ${MARKERS.failure} (src/${MARKERS.failure}.ts:1:1)`,
+							message: `${MARKERS.failure}\n    at ${MARKERS.failure} (/${MARKERS.project}/src/${MARKERS.failure}.ts:1:1)`,
 							cause: { code: -32000, message: MARKERS.failure },
 						}),
 					),
@@ -509,6 +523,9 @@ describe("Observability", () => {
 				yield* sendAndWait(client, sessionId, 2);
 				yield* client.setAgentApiKey({ agent: "claude", apiKey: Redacted.make(MARKERS.apiKey) });
 				yield* client.listAgents();
+				yield* Effect.flip(
+					client.sendMessage({ sessionId: MARKERS.unknownId, text: MARKERS.prompt, images: [], steer: false }),
+				).pipe(Effect.withParentSpan(Tracer.externalSpan({ traceId: MARKERS.traceId, spanId: MARKERS.traceId })));
 				yield* fs.writeFileString(
 					join(path, ".git", "hooks", "pre-commit"),
 					`#!/bin/sh\necho ${MARKERS.hookOutput} >&2; exit 1`,
@@ -532,6 +549,7 @@ describe("Observability", () => {
 		expect(files.log).toContain('"message":"git commit failed"');
 		expect(files.log).toMatch(/"type":"GitCommandError","message":"exitCode=1","at":"git\/runGit\.ts:\d+"/);
 		expect(files.log).toContain('"type":"Error","message":"code=-32000"');
+		expect(files.trace).toContain("SessionNotFoundError");
 		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"success"/);
 		expect(files.trace).toMatch(/"name":"SessionService.turn","durationMs":[\d.]+,"outcome":"failure"/);
 		expect(files.trace).toContain('"name":"octopus.turn.duration","agent":"codex","outcome":"failed","count":1');
