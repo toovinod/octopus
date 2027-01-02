@@ -1052,13 +1052,15 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				const settingsError = (cause: unknown) =>
 					new AgentProcessError({ message: "Could not change the chat's settings.", cause });
 				const setModelAndEffort = ({ model, effort }: { readonly model: string; readonly effort: string | null }) =>
-					Effect.tryPromise({
-						try: async () => {
-							await run.setModel(model);
-							await run.setEffort(Option.getOrNull(decodeEffort(effort)));
-						},
-						catch: settingsError,
-					});
+					Effect.tryPromise({ try: () => run.setModel(model), catch: settingsError }).pipe(
+						control,
+						Effect.andThen(
+							Effect.tryPromise({
+								try: () => run.setEffort(Option.getOrNull(decodeEffort(effort))),
+								catch: settingsError,
+							}).pipe(control),
+						),
+					);
 
 				const sendMessage = ({ text, images }: UserMessage) =>
 					Effect.gen(function* () {
@@ -1096,7 +1098,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 									Effect.tryPromise({
 										try: () => run.setPermissionMode(permissionModes[next.mode]),
 										catch: settingsError,
-									}),
+									}).pipe(control),
 								),
 								// The caller keeps the stored settings when this fails, so claude goes back to them too.
 								Effect.tapError(() =>
@@ -1108,7 +1110,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 								),
 							);
 							yield* Ref.set(settings, { model: next.model, effort: next.effort, mode: next.mode });
-						}).pipe(control),
+						}),
 					listCommands: Effect.tryPromise({
 						try: () => run.supportedCommands(),
 						catch: (cause) => new AgentProcessError({ message: "Could not list Claude Code's commands.", cause }),
