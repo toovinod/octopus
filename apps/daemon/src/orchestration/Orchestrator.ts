@@ -991,11 +991,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						owner &&
 						task.billing === "subscription" &&
 						epoch !== task.providerAuthEpoch &&
-						(yield* sessions.mayPayPerUse(task.agent, task.providerInstanceId))
+						(yield* sessions.billingOf(task.agent, task.providerInstanceId)) !== "plan"
 					)
 						return yield* rejectTask(
 							"notAllowed",
-							"The account was signed in again and may pay per use. Delegate again and name the provider instance.",
+							"The account's sign-in changed and it is signed out or may pay per use. Delegate again and name the provider instance.",
 						);
 					yield* stopSession(task);
 					yield* store.save(
@@ -1476,10 +1476,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								const { billing } = instance;
 								if (agent !== current.agent && input.providerInstanceId !== instance.id) {
 									if (billing === "subscription" && metered === undefined)
-										return sessions.mayPayPerUse(agent).pipe(
-											Effect.flatMap((paid) =>
+										return sessions.billingOf(agent).pipe(
+											Effect.flatMap((found) =>
 												Effect.sync(() => {
-													metered = paid;
+													// Also when nobody can tell.
+													metered = found === "payPerUse" || found === "unknown";
 												}),
 											),
 										);

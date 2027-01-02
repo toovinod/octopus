@@ -308,6 +308,16 @@ const continuesByItself = and(
 	notBusy,
 );
 
+const signInChanged = (agent: AgentKind) =>
+	new AgentUnavailableError({
+		agent,
+		availability: { status: "unknown", message: "The sign-in changed. Send a message to continue with it." },
+	});
+
+// What tells one account from another. A Console account may have no name, or the same one as a plan.
+const identityOf = (auth: Extract<AgentAuthStatus, { status: "loggedIn" }>) =>
+	auth.payPerUse ? `${auth.account ?? ""} (pays per use)` : auth.account;
+
 // Who a message is from: the user, another agent of its team, or the timer that continues a paused chat.
 type MessageSender = "user" | "agent" | "timer";
 
@@ -1025,9 +1035,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				Effect.ensuring(Effect.sync(() => signingOut.delete(instance))),
 			);
 		});
-		// Whether work on a sign-in costs money per request. Also true when nobody can tell. Without an instance it is the
-		// agent's own sign-in.
-		const mayPayPerUse = Effect.fn("SessionService.mayPayPerUse")(function* (agent: AgentKind, instance?: string) {
+		// How work on a sign-in is billed. Without an instance it is the agent's own sign-in.
+		const billingOf = Effect.fn("SessionService.billingOf")(function* (agent: AgentKind, instance?: string) {
 			const { timeout } = yield* AgentProbeSettings;
 			const status = yield* Effect.gen(function* () {
 				const profile = instance && named(instance) ? { profileDir: yield* privateHome(instance) } : {};
@@ -1038,9 +1047,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.logWarning("Could not check how an account is billed", cause).pipe(Effect.as(null)),
 				),
 			);
-			return (
-				status === null || status.status === "unknown" || (status.status === "loggedIn" && status.payPerUse === true)
-			);
+			if (status?.status === "loggedIn") return status.payPerUse ? ("payPerUse" as const) : ("plan" as const);
+			return status?.status === "loggedOut" ? ("loggedOut" as const) : ("unknown" as const);
 		});
 
 		// A client that disconnects must not leave an account signed out with its chats still bound to it.
@@ -1242,12 +1250,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (row.providerAuthEpoch === null || row.providerAuthEpoch === authEpoch) return row;
 			if (
 				sender === "timer" ||
-				(sender === "agent" && row.authMode === "subscription" && (yield* mayPayPerUse(row.agent, instanceOf(row))))
+				(sender === "agent" &&
+					row.authMode === "subscription" &&
+					(yield* billingOf(row.agent, instanceOf(row))) !== "plan")
 			)
-				return yield* new AgentUnavailableError({
-					agent: row.agent,
-					availability: { status: "unknown", message: "The sign-in changed. Send a message to continue with it." },
-				});
+				return yield* signInChanged(row.agent);
 			const runtime = runtimes.get(row.id);
 			if (runtime !== undefined) {
 				if (isBusy(runtime.status) || runtime.outstanding > 0)
@@ -1331,9 +1338,10 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					return status;
 				});
 				let status = yield* signedIn;
+				const identity = identityOf(status);
 				if (
-					status.account &&
-					!(yield* registry.observe(binding.id, binding.authEpoch, status.account).pipe(
+					identity &&
+					!(yield* registry.observe(binding.id, binding.authEpoch, identity).pipe(
 						Effect.tapError((cause) => Effect.logWarning("Could not verify the provider identity", cause)),
 						Effect.mapError(
 							() =>
@@ -1352,6 +1360,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					row = yield* moveToCurrentSignIn(row, sender);
 					// It can also have been a sign-out in Octopus.
 					status = yield* signedIn;
+					// Or changed once more since the move allowed it.
+					if (sender === "agent" && status.payPerUse) return yield* signInChanged(row.agent);
 				}
 				if (status.payPerUse) auth = { ...auth, payPerUse: true };
 			}
@@ -2383,15 +2393,13 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 				yield* Effect.logWarning("Could not check agent sign-in", auth.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),
 				);
-			if (
-				authMode === "subscription" &&
-				view &&
-				Result.isSuccess(auth) &&
-				auth.success.status === "loggedIn" &&
-				auth.success.account
-			) {
+			const identity =
+				authMode === "subscription" && Result.isSuccess(auth) && auth.success.status === "loggedIn"
+					? identityOf(auth.success)
+					: null;
+			if (view && identity) {
 				const unchanged = yield* registry
-					.observe(id, view.authEpoch, auth.success.account)
+					.observe(id, view.authEpoch, identity)
 					.pipe(
 						Effect.catch((cause) =>
 							Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
@@ -2648,7 +2656,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			fork: (id: string, before: string | null) =>
 				Effect.flatMap(getRow(id), (row) => workspaceLock.starting(row.workspaceId, fork(row, before))),
 			authModeOf,
-			mayPayPerUse,
+			billingOf,
 			create: (...args: Parameters<typeof create>) => workspaceLock.starting(args[0].workspaceId, create(...args)),
 			list,
 			findSession: (workspaceId: string, id: string) =>

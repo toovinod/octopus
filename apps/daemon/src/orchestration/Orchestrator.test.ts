@@ -1,4 +1,9 @@
-import { AgentProcessError, AgentProtocolError, type AgentAdapter } from "../agents/AgentAdapter.ts";
+import {
+	AgentProcessError,
+	AgentProtocolError,
+	type AgentAdapter,
+	type AgentAuthStatus,
+} from "../agents/AgentAdapter.ts";
 import { DateTime, Deferred, Effect, Fiber, FileSystem, Metric, Schedule, Schema } from "effect";
 import { makeReplayAdapter, type ReplayControl } from "../agents/replay/ReplayAdapter.ts";
 import { commandWithApproval, testAgentServices } from "../testing/testAgentServices.ts";
@@ -899,15 +904,16 @@ test.each([
 );
 
 test.each([
-	["a plan", false],
-	["an account that pays per use", true],
+	["another plan", { status: "loggedIn", account: null } as const, true],
+	["an account that pays per use", { status: "loggedIn", account: null, payPerUse: true } as const, false],
+	["nothing, as it is signed out", { status: "loggedOut" } as const, false],
 ])(
-	"a lead retries a stopped helper after a new sign-in to %s only when that is not billed per use",
-	(_case, payPerUse) => {
-		let paid = false;
+	"a lead retries a stopped helper only on a plan, after its account changed to %s",
+	(_case, next, allowed) => {
+		let status: AgentAuthStatus = { status: "loggedIn", account: null };
 		const claude: AgentAdapter = {
 			...makeReplayAdapter({ ...commandWithApproval, kind: "claude" }),
-			checkAuth: () => Effect.sync(() => ({ status: "loggedIn", account: null, payPerUse: paid })),
+			checkAuth: () => Effect.sync(() => status),
 		};
 		return runInTempDir((dir) =>
 			delegationHarness(
@@ -918,12 +924,13 @@ test.each([
 						const id = yield* delegate(invoke, "helper", { agent: "claude", model: "replay" });
 						yield* until(store.get(id), (t) => t.status === "awaitingApproval");
 						yield* callTask(invoke, "task_cancel", { taskId: id });
-						paid = payPerUse;
+						status = next;
 						yield* (yield* SessionService).registry.rotate("claude", "subscription");
 						const retry = yield* callTask(invoke, "task_retry", { taskId: id, requestId: "again" });
-						expect(retry.success).toBe(!payPerUse);
-						if (payPerUse) {
+						expect(retry.success).toBe(allowed);
+						if (!allowed) {
 							expect(retry.text).toContain("may pay per use");
+							if (next.status === "loggedOut") return;
 							// The user may still retry it.
 							yield* (yield* Orchestrator).control(id, "retry", "");
 						}

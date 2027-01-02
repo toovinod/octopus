@@ -843,11 +843,11 @@ describe("SessionService", () => {
 		// The user signs in elsewhere while the chat waits for its reset.
 		const withSignIn = <A, E>(
 			program: (
-				signIn: (status: { readonly account: string; readonly payPerUse?: boolean }) => void,
+				signIn: (status: { readonly account: string | null; readonly payPerUse?: boolean }) => void,
 				tempDir: string,
 			) => Effect.Effect<A, E, Services>,
 		) => {
-			let status: { readonly account: string; readonly payPerUse?: boolean } = { account: "first@example.com" };
+			let status: { readonly account: string | null; readonly payPerUse?: boolean } = { account: "first@example.com" };
 			const codex: AgentAdapter = {
 				...limitedAgent("codex", 1),
 				checkAuth: () => Effect.sync(() => ({ status: "loggedIn", ...status })),
@@ -864,16 +864,19 @@ describe("SessionService", () => {
 			);
 		};
 
-		test(
-			"does not continue by itself on an account signed in to outside Octopus",
-			() =>
+		test.each([
+			["another account", { account: "second@example.com" }],
+			["a Console account without a name", { account: null, payPerUse: true }],
+		])(
+			"does not continue by itself on %s signed in to outside Octopus",
+			(_case, next) =>
 				withSignIn((signIn, tempDir) =>
 					Effect.gen(function* () {
 						const sessions = yield* SessionService;
 						const id = yield* pausedSession((yield* addWorkspace(tempDir)).id);
 						yield* sessions.stop(id);
 						yield* sessions.setContinueAtReset(id, true);
-						signIn({ account: "second@example.com" });
+						signIn(next);
 						// The first try finds the other account, and the next one gives up.
 						yield* TestClock.adjust("20 minutes").pipe(
 							Effect.andThen(TestClock.withLive(Effect.sleep("50 millis"))),
