@@ -48,6 +48,7 @@ import { CredentialStore, CredentialStoreError } from "../agents/CredentialStore
 import { DATABASE_FILE_NAME, LocalDatabase } from "../database/LocalDatabase.ts";
 import { SessionService, STREAMED_TEXT_MAX_LENGTH } from "./SessionService.ts";
 import { makeTestRepository } from "../testing/makeTestRepository.ts";
+import { CodexAdapterConfig } from "../agents/codex/CodexAdapter.ts";
 import { WorkspaceService } from "../workspaces/WorkspaceService.ts";
 import { saveDatabaseImage } from "../testing/saveDatabaseImage.ts";
 import { testDaemonConfig } from "../testing/testDaemonConfig.ts";
@@ -2870,6 +2871,30 @@ describe("SessionService", () => {
 			),
 		);
 	});
+
+	test("a hung CLI probe cannot keep the provider update lock", async () => {
+		await runInTempDir((dir) => {
+			const executable = join(dir, "codex");
+			return withServices(join(dir, "data"))(
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					yield* fs.writeFileString(executable, '#!/bin/sh\necho $$ > "$0.pid"\ntrap "" TERM\nexec sleep 60\n');
+					yield* fs.chmod(executable, 0o700);
+					const sessions = yield* SessionService;
+					const update = sessions.providerCli({ agent: "codex", updateFrom: "1.0.0" });
+					expect((yield* update).state).toBe("failed");
+					const pid = Number(yield* fs.readFileString(`${executable}.pid`));
+					expect(pid).toBeGreaterThan(1);
+					expect(() => process.kill(pid, 0)).toThrow();
+					yield* fs.writeFileString(executable, "#!/bin/sh\nexit 1\n");
+					expect((yield* sessions.providerCli({ agent: "codex", updateFrom: null })).state).toBe("unknown");
+				}),
+			).pipe(
+				Effect.provideService(CodexAdapterConfig, { executable }),
+				Effect.provideService(AgentProbeSettings, { timeout: Duration.millis(300) }),
+			);
+		});
+	}, 8000);
 
 	test("an agent that never answers its probe is reported, not waited on", async () => {
 		const claude: AgentAdapter = {

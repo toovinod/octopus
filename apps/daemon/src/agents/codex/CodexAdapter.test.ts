@@ -7,7 +7,9 @@ import { TurnWatchdogSettings } from "../makeAgentSession.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
 import { CodexRequestSettings } from "./codexRpcClient.ts";
 import { userMessage } from "../../testing/userMessage.ts";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { BunServices } from "@effect/platform-bun";
+import { tmpdir } from "node:os";
 
 const fakeCodex = `${import.meta.dir}/fixtures/fakeCodex.ts`;
 const newSession: StartSessionInput = {
@@ -56,6 +58,29 @@ const requestIdOf = (events: ReadonlyArray<AgentEvent>) => {
 };
 
 describe("CodexAdapter", () => {
+	test("a stalled version probe is reaped before login fails", async () => {
+		const dir = mkdtempSync(`${tmpdir()}/codex-version-`);
+		const executable = `${dir}/codex`;
+		try {
+			await Bun.write(executable, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 60\n');
+			chmodSync(executable, 0o700);
+			const error = await runWithCodex(
+				Effect.flatMap(CodexAdapter, (codex) => codex.startLogin).pipe(
+					Effect.provideService(CodexRequestSettings, { timeout: Duration.millis(250) }),
+					Effect.timeout("3 seconds"),
+					Effect.flip,
+				),
+				executable,
+			);
+			const pid = Number(await Bun.file(`${executable}.pid`).text());
+			expect(pid).toBeGreaterThan(1);
+			expect(() => process.kill(pid, 0)).toThrow();
+			expect(error).toMatchObject({ _tag: "AgentProcessError", cause: { _tag: "TimeoutError" } });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("only leads advertise and answer dynamic task tools", async () => {
 		const run = (input: StartSessionInput) =>
 			runSession(

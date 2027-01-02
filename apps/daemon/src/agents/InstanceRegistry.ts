@@ -26,7 +26,12 @@ const registry = Schema.Struct({ revision: rev, profiles: Schema.Array(entry), r
 type Registry = typeof registry.Type;
 const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(registry));
 const failure = (code: RegistryError["code"]) => new RegistryError({ code });
-const storage = (e: SqlError | RegistryError) => (e instanceof RegistryError ? e : failure("Storage"));
+const storage = (cause: SqlError | RegistryError) =>
+	cause instanceof RegistryError
+		? Effect.fail(cause)
+		: Effect.logWarning("Provider registry storage failed", cause).pipe(
+				Effect.andThen(Effect.fail(failure("Storage"))),
+			);
 const key = "providerRegistry.v2";
 
 export const makeInstanceRegistry = Effect.gen(function* () {
@@ -50,12 +55,15 @@ export const makeInstanceRegistry = Effect.gen(function* () {
 		),
 	};
 	yield* sql`INSERT INTO setting(key,value) VALUES(${key},${JSON.stringify(initial)}) ON CONFLICT(key) DO NOTHING`.pipe(
-		Effect.mapError(storage),
+		Effect.catch(storage),
 	);
 	const read = Effect.gen(function* () {
 		const [row] = yield* sql<{ value: string }>`SELECT value FROM setting WHERE key=${key}`;
 		if (!row) return yield* failure("Storage");
-		return yield* decode(row.value).pipe(Effect.mapError(() => failure("Storage")));
+		return yield* decode(row.value).pipe(
+			Effect.tapError((cause) => Effect.logWarning("Could not decode the provider registry", cause)),
+			Effect.mapError(() => failure("Storage")),
+		);
 	});
 	const view = (state: Registry, projectId: string | null): RegistryView => ({
 		revision: state.revision,
@@ -86,7 +94,7 @@ export const makeInstanceRegistry = Effect.gen(function* () {
 		Effect.gen(function* () {
 			yield* check(version, projectId);
 			return view(yield* read, projectId);
-		}).pipe(Effect.mapError(storage));
+		}).pipe(Effect.catch(storage));
 	const update = (change: (state: Registry) => Effect.Effect<Registry, RegistryError | SqlError>) =>
 		sql
 			.withTransaction(
@@ -98,7 +106,7 @@ export const makeInstanceRegistry = Effect.gen(function* () {
 					return next;
 				}),
 			)
-			.pipe(Effect.mapError(storage));
+			.pipe(Effect.catch(storage));
 	// Bind a reported account to one credential generation without exposing it through the registry.
 	const observe = Effect.fnUntraced(function* (id: string, epoch: number, account: string) {
 		const fingerprint = createHash("sha256").update(id).update("\0").update(account.trim().toLowerCase()).digest("hex");

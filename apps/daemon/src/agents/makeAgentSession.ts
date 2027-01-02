@@ -258,8 +258,11 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 	const syntheticTurnId = Effect.map(makeUniqueId, (id) => `octopus-${id}`);
 
 	const failTurn = (error: AgentError) =>
-		Effect.flatMap(syntheticTurnId, (turnId) =>
-			emit({ type: "turn.completed", turnId, result: { status: "failed", message: error.message } }),
+		Effect.logWarning("Could not start an agent turn", error).pipe(
+			Effect.andThen(syntheticTurnId),
+			Effect.flatMap((turnId) =>
+				emit({ type: "turn.completed", turnId, result: { status: "failed", message: error.message } }),
+			),
 		);
 
 	// Returns once the running turn has sent nothing for the idle timeout, outside approvals, then stops it.
@@ -442,7 +445,11 @@ export const makeAgentSession = Effect.fnUntraced(function* (capabilities: Agent
 						yield* entry.authorize;
 						const accepted = yield* driver
 							.steerTurn(entry.message)
-							.pipe(Effect.match({ onFailure: () => null, onSuccess: (value) => value }));
+							.pipe(
+								Effect.catch((cause) =>
+									Effect.logWarning("A queued steer may not have arrived", cause).pipe(Effect.as(null)),
+								),
+							);
 						if (accepted === false) return "unavailable" as const;
 						// An ambiguous transport failure must not dispatch the same input again on the next turn.
 						yield* remove;

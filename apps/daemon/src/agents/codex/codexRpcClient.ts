@@ -173,10 +173,9 @@ export const makeCodexRpcClient = Effect.fn("makeCodexRpcClient")(function* (com
 	);
 
 	yield* handle.stderr.pipe(
-		Stream.decodeText(),
-		Stream.splitLines,
-		Stream.runForEach((line) => Effect.logDebug("codex stderr", line)),
-		Effect.ignore,
+		// Drain diagnostics without recording arbitrary provider output. Only stdout carries protocol messages.
+		Stream.runDrain,
+		Effect.catch((cause) => Effect.logWarning("Could not drain Codex stderr", cause)),
 		Effect.forkScoped,
 	);
 

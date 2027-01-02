@@ -36,7 +36,9 @@ export const listListeningPorts = Effect.fn("listListeningPorts")(
 		const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 		// Neither tool's exit code helps: both exit 1 when nothing matches.
 		const read = (command: string, args: ReadonlyArray<string>) =>
-			spawner.string(ChildProcess.make(command, args, { env: { LC_ALL: "C" }, extendEnv: true }));
+			spawner.string(
+				ChildProcess.make(command, args, { env: { LC_ALL: "C" }, extendEnv: true, forceKillAfter: "1 second" }),
+			);
 		const pids = (yield* read("pgrep", ["-g", String(processGroup)]))
 			.split("\n")
 			.filter((line) => line.trim() !== "")
@@ -51,7 +53,8 @@ export const listListeningPorts = Effect.fn("listListeningPorts")(
 			yield* read("lsof", ["-a", "-p", pids.join(","), "-iTCP", "-sTCP:LISTEN", "-Fn", "-P", "-n"]),
 		);
 	},
-	Effect.catchTag("PlatformError", (cause) =>
+	Effect.timeout("3 seconds"),
+	Effect.catchTag(["PlatformError", "TimeoutError"], (cause) =>
 		Effect.logWarning("Could not list listening ports", cause).pipe(Effect.as([])),
 	),
 );

@@ -340,6 +340,12 @@ const fromAuthStatus = (auth: AgentAuthStatus): AgentAvailability => {
 const toUnavailable = (agent: AgentKind) => (error: AgentError) =>
 	new AgentUnavailableError({ agent, availability: toAvailability(error) });
 
+const unavailableAfterFailure = (agent: AgentKind) => (cause: AgentError) =>
+	Effect.logWarning("Agent operation failed", cause).pipe(
+		Effect.annotateLogs({ agent }),
+		Effect.andThen(Effect.fail(toUnavailable(agent)(cause))),
+	);
+
 const decodeEventOption = Schema.decodeUnknownOption(AgentEvent);
 const decodeMediaType = Schema.decodeUnknownOption(ImageMediaType);
 
@@ -369,17 +375,21 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const limits = yield* UsageLimits;
 		const named = (id: string) => id.includes(":subscription:");
 		const directory = (id: string) => join(dataDir, "provider-profiles", id.split(":").at(-1) ?? "");
-		const privateHome = Effect.fnUntraced(function* (id: string) {
-			if (!/^(codex|claude):subscription:[a-f0-9-]{36}$/.test(id)) return yield* Effect.fail("invalid");
-			const dir = directory(id);
-			yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
-			if (
-				(yield* fs.realPath(dir)) !== join(yield* fs.realPath(dataDir), "provider-profiles", id.split(":").at(-1) ?? "")
-			)
-				return yield* Effect.fail("invalid");
-			yield* fs.chmod(dir, 0o700);
-			return dir;
-		});
+		const privateHome = Effect.fnUntraced(
+			function* (id: string) {
+				if (!/^(codex|claude):subscription:[a-f0-9-]{36}$/.test(id)) return yield* Effect.fail("invalid");
+				const dir = directory(id);
+				yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+				if (
+					(yield* fs.realPath(dir)) !==
+					join(yield* fs.realPath(dataDir), "provider-profiles", id.split(":").at(-1) ?? "")
+				)
+					return yield* Effect.fail("invalid");
+				yield* fs.chmod(dir, 0o700);
+				return dir;
+			},
+			Effect.tapError((cause) => Effect.logWarning("Could not prepare the private provider directory", cause)),
+		);
 		const runtimes = new Map<string, Runtime>();
 		const processLocks = yield* RcMap.make({ lookup: (_sessionId: string) => Semaphore.make(1) });
 		// A send and a stop must agree on which process owns the session, even as other sessions start or stop.
@@ -414,7 +424,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						forgetModels(result.agent);
 						yield* registry
 							.rotate(result.agent, "subscription", result.instanceId)
-							.pipe(Effect.catch(() => Effect.logWarning("Could not advance provider sign-in epoch")));
+							.pipe(Effect.catch((cause) => Effect.logWarning("Could not advance provider sign-in epoch", cause)));
 					}
 					yield* PubSub.publish(agentLogins, { agent: result.agent, success: result.success });
 				}),
@@ -971,6 +981,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					availability: { status: "unknown", message: "Invalid provider instance." },
 				});
 			const apiKey = yield* credentials.get(slot).pipe(
+				Effect.tapError((cause) => Effect.logWarning("Could not read the provider credential", cause)),
 				Effect.catchTag("CredentialStoreError", () => {
 					deniedKeys.add(agent);
 					return Effect.fail(
@@ -1117,13 +1128,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						}
 					: {}),
 			};
-			const { timeout } = yield* AgentProbeSettings;
 			const { models } = yield* modelsOf(row.agent, runtimeAuth ?? auth, id).pipe(
-				Effect.timeoutOrElse({
-					duration: timeout,
-					orElse: () => Effect.fail(new AgentProcessError({ message: "Model discovery timed out.", cause: null })),
-				}),
-				Effect.mapError(toUnavailable(row.agent)),
+				Effect.catch(unavailableAfterFailure(row.agent)),
 			);
 			const selected = models.find((m) => m.id === row.model);
 			if (!selected || (row.effort !== null && !selected.efforts.includes(row.effort)))
@@ -1152,7 +1158,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						orElse: () =>
 							Effect.fail(new AgentProcessError({ message: "Account verification timed out.", cause: null })),
 					}),
-					Effect.mapError(toUnavailable(row.agent)),
+					Effect.catch(unavailableAfterFailure(row.agent)),
 				);
 				if (status.status !== "loggedIn")
 					return yield* new AgentUnavailableError({ agent: row.agent, availability: fromAuthStatus(status) });
@@ -1160,7 +1166,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					status.account &&
 					!(yield* registry
 						.observe(binding.id, binding.authEpoch, status.account)
-						.pipe(Effect.orElseSucceed(() => false)))
+						.pipe(
+							Effect.catch((cause) =>
+								Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
+							),
+						))
 				) {
 					forgetModels(row.agent);
 					return yield* new AgentUnavailableError({
@@ -1208,7 +1218,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						auth,
 						...(row.nativeSessionId === null ? {} : { resumeId: row.nativeSessionId }),
 					})
-					.pipe(Scope.provide(scope), Effect.mapError(toUnavailable(row.agent)));
+					.pipe(Scope.provide(scope), Effect.catch(unavailableAfterFailure(row.agent)));
 				const nextSequence = yield* nextSequenceOf(row.id);
 				const history = nextSequence && row.nativeSessionId === null ? yield* priorConversation(row.id) : "";
 
@@ -1275,7 +1285,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			yield* verifyBinding(row);
 			const auth = yield* authFor(row);
 			const { models } = yield* modelsOf(row.agent, auth, row.providerInstanceId ?? undefined).pipe(
-				Effect.mapError(toUnavailable(row.agent)),
+				Effect.catch(unavailableAfterFailure(row.agent)),
 			);
 			const model = models.find((candidate) => candidate.id === row.model);
 			// An unlisted model is left to the agent, which knows its own models best.
@@ -1350,7 +1360,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const authorize = verifyBinding(boundRow).pipe(
 				Effect.asVoid,
 				Effect.mapError(
-					() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+					(cause) => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause }),
 				),
 			);
 			const queue = { beforeTurn, discard, authorize };
@@ -1371,6 +1381,11 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 								Effect.andThen(runtime.handle.sendMessage(outgoing, queue)),
 							)
 						: Effect.fail(error),
+				),
+				Effect.tapError((error) =>
+					error._tag === "SessionBusyError"
+						? Effect.void
+						: Effect.logWarning("Could not send the agent message", error),
 				),
 				Effect.mapError((error) => (error._tag === "SessionBusyError" ? error : toUnavailable(runtime.agent)(error))),
 			);
@@ -1480,13 +1495,13 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				const prepare = saveTurnCheckpoint(sessionId, id).pipe(
 					Effect.andThen(verifyBinding(row)),
 					Effect.mapError(
-						() => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause: null }),
+						(cause) => new AgentProcessError({ message: "Provider unavailable or disabled before dispatch.", cause }),
 					),
 					Effect.asVoid,
 				);
 				return yield* runtime.handle
 					.steerMessage({ id, text, images: [] }, prepare)
-					.pipe(Effect.mapError(toUnavailable(runtime.agent)));
+					.pipe(Effect.catch(unavailableAfterFailure(runtime.agent)));
 			},
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
@@ -1494,7 +1509,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		const listCommands = Effect.fn("SessionService.listCommands")(
 			function* (sessionId: string) {
 				const runtime = yield* ensureRuntime(sessionId);
-				return yield* runtime.handle.listCommands.pipe(Effect.mapError(toUnavailable(runtime.agent)));
+				return yield* runtime.handle.listCommands.pipe(Effect.catch(unavailableAfterFailure(runtime.agent)));
 			},
 			(effect, sessionId) => withProcessLock(sessionId, effect),
 		);
@@ -2122,13 +2137,27 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 		);
 
 		// Never populate the current cache from a probe that finished after a login change.
-		const modelsOf = (kind: AgentKind, auth: AgentAuth, instance = profileId(kind, auth.mode)) => {
-			if (auth.mode === "apiKey") return adapters[kind].listModels(auth);
+		const modelsOf = (
+			kind: AgentKind,
+			auth: AgentAuth,
+			instance = profileId(kind, auth.mode),
+			timeoutMessage = "Model discovery timed out.",
+		) => {
+			// Image validation also reads the catalog, outside discovery and startup.
+			const list = Effect.flatMap(AgentProbeSettings, ({ timeout }) =>
+				adapters[kind].listModels(auth).pipe(
+					Effect.timeout(timeout),
+					Effect.mapError((cause) =>
+						cause._tag === "TimeoutError" ? new AgentProcessError({ message: timeoutMessage, cause }) : cause,
+					),
+				),
+			);
+			if (auth.mode === "apiKey") return list;
 			const generation = generations.get(kind) ?? 0;
 			const key = `${instance}:${generation}`;
 			const cached = modelCache.get(key);
 			if (cached !== undefined) return Effect.succeed(cached);
-			return adapters[kind].listModels(auth).pipe(
+			return list.pipe(
 				Effect.tap((models) =>
 					Effect.sync(() => {
 						if ((generations.get(kind) ?? 0) === generation) modelCache.set(key, models);
@@ -2142,19 +2171,11 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			const authMode = profile?.billing ?? (yield* authModeOf(kind));
 			const hasApiKey = authMode === "apiKey" && (yield* readSetting(keySetting(kind))) === "yes";
 			const { timeout } = yield* AgentProbeSettings;
-			const withDeadline = <A, E, R>(probe: Effect.Effect<A, E, R>) =>
-				probe.pipe(
-					Effect.timeoutOrElse({
-						duration: timeout,
-						orElse: () =>
-							Effect.fail(
-								new AgentProcessError({ message: "The agent did not answer in time. Try again.", cause: null }),
-							),
-					}),
-				);
+			const timeoutMessage = "The agent did not answer in time. Try again.";
 			// Also run in API key mode: it is what finds a missing or mismatched CLI.
 			// Discovery uses the CLI without injecting a secret. Its login never establishes API key readiness.
 			const id = profile?.id ?? profileId(kind, authMode);
+			// Registry storage errors are logged at the SQL and decoding boundaries. Discovery can still show other profiles.
 			const view =
 				profile ??
 				(yield* registry
@@ -2173,7 +2194,17 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 					defaultModel: "",
 				});
 			const probeAuth = { mode: "subscription", ...(profileDir ? { profileDir: profileDir.value } : {}) } as const;
-			const auth = yield* Effect.result(withDeadline(adapter.checkAuth(probeAuth)));
+			const auth = yield* adapter.checkAuth(probeAuth).pipe(
+				Effect.timeout(timeout),
+				Effect.mapError((cause) =>
+					cause._tag === "TimeoutError" ? new AgentProcessError({ message: timeoutMessage, cause }) : cause,
+				),
+				Effect.result,
+			);
+			if (Result.isFailure(auth))
+				yield* Effect.logWarning("Could not check agent sign-in", auth.failure).pipe(
+					Effect.annotateLogs({ agent: kind }),
+				);
 			if (
 				authMode === "subscription" &&
 				view &&
@@ -2183,10 +2214,14 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			) {
 				const unchanged = yield* registry
 					.observe(id, view.authEpoch, auth.success.account)
-					.pipe(Effect.orElseSucceed(() => false));
+					.pipe(
+						Effect.catch((cause) =>
+							Effect.logWarning("Could not verify the provider identity", cause).pipe(Effect.as(false)),
+						),
+					);
 				if (!unchanged) forgetModels(kind);
 			}
-			const listed = yield* Effect.result(withDeadline(modelsOf(kind, probeAuth, id)));
+			const listed = yield* Effect.result(modelsOf(kind, probeAuth, id, timeoutMessage));
 			if (Result.isFailure(listed)) {
 				yield* Effect.logWarning("Could not list agent models, showing none", listed.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),
@@ -2455,7 +2490,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 						if (!runtime || runtime.ending) return "missing" as const;
 						const result = yield* runtime.handle
 							.changeQueuedMessage(id, change)
-							.pipe(Effect.mapError(toUnavailable(runtime.agent)));
+							.pipe(Effect.catch(unavailableAfterFailure(runtime.agent)));
 						if (result === "steered" || result === "deleted" || result === "uncertain") {
 							runtime.outstanding = Math.max(0, runtime.outstanding - 1);
 							if (result === "deleted" && runtime.outstanding === 0) yield* pauseIfUnsent(sessionId);

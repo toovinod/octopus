@@ -11,9 +11,17 @@ export const processStartTime = Effect.fn("processStartTime")(function* (pid: nu
 	const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 	const output = yield* spawner
 		.string(
-			ChildProcess.make("ps", ["-o", "lstart=", "-p", `${pid}`], { env: { LC_ALL: "C", TZ: "UTC" }, extendEnv: true }),
+			ChildProcess.make("ps", ["-o", "lstart=", "-p", `${pid}`], {
+				env: { LC_ALL: "C", TZ: "UTC" },
+				extendEnv: true,
+				forceKillAfter: "1 second",
+			}),
 		)
-		.pipe(Effect.option);
+		.pipe(
+			Effect.timeout("3 seconds"),
+			Effect.tapError((cause) => Effect.logWarning("Could not confirm the recorded process start time", cause)),
+			Effect.option,
+		);
 	return Option.flatMap(output, (text) => DateTime.make(text.trim()));
 });
 

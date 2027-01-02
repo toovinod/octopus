@@ -56,7 +56,11 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 					Effect.gen(function* () {
 						if (!initialize && !withoutGit) return yield* new NotAGitRepositoryError({ path });
 						// Refuse bare repositories, damaged metadata and linked worktrees. Never remove user files on failure.
-						const names = yield* fs.readDirectory(path).pipe(Effect.mapError(() => new ProjectCreateError({ path })));
+						const failed = (cause: unknown) =>
+							Effect.logWarning("Could not initialize the project folder", cause).pipe(
+								Effect.andThen(Effect.fail(new ProjectCreateError({ path }))),
+							);
+						const names = yield* fs.readDirectory(path).pipe(Effect.catchTag("PlatformError", failed));
 						if (
 							names.some((name) => name.toLowerCase() === ".git") ||
 							(names.includes("HEAD") && names.includes("objects"))
@@ -64,22 +68,25 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 							return yield* new NotAGitRepositoryError({ path });
 						if (withoutGit) return null;
 						yield* runGit(path, ["init", "--template=", "--initial-branch=main"]).pipe(
-							Effect.catchTag("GitCommandError", () => Effect.fail(new ProjectCreateError({ path }))),
+							Effect.catchTag("GitCommandError", failed),
 						);
 						return yield* runGit(path, ["rev-parse", "--show-toplevel"]).pipe(
-							Effect.catchTag("GitCommandError", () => Effect.fail(new ProjectCreateError({ path }))),
+							Effect.catchTag("GitCommandError", failed),
 						);
 					}),
 				),
 			);
-			const repositoryPath =
-				repository ?? (yield* fs.realPath(path).pipe(Effect.mapError(() => new ProjectFolderNotFoundError({ path }))));
+			const resolveFolder = fs.realPath(path).pipe(
+				Effect.tapError((cause) => Effect.logWarning("Could not resolve the project folder", cause)),
+				Effect.mapError(() => new ProjectFolderNotFoundError({ path })),
+			);
+			const repositoryPath = repository ?? (yield* resolveFolder);
 			const [existing] = yield* database.query((db) =>
 				db.select().from(project).where(eq(project.path, repositoryPath)),
 			);
 			if (initialize && !withoutGit && existing?.kind !== "folder") {
 				// A parent that became a repository since would be added beside this folder's project, which would stay as it was.
-				const folder = yield* fs.realPath(path).pipe(Effect.mapError(() => new ProjectFolderNotFoundError({ path })));
+				const folder = yield* resolveFolder;
 				if (folder !== repositoryPath) {
 					const added = yield* database.query((db) =>
 						db.$count(project, and(eq(project.path, folder), eq(project.kind, "folder"))),
@@ -206,7 +213,15 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 			const giveUp = (cause: GitCommandError | GitSpawnError) =>
 				Effect.logError("Could not create a repository", cause).pipe(
 					// The folder is new and holds nothing of the user's, so it goes too.
-					Effect.andThen(fs.remove(path, { recursive: true }).pipe(Effect.ignore)),
+					Effect.andThen(
+						fs
+							.remove(path, { recursive: true })
+							.pipe(
+								Effect.catchTag("PlatformError", (error) =>
+									Effect.logWarning("Could not remove the unfinished project", error),
+								),
+							),
+					),
 					Effect.andThen(Effect.fail(new ProjectCreateError({ path }))),
 				);
 			yield* Effect.gen(function* () {
@@ -214,8 +229,8 @@ export class ProjectService extends Context.Service<ProjectService>()("octopus/d
 				// `git var` fails when git cannot find or guess who the user is.
 				const identity = yield* runGit(path, ["var", "GIT_COMMITTER_IDENT"]).pipe(
 					Effect.as({}),
-					Effect.catchTag("GitCommandError", () =>
-						Effect.logWarning("git has no identity, so Octopus signs the empty first commit").pipe(
+					Effect.catchTag("GitCommandError", (cause) =>
+						Effect.logWarning("git has no identity, so Octopus signs the empty first commit", cause).pipe(
 							Effect.as(FALLBACK_IDENTITY),
 						),
 					),

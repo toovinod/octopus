@@ -57,6 +57,7 @@ import { BashInput, ClaudeAuthStatus, ClaudeMessage, FileInput } from "./claudeM
 import { discoverClaudeModels, ClaudeQuery, type ClaudeQueryRun } from "./ClaudeQuery.ts";
 import { type AgentSession, makeAgentSession } from "../makeAgentSession.ts";
 import { closedWindows, latestReset, windowKey } from "../closedWindows.ts";
+import { AgentProbeSettings } from "../../sessions/AgentProbeSettings.ts";
 import { stopProcessGroup } from "../../processes/stopProcessGroup.ts";
 import { ProcessRegistry } from "../../processes/ProcessRegistry.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -622,11 +623,18 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 				const path = Bun.which(executable);
 				if (!path) return yield* new AgentNotInstalledError({ executable });
 				const dir = auth.mode === "subscription" ? auth.profileDir : undefined;
+				let probePid: number | undefined;
 				const rows = yield* Effect.tryPromise({
 					try: (signal) =>
 						discoverClaudeModels(
 							{
 								pathToClaudeCodeExecutable: path,
+								// The SDK aborts the direct child. Also stop helpers and a CLI that ignores SIGTERM.
+								spawnClaudeCodeProcess: (options) => {
+									const child = spawnInProcessGroup(options);
+									probePid = child.pid;
+									return child;
+								},
 								cwd: homedir(),
 								env: {
 									...cliEnv,
@@ -636,8 +644,8 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 							},
 							signal,
 						),
-					catch: () => new AgentProcessError({ message: "Could not discover Claude models.", cause: null }),
-				});
+					catch: (cause) => new AgentProcessError({ message: "Could not discover Claude models.", cause }),
+				}).pipe(Effect.onInterrupt(() => (probePid === undefined ? Effect.void : stopProcessGroup(probePid))));
 				const catalog = new Map<string, AgentModel>();
 				for (const m of rows) {
 					const id = m.resolvedModel ?? m.value;
@@ -798,6 +806,17 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 					return yield* new AgentNotInstalledError({ executable });
 				}
 				const session = yield* makeAgentSession(capabilities);
+				// Only SDK control replies have a deadline. The message stream and permission callbacks remain open.
+				// The SDK cannot cancel individual settings writes. Fail the session so its owner closes the process group.
+				const { timeout } = yield* AgentProbeSettings;
+				const control = <A>(request: Effect.Effect<A, AgentProcessError>) =>
+					request.pipe(
+						Effect.timeout(timeout),
+						Effect.catchTag("TimeoutError", (cause) => {
+							const error = new AgentProcessError({ message: "The agent did not answer in time. Try again.", cause });
+							return session.fail(error).pipe(Effect.andThen(Effect.fail(error)));
+						}),
+					);
 				const credentialSettings = yield* settingsCredentials(input);
 				const prompts = yield* Queue.unbounded<SDKUserMessage>();
 				const context = yield* Effect.context();
@@ -815,6 +834,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						catch: (cause) =>
 							new AgentProcessError({ message: "Could not stop a steer claude still had queued.", cause }),
 					}).pipe(
+						control,
 						Effect.catchTag("AgentProcessError", (error) => Effect.logWarning(error.message, error.cause)),
 						Effect.forkIn(sessionScope),
 						Effect.asVoid,
@@ -975,6 +995,10 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 						Effect.andThen(Deferred.succeed(started, undefined)),
 						// A claude that cannot start says why in its messages, which end the session.
 						Effect.ignore,
+						Effect.timeout(timeout),
+						Effect.catchTag("TimeoutError", (cause) =>
+							session.fail(new AgentProcessError({ message: "The agent did not answer in time. Try again.", cause })),
+						),
 						Effect.forkIn(scope),
 					);
 					return { run, scope };
@@ -1082,11 +1106,12 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 								),
 							);
 							yield* Ref.set(settings, { model: next.model, effort: next.effort, mode: next.mode });
-						}),
+						}).pipe(control),
 					listCommands: Effect.tryPromise({
 						try: () => run.supportedCommands(),
 						catch: (cause) => new AgentProcessError({ message: "Could not list Claude Code's commands.", cause }),
 					}).pipe(
+						control,
 						Effect.map((commands) =>
 							commands.map(({ name, description, argumentHint }) => ({
 								name: `/${name}`,
@@ -1104,7 +1129,7 @@ export class ClaudeAdapter extends Context.Service<ClaudeAdapter, ClaudeAgentAda
 									message: "Could not interrupt Claude Code.",
 									cause,
 								}),
-						});
+						}).pipe(control);
 						yield* stopped(receipt);
 					}),
 				});
