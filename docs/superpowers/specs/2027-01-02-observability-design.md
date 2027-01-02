@@ -1,6 +1,6 @@
 # Logs, traces and metrics
 
-Status: proposed on 2027-01-02, waiting for approval.
+Status: approved on 2027-01-02.
 
 ## Goal
 
