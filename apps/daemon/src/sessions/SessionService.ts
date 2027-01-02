@@ -1115,12 +1115,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 						}
 					: {}),
 			};
-			const { timeout } = yield* AgentProbeSettings;
 			const { models } = yield* modelsOf(row.agent, runtimeAuth ?? auth, id).pipe(
-				Effect.timeoutOrElse({
-					duration: timeout,
-					orElse: () => Effect.fail(new AgentProcessError({ message: "Model discovery timed out.", cause: null })),
-				}),
 				Effect.catch(unavailableAfterFailure(row.agent)),
 			);
 			const selected = models.find((m) => m.id === row.model);
@@ -2129,13 +2124,27 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 		);
 
 		// Never populate the current cache from a probe that finished after a login change.
-		const modelsOf = (kind: AgentKind, auth: AgentAuth, instance = profileId(kind, auth.mode)) => {
-			if (auth.mode === "apiKey") return adapters[kind].listModels(auth);
+		const modelsOf = (
+			kind: AgentKind,
+			auth: AgentAuth,
+			instance = profileId(kind, auth.mode),
+			timeoutMessage = "Model discovery timed out.",
+		) => {
+			// Image validation also reads the catalog, outside discovery and startup.
+			const list = Effect.flatMap(AgentProbeSettings, ({ timeout }) =>
+				adapters[kind].listModels(auth).pipe(
+					Effect.timeout(timeout),
+					Effect.mapError((cause) =>
+						cause._tag === "TimeoutError" ? new AgentProcessError({ message: timeoutMessage, cause }) : cause,
+					),
+				),
+			);
+			if (auth.mode === "apiKey") return list;
 			const generation = generations.get(kind) ?? 0;
 			const key = `${instance}:${generation}`;
 			const cached = modelCache.get(key);
 			if (cached !== undefined) return Effect.succeed(cached);
-			return adapters[kind].listModels(auth).pipe(
+			return list.pipe(
 				Effect.tap((models) =>
 					Effect.sync(() => {
 						if ((generations.get(kind) ?? 0) === generation) modelCache.set(key, models);
@@ -2149,19 +2158,11 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			const authMode = profile?.billing ?? (yield* authModeOf(kind));
 			const hasApiKey = authMode === "apiKey" && (yield* readSetting(keySetting(kind))) === "yes";
 			const { timeout } = yield* AgentProbeSettings;
-			const withDeadline = <A, E, R>(probe: Effect.Effect<A, E, R>) =>
-				probe.pipe(
-					Effect.timeoutOrElse({
-						duration: timeout,
-						orElse: () =>
-							Effect.fail(
-								new AgentProcessError({ message: "The agent did not answer in time. Try again.", cause: null }),
-							),
-					}),
-				);
+			const timeoutMessage = "The agent did not answer in time. Try again.";
 			// Also run in API key mode: it is what finds a missing or mismatched CLI.
 			// Discovery uses the CLI without injecting a secret. Its login never establishes API key readiness.
 			const id = profile?.id ?? profileId(kind, authMode);
+			// Registry storage errors are logged at the SQL and decoding boundaries. Discovery can still show other profiles.
 			const view =
 				profile ??
 				(yield* registry
@@ -2180,7 +2181,13 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 					defaultModel: "",
 				});
 			const probeAuth = { mode: "subscription", ...(profileDir ? { profileDir: profileDir.value } : {}) } as const;
-			const auth = yield* Effect.result(withDeadline(adapter.checkAuth(probeAuth)));
+			const auth = yield* adapter.checkAuth(probeAuth).pipe(
+				Effect.timeout(timeout),
+				Effect.mapError((cause) =>
+					cause._tag === "TimeoutError" ? new AgentProcessError({ message: timeoutMessage, cause }) : cause,
+				),
+				Effect.result,
+			);
 			if (Result.isFailure(auth))
 				yield* Effect.logWarning("Could not check agent sign-in", auth.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),
@@ -2201,7 +2208,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 					);
 				if (!unchanged) forgetModels(kind);
 			}
-			const listed = yield* Effect.result(withDeadline(modelsOf(kind, probeAuth, id)));
+			const listed = yield* Effect.result(modelsOf(kind, probeAuth, id, timeoutMessage));
 			if (Result.isFailure(listed)) {
 				yield* Effect.logWarning("Could not list agent models, showing none", listed.failure).pipe(
 					Effect.annotateLogs({ agent: kind }),

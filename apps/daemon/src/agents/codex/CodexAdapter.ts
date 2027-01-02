@@ -29,6 +29,7 @@ import {
 	type AgentError,
 	type AgentModels,
 	type AgentProtocolError,
+	AgentProcessError,
 	CodexVersionMismatchError,
 	type SessionSettings,
 	type StartSessionInput,
@@ -37,6 +38,7 @@ import {
 import {
 	type CodexIncoming,
 	type CodexRpcClient,
+	CodexRequestSettings,
 	type RequestId as CodexRequestId,
 	INVALID_PARAMS,
 	METHOD_NOT_FOUND,
@@ -229,9 +231,17 @@ const toolOutput = (item: ThreadItem) => {
 
 const checkVersion = Effect.fn("CodexAdapter.checkVersion")(function* (executable: string) {
 	const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+	const { timeout } = yield* CodexRequestSettings;
 	const output = yield* spawner
-		.string(ChildProcess.make(executable, ["--version"]))
-		.pipe(Effect.mapError(toAgentError(executable, "Could not run codex --version.")));
+		.string(ChildProcess.make(executable, ["--version"], { forceKillAfter: "2 seconds" }))
+		.pipe(
+			Effect.timeout(timeout),
+			Effect.mapError((cause) =>
+				cause._tag === "TimeoutError"
+					? new AgentProcessError({ message: "The agent did not answer in time. Try again.", cause })
+					: toAgentError(executable, "Could not run codex --version.")(cause),
+			),
+		);
 	// `codex --version` prints "codex-cli <version>".
 	const actual = output.trim().split(" ").at(-1) ?? "";
 	// The protocol types come from CODEX_VERSION. Newer releases keep that protocol working, and anything

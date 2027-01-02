@@ -9,12 +9,13 @@ import { ConfigProvider, Duration, Effect, Fiber, Layer, Option, Redacted, Strea
 import { ClaudeAdapter, ClaudeAdapterConfig, sessionAllowRules } from "./ClaudeAdapter.ts";
 import type { AgentSessionHandle, StartSessionInput } from "../AgentAdapter.ts";
 import { testProcessRegistry } from "../../testing/testProcessRegistry.ts";
+import { AgentProbeSettings } from "../../sessions/AgentProbeSettings.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { TurnWatchdogSettings } from "../makeAgentSession.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
+import { afterAll, describe, expect, test } from "bun:test";
 import { userMessage } from "../../testing/userMessage.ts";
 import { BunServices } from "@effect/platform-bun";
-import { describe, expect, test } from "bun:test";
 import { ClaudeQuery } from "./ClaudeQuery.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -506,6 +507,8 @@ const fakeClaude = `${import.meta.dir}/fixtures/fakeClaude.ts`;
 // Stands in for ~/.claude, so no test reads the real user's settings.
 const claudeConfigDir = mkdtempSync(join(tmpdir(), "octopus-claude-config-"));
 
+afterAll(() => rmSync(claudeConfigDir, { recursive: true, force: true }));
+
 const runWithClaude = <A, E>(
 	program: Effect.Effect<A, E, ClaudeAdapter>,
 	permissions: Array<PermissionResult> = [],
@@ -546,6 +549,35 @@ const takeUntil = (handle: AgentSessionHandle, type: AgentEvent["type"]) =>
 	);
 
 describe("ClaudeAdapter", () => {
+	test("an unresponsive SDK initialization fails the session and stops the CLI", async () => {
+		const executable = join(claudeConfigDir, "stalled-claude");
+		writeFileSync(executable, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 60\n', { mode: 0o700 });
+		const error = await Effect.gen(function* () {
+			const claude = yield* ClaudeAdapter;
+			const handle = yield* claude.startSession({ ...newSession, cwd: claudeConfigDir });
+			return yield* Stream.runDrain(handle.events);
+		}).pipe(
+			Effect.scoped,
+			Effect.provide(
+				ClaudeAdapter.layer.pipe(
+					Layer.provide(ClaudeQuery.layer),
+					Layer.provide(testProcessRegistry),
+					Layer.provide(BunServices.layer),
+				),
+			),
+			Effect.provideService(ClaudeAdapterConfig, { executable }),
+			Effect.provideService(AgentProbeSettings, { timeout: Duration.millis(400) }),
+			Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { CLAUDE_CONFIG_DIR: claudeConfigDir } }))),
+			Effect.timeout("3 seconds"),
+			Effect.flip,
+			Effect.runPromise,
+		);
+		const pid = Number(await Bun.file(`${executable}.pid`).text());
+		expect(pid).toBeGreaterThan(1);
+		expect(() => process.kill(pid, 0)).toThrow();
+		expect(error).toMatchObject({ _tag: "AgentProcessError", cause: { _tag: "TimeoutError" } });
+	});
+
 	test("reports the login from claude auth status", async () => {
 		const status = await runWithClaude(
 			Effect.gen(function* () {
