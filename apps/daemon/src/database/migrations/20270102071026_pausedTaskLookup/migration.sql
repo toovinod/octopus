@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS `taskActiveSessionLookup`;--> statement-breakpoint
+CREATE INDEX `taskLiveSessionLookup` ON `task` (json_extract("state", '$.sessionId')) WHERE "task"."status" in ('starting','running','awaitingApproval','paused');

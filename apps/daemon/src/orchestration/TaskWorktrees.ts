@@ -256,7 +256,11 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 		}, Effect.provide(services));
 		const idle = Effect.fn("idle")(function* (sourceId: string, targetId: string) {
 			for (const id of [sourceId, targetId]) {
-				if ((yield* sessions.list(id)).some((s) => s.status === "running" || s.status === "awaitingApproval"))
+				if (
+					(yield* sessions.list(id)).some(
+						(s) => s.limitPause || s.status === "running" || s.status === "awaitingApproval",
+					)
+				)
 					return yield* refused("Wait for active agents before continuing.");
 				if (
 					(yield* workspaces.listScriptRuns(id)).some((run) => run.status === "pending" || run.status === "processing")

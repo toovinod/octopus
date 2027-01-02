@@ -25,7 +25,7 @@ const primary = `${button} bg-primary text-primary-foreground hover:bg-primary/9
 const shortName = (task: Task | undefined) => task?.prompt.trim().slice(0, 64);
 function WaitingLine({ task, tasks }: { readonly task: Task; readonly tasks: readonly Task[] }) {
 	const waiting = waitingFor(task, tasks);
-	if (!waiting) return null;
+	if (!waiting || waiting.kind === "limit") return null;
 	const [first, ...others] = waiting.tasks;
 	return (
 		<p className="mt-1 truncate text-muted-foreground">

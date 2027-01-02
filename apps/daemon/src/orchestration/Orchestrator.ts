@@ -32,6 +32,7 @@ import { SessionService } from "../sessions/SessionService.ts";
 import { makeTaskStore, rejectTask } from "./TaskStore.ts";
 import type { ChildProcessSpawner } from "effect/process";
 import { AgentKind } from "@repo/contracts/AgentSession";
+import { UsageLimits } from "../sessions/UsageLimits.ts";
 import { nowIso } from "../database/nowIso.ts";
 const fingerprint = (data: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(data)).digest("hex");
 const leadInstructions =
@@ -94,6 +95,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		yield* store.recover;
 		const tools = yield* TaskTools;
 		const sessions = yield* SessionService;
+		const limits = yield* UsageLimits;
 		const trees = yield* TaskWorktrees;
 		const workspaces = yield* WorkspaceService;
 		const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
@@ -297,13 +299,30 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			}
 			const session = yield* sessions.findSession(task.executionWorkspaceId, task.sessionId);
 			if (!session) return yield* finish(task, "interrupted", "Session no longer exists.");
-			if (session.status === "running" || session.status === "awaitingApproval") {
-				if (task.status !== session.status) yield* store.save(task, { status: session.status });
+			const pause = session.limitPause;
+			const paused = pause && pause.state !== "continuing";
+			// The chat claims a continuation before the provider starts the turn.
+			if (pause?.state === "continuing" && session.status !== "running" && session.status !== "awaitingApproval")
+				return;
+			if (!paused && (session.status === "running" || session.status === "awaitingApproval")) {
+				if (task.status !== session.status) yield* store.save(task, { status: session.status, result: "" });
 				if (session.status === "running" && !redirecting.has(task.id)) yield* steerKept(task);
 				return;
 			}
 			let deliveries = yield* store.pendingFor(task.id, task.attempt);
 			if (deliveries.some((d) => d.status === "dispatching") && !restarting) return;
+			if (paused && restarting) {
+				// The recorded limit proves the launch reached the chat, even if its acknowledgement was lost.
+				const launches = deliveries.filter((d) => d.status === "dispatching" && d.kind === "launch");
+				if (launches.length) {
+					yield* store.mark(
+						launches.map((d) => d.id),
+						"sent",
+						["dispatching"],
+					);
+					deliveries = yield* store.pendingFor(task.id, task.attempt);
+				}
+			}
 			if (deliveries.some((d) => d.status === "dispatching" && d.kind === "launch"))
 				return yield* finish(task, "interrupted", "Unconfirmed dispatch. Inspect session before retrying.");
 			const claimed = deliveries.filter((d) => d.status === "dispatching");
@@ -321,6 +340,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				// The last completed turn ran before a lost wake, so its reply must not pass as the answer to it.
 				// Finishing also marks the wake uncertain, in one commit, so a second stop cannot separate the two.
 				if (
+					!paused &&
 					lost.length &&
 					!deliveries.some((d) => d.status === "pending") &&
 					!(coordinator(task) && (yield* owned(task)).some((row) => !terminal(row) && row.status !== "blocked"))
@@ -332,6 +352,17 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					);
 				yield* store.mark(ids(lost), "uncertain", ["dispatching"]);
 				deliveries = yield* store.pendingFor(task.id, task.attempt);
+			}
+			if (paused) {
+				if (restarting && coordinator(task) && !task.conversation)
+					yield* tools.register(session.id, (name, args) => invoke(task, name, args));
+				if (task.status !== "paused") {
+					const message = pause.resetsAt ? `Paused until ${pause.resetsAt}.` : "Paused. Reset time unknown.";
+					const { changes, deliveries } = yield* ending(task, "paused", message, yield* store.id);
+					yield* store.commit(changes, deliveries);
+					yield* notify;
+				}
+				return;
 			}
 			if (session.status === "idle") {
 				if (restarting && coordinator(task) && !task.conversation)
@@ -606,16 +637,19 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				Effect.forkIn(scope),
 			);
 		});
+		let nextReset: number | undefined;
 		const schedule = Effect.gen(function* () {
+			nextReset = undefined;
 			const initial = yield* store.active;
 			for (const previous of initial) {
 				const row = yield* store.get(previous.id);
-				if (row.status === "running" || row.status === "awaitingApproval") yield* reconcile(row, false);
+				if (row.status === "paused" || row.status === "running" || row.status === "awaitingApproval")
+					yield* reconcile(row, false);
 			}
 			const active = yield* store.active;
 			const busy = new Set(active.map((row) => row.executionWorkspaceId ?? (row.isolated ? null : row.workspaceId)));
 			for (const workspace of [...stopping.values(), ...maintenance]) busy.add(workspace);
-			for (const task of yield* store.pending) {
+			for (let task of yield* store.pending) {
 				const deps = yield* Effect.forEach(task.dependsOn, store.get);
 				const blocked = deps.filter((dep) => dep.status === "blocked" || (terminal(dep) && dep.status !== "completed"));
 				if (blocked.length) {
@@ -632,8 +666,28 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					continue;
 				}
 				if (task.status === "blocked") {
-					yield* store.save(task, { status: "queued" });
-					yield* notify;
+					task = yield* store.save(task, { status: "queued" });
+				}
+				const instance = task.providerInstanceId ?? `${task.agent}:${yield* sessions.authModeOf(task.agent)}`;
+				const epoch =
+					task.providerAuthEpoch ??
+					(yield* sessions.registry.list({ version: 2, projectId: null })).instances.find((p) => p.id === instance)
+						?.authEpoch;
+				const account = `${instance}@${epoch ?? 0}`;
+				const now = yield* Clock.currentTimeMillis;
+				let reset = yield* limits.blockedUntil(account);
+				// Usage windows are in memory. Preserve a queued wait across restart until fresh evidence arrives.
+				if (
+					!reset &&
+					task.limitResetsAt &&
+					Date.parse(task.limitResetsAt) > now &&
+					!(yield* limits.windows(account)).length
+				)
+					reset = task.limitResetsAt;
+				if (reset !== (task.limitResetsAt ?? null)) task = yield* store.save(task, { limitResetsAt: reset }, "limit");
+				if (reset) {
+					nextReset = Math.min(nextReset ?? Infinity, Date.parse(reset));
+					continue;
 				}
 				const workspace = task.executionWorkspaceId ?? (task.isolated ? null : task.workspaceId);
 				if (deps.some((dep) => dep.status !== "completed") || (workspace && !task.sharedRead && busy.has(workspace)))
@@ -655,7 +709,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			command?: { id: string; fingerprint: string },
 		) {
 			if (!text.trim() || text.length > 12000) return yield* rejectTask("Message must be 1–12000 characters.");
-			if (!["queued", "running", "completed"].includes(task.status)) return yield* rejectTask("Worker unavailable.");
+			if (!["queued", "running", "paused", "completed"].includes(task.status))
+				return yield* rejectTask("Worker unavailable.");
 			if (
 				task.status === "completed" &&
 				(yield* store.active).some((row) => !task.sharedRead && row.executionWorkspaceId === task.executionWorkspaceId)
@@ -789,11 +844,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			const sessionId = row.sessionId;
 			if (!sessionId || stopping.has(sessionId)) return;
 
+			// Disarm the reset first. If it already won, stop waits for the in-flight send on the chat lock.
+			if (row.status === "paused") yield* sessions.clearLimitPause(sessionId);
 			stopping.set(sessionId, row.executionWorkspaceId ?? row.workspaceId);
 			yield* Effect.scoped(
 				Effect.gen(function* () {
 					const dispatch = yield* RcMap.get(dispatches, sessionId);
-					yield* dispatch.withPermit(sessions.stop(sessionId));
+					yield* dispatch.withPermit(
+						sessions.stop(sessionId).pipe(Effect.andThen(sessions.clearLimitPause(sessionId))),
+					);
 				}),
 			).pipe(
 				Effect.catchTag("SessionNotFoundError", () => Effect.void),
@@ -920,7 +979,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					return delegated;
 				}
 				case "handoff": {
-					if (!terminal(task)) return yield* rejectTask("Stop or finish the current run before handing it off.");
+					if (!terminal(task) && task.status !== "paused")
+						return yield* rejectTask("Stop or finish the current run before handing it off.");
 					const target = yield* decodeTarget(text).pipe(Effect.mapError(() => rejectTask("Invalid handoff options.")));
 					const { agent, model, instructions, include } = target;
 					const isolated = target.workspace === "isolated";
@@ -968,6 +1028,8 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						...(!include ? { context: context(task) } : {}),
 					});
 					const objective = !include || include.objective ? task.prompt : "";
+					const previous =
+						task.status === "paused" ? yield* ending(task, "cancelled", "Handed off by user.") : undefined;
 					const next = yield* store.create(
 						{
 							agent,
@@ -992,7 +1054,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						isolated ? null : task.executionWorkspaceId,
 						[background],
 						command,
+						undefined,
+						previous,
 					);
+					if (previous) {
+						if (task.sessionId) yield* tools.remove(task.sessionId);
+						yield* stopSession(task);
+					}
 					yield* notify;
 					return next.id;
 				}
@@ -1000,7 +1068,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					if (!text.trim()) return yield* rejectTask("Enter a message.");
 					if (task.status === "starting" || task.status === "awaitingApproval")
 						return yield* rejectTask("Wait for startup or resolve the approval first.");
-					if (task.status === "running" && task.sessionId) {
+					if ((task.status === "running" || task.status === "paused") && task.sessionId) {
 						yield* enqueue(task, text, "user", command);
 						return "Queued.";
 					}
@@ -1113,7 +1181,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						for (const workspaceId of [source, task.workspaceId]) {
 							if (
 								(yield* sessions.list(workspaceId)).some(
-									(row) => row.status === "running" || row.status === "awaitingApproval",
+									(row) => row.limitPause || row.status === "running" || row.status === "awaitingApproval",
 								)
 							)
 								return yield* rejectTask("Wait for active agents before integrating.");
@@ -1448,21 +1516,36 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							const everyone = rows.some((t) => t.status === "queued") ? yield* store.list(current.workspaceId) : [];
 							const reason = (t: Task) => {
 								const waiting = waitingFor(t, everyone);
+								if (waiting?.kind === "limit")
+									return { waitingFor: { reason: waiting.kind, resetsAt: waiting.resetsAt } };
 								return waiting
 									? { waitingFor: { reason: waiting.kind, taskIds: waiting.tasks.map((other) => other.id) } }
 									: {};
 							};
-							const summary = (t: Task) => ({
-								...reason(t),
-								taskId: t.id,
-								status: t.status,
-								role: t.role,
-								attempt: t.attempt,
-								assignment: t.prompt.slice(0, 300),
-								...(t.startCommit ? { startCommit: t.startCommit } : {}),
+							const summary = Effect.fnUntraced(function* (t: Task) {
+								const pause =
+									t.status === "paused" && t.sessionId && t.executionWorkspaceId
+										? (yield* sessions.findSession(t.executionWorkspaceId, t.sessionId))?.limitPause
+										: null;
+								return {
+									...(pause
+										? {
+												resetsAt: pause.resetsAt,
+												continueAtReset: pause.continueAtReset,
+												uncertain: pause.state === "uncertain",
+											}
+										: {}),
+									...reason(t),
+									taskId: t.id,
+									status: t.status,
+									role: t.role,
+									attempt: t.attempt,
+									assignment: t.prompt.slice(0, 300),
+									...(t.startCommit ? { startCommit: t.startCommit } : {}),
+								};
 							});
 							if (name === "task_list" || (!input.taskId && name === "task_status"))
-								return JSON.stringify(rows.map(summary));
+								return JSON.stringify(yield* Effect.forEach(rows, summary));
 							const child = rows.find((row) => row.id === input.taskId);
 							if (!child) return yield* rejectTask("Unknown child.");
 							if (name === "task_cancel")
@@ -1494,8 +1577,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (name === "task_redirect")
 								return { deliveryId: yield* redirect(child, input.text ?? "", lead.id, command) };
 							if (name === "task_wait" && child.status === "awaitingApproval")
-								return JSON.stringify({ ...summary(child), needsInput: true });
-							if (name === "task_wait" && !terminal(child) && (yield* Clock.currentTimeMillis) < until) return null;
+								return JSON.stringify({ ...(yield* summary(child)), needsInput: true });
+							if (
+								name === "task_wait" &&
+								child.status !== "paused" &&
+								!terminal(child) &&
+								(yield* Clock.currentTimeMillis) < until
+							)
+								return null;
 							const undelivered = yield* store.undelivered(lead.id, child.id);
 							if ((name === "task_result" || name === "task_wait") && terminal(child)) {
 								// Consumes this child's unclaimed results, including ones kept while the lead was stopped.
@@ -1518,14 +1607,17 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 										["pending", "retained"],
 									);
 								return JSON.stringify({
-									...summary(child),
+									...(yield* summary(child)),
 									result: child.result.slice(-12000),
 									...(earlier.length ? { earlierResults: earlier.map((d) => d.body) } : {}),
 									...(read.length < unread.length ? { unreadResults: unread.length - read.length } : {}),
 								});
 							}
 							const uncertainDeliveries = undelivered.filter((d) => d.status === "uncertain").length;
-							return JSON.stringify(uncertainDeliveries ? { ...summary(child), uncertainDeliveries } : summary(child));
+							return JSON.stringify({
+								...(yield* summary(child)),
+								...(uncertainDeliveries ? { uncertainDeliveries } : {}),
+							});
 						}),
 					);
 					if (Effect.isEffect(result)) {
@@ -1574,7 +1666,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			Effect.forever,
 			Effect.forkScoped,
 		);
-		yield* Queue.take(wake).pipe(
+		yield* Effect.gen(function* () {
+			if (nextReset === undefined) return yield* Queue.take(wake);
+			const delay = nextReset - (yield* Clock.currentTimeMillis);
+			if (delay > 0) yield* Queue.take(wake).pipe(Effect.timeoutOption(Math.min(delay, 2147483647)));
+		}).pipe(
 			Effect.andThen(lock.withPermit(schedule)),
 			Effect.catchCause(Effect.logError),
 			Effect.forever,

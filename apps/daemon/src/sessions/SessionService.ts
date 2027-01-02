@@ -2087,6 +2087,14 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 			respondToPlan: (...args: Parameters<typeof respondToPlan>) =>
 				Effect.flatMap(getRow(args[0]), (row) => workspaceLock.starting(row.workspaceId, respondToPlan(...args))),
 			answerQuestion,
+			clearLimitPause: Effect.fn("SessionService.clearLimitPause")(
+				function* (sessionId: string) {
+					yield* updateSession(sessionId, { limitPause: null });
+					const runtime = runtimes.get(sessionId);
+					if (runtime) runtime.limitPause = null;
+				},
+				(effect, sessionId) => withProcessLock(sessionId, effect),
+			),
 			interrupt,
 			stop,
 			stopWorkspace,
