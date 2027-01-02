@@ -62,8 +62,12 @@ export const loadSettings = (): Settings =>
 	Effect.fromNullishOr(readStored(KEY)).pipe(
 		Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))),
 		Effect.map((saved) => {
-			const merged = { ...defaultSettings, ...saved };
-			return Schema.is(Settings)(merged) ? merged : defaultSettings;
+			const settings = { ...defaultSettings };
+			for (const [key, schema] of Object.entries(Settings.fields)) {
+				const value = saved[key];
+				if (Schema.is(schema)(value)) Object.assign(settings, { [key]: value });
+			}
+			return settings;
 		}),
 		Effect.orElseSucceed(() => defaultSettings),
 		Effect.runSync,
