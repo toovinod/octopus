@@ -810,7 +810,7 @@ export class CodexAdapter extends Context.Service<CodexAdapter, CodexAgentAdapte
 					Effect.flatMap((result) =>
 						Effect.gen(function* () {
 							if (!result.success) {
-								yield* Effect.logWarning("Codex sign-in failed").pipe(Effect.annotateLogs({ error: result.error }));
+								yield* Effect.logWarning("Codex sign-in failed");
 							}
 							yield* PubSub.publish(loginResults, profile ? { ...result, instanceId: profile.id } : result);
 						}),

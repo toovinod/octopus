@@ -85,6 +85,7 @@ export const runGit = Effect.fn("runGit")(function* (
 	args: ReadonlyArray<string>,
 	env?: Readonly<Record<string, string>>,
 ) {
+	yield* Effect.annotateCurrentSpan({ subcommand: args[0] });
 	return yield* gitCommand(cwd, args, env, Number.POSITIVE_INFINITY).pipe(
 		// Without a cap nothing is ever cut.
 		Effect.catchTag("GitOutputTooLargeError", Effect.die),
@@ -97,5 +98,6 @@ export const runGitCapped = Effect.fn("runGitCapped")(function* (
 	args: ReadonlyArray<string>,
 	maxLength: number,
 ) {
+	yield* Effect.annotateCurrentSpan({ subcommand: args[0] });
 	return yield* gitCommand(cwd, args, undefined, maxLength);
 });

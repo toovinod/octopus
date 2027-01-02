@@ -48,6 +48,7 @@ export type DialogState =
 				| "diff"
 				| "terminal"
 				| "updates"
+				| "privacy"
 				| "performance";
 	  }
 	| { readonly kind: "workspaceSettings"; readonly workspaceId: string };

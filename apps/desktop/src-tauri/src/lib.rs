@@ -3,6 +3,7 @@ mod composer;
 mod updates;
 use std::{
   io::Read,
+  path::PathBuf,
   process::{Command, Stdio},
   sync::{
     atomic::{AtomicBool, Ordering},
@@ -127,6 +128,7 @@ struct Daemon {
   // Set when octopusd had to start with the app's own minimal environment, so the webview can say why agents,
   // git or gh may not be found.
   login_env_missing: AtomicBool,
+  logs_dir: Mutex<Option<PathBuf>>,
 }
 
 // What closing the window does. On macOS the app stays in the dock and agents keep working, as macOS apps
@@ -304,6 +306,26 @@ fn resolve_environment(app: &tauri::AppHandle) -> LoginEnvironment {
 
 type LoginEnvironment = Option<Vec<(String, String)>>;
 
+// Match DaemonConfig at spawn, including login shell overrides of the inherited environment.
+fn daemon_logs_dir(login: &[(String, String)], inherited: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+  let value = |key: &str| {
+    login.iter().rev().find(|(name, _)| name == key).map(|(_, value)| PathBuf::from(value)).or_else(|| inherited(key))
+  };
+  let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+  let data = value("OCTOPUS_DATA_DIR").or_else(|| Some(value(home).or_else(std::env::home_dir)?.join(".octopus")))?;
+  std::path::absolute(data.join("logs")).ok()
+}
+
+#[tauri::command]
+async fn open_logs_folder(daemon: State<'_, Daemon>) -> Result<(), ()> {
+  let folder = daemon.logs_dir.lock().map_err(|_| ())?.clone().ok_or(())?;
+  if !folder.symlink_metadata().is_ok_and(|entry| entry.is_dir()) {
+    return Err(());
+  }
+  std::fs::read_dir(&folder).map_err(|_| ())?;
+  tauri_plugin_opener::open_path(folder, None::<&str>).map_err(|_| ())
+}
+
 fn spawn_daemon(
   app: &tauri::AppHandle,
   login_env: LoginEnvironment,
@@ -311,6 +333,8 @@ fn spawn_daemon(
   let token = generate_token()?;
   let mut sidecar = app.shell().sidecar("octopusd")?;
   app.state::<Daemon>().login_env_missing.store(login_env.is_none(), Ordering::SeqCst);
+  let logs_dir =
+    daemon_logs_dir(login_env.as_deref().unwrap_or_default(), |key| std::env::var_os(key).map(PathBuf::from));
   match login_env {
     Some(variables) => sidecar = sidecar.envs(variables),
     None => log::warn!("Could not read the login shell's environment, so octopusd keeps the app's own"),
@@ -322,6 +346,7 @@ fn spawn_daemon(
     sidecar = sidecar.env("OCTOPUS_DAEMON_DEV_ORIGIN", dev_url.origin().ascii_serialization());
   }
   let (mut events, mut child) = sidecar.spawn()?;
+  *app.state::<Daemon>().logs_dir.lock().expect("logs directory lock") = logs_dir;
   // Through stdin, not the environment: agents, scripts and git inherit the daemon's environment.
   child.write(format!("{token}\n").as_bytes())?;
 
@@ -333,7 +358,8 @@ fn spawn_daemon(
       failure = failure_reason(&event).or(failure);
       let status = status_after(&event, &token, &daemon.status.borrow(), failure.as_deref());
       match &event {
-        CommandEvent::Stdout(line) if status.is_none() => {
+        // Unfiltered, so an installed app never saves it. octopusd writes its own filtered log.
+        CommandEvent::Stdout(line) if cfg!(debug_assertions) && status.is_none() => {
           log::info!("octopusd: {}", String::from_utf8_lossy(line).trim_end())
         }
         CommandEvent::Stderr(line) => log::warn!("octopusd: {}", String::from_utf8_lossy(line).trim_end()),
@@ -425,6 +451,7 @@ pub fn run() {
         child: Mutex::new(None),
         quitting: AtomicBool::new(false),
         login_env_missing: AtomicBool::new(false),
+        logs_dir: Mutex::new(None),
       });
       app.manage(QuitWarning(Mutex::new(None)));
       app.manage(QuitCheck(Mutex::new(None)));
@@ -471,6 +498,7 @@ pub fn run() {
       daemon_connection,
       daemon_stopped,
       login_env_missing,
+      open_logs_folder,
       inherit_launch_environment,
       login_only,
       workspace_rendered,
@@ -685,6 +713,19 @@ mod tests {
     assert_eq!(
       status.and_then(|status| status.connection()),
       Some(Err("Another Octopus is already running.".to_string()))
+    );
+  }
+
+  #[test]
+  fn logs_follow_the_sidecar_environment() {
+    let root = std::env::temp_dir();
+    let inherited = |_: &str| Some(root.join("launch"));
+    let login = [("OCTOPUS_DATA_DIR".into(), root.join("login").to_string_lossy().into_owned())];
+    assert_eq!(daemon_logs_dir(&login, inherited), Some(root.join("login/logs")));
+    assert_eq!(daemon_logs_dir(&[], inherited), Some(root.join("launch/logs")));
+    assert_eq!(
+      daemon_logs_dir(&[], |key| (key != "OCTOPUS_DATA_DIR").then(|| root.clone())),
+      Some(root.join(".octopus/logs"))
     );
   }
 

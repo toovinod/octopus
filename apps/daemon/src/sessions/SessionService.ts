@@ -58,6 +58,7 @@ import {
 	Scope,
 	Semaphore,
 	Stream,
+	type Tracer,
 } from "effect";
 import {
 	beforeRevertRef,
@@ -67,6 +68,14 @@ import {
 	restoreCheckpoint,
 	saveCheckpoint,
 } from "../checkpoints/workspaceCheckpoints.ts";
+import {
+	AgentEvent,
+	type ApprovalDecision,
+	type QuestionAnswers,
+	isLiveOnly,
+	type PlanAnswer,
+	type TurnResult,
+} from "@repo/contracts/AgentEvent";
 import {
 	sql,
 	type SQL,
@@ -84,13 +93,6 @@ import {
 	notInArray,
 	or,
 } from "drizzle-orm";
-import {
-	AgentEvent,
-	type ApprovalDecision,
-	type QuestionAnswers,
-	isLiveOnly,
-	type PlanAnswer,
-} from "@repo/contracts/AgentEvent";
 import {
 	agentSession,
 	project,
@@ -122,6 +124,7 @@ import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
 import { DaemonConfig } from "../config/DaemonConfig.ts";
 import { LoginProfile } from "../agents/AgentAdapter.ts";
+import { recordTurn } from "../observability/metrics.ts";
 import { TaskTools } from "../agents/TaskTools.ts";
 import type { SecureRandom } from "effect/crypto";
 import { nowIso } from "../database/nowIso.ts";
@@ -206,7 +209,11 @@ interface Runtime {
 	// The status when no turn or approval is pending.
 	resting: RestingStatus;
 	status: AgentSessionStatus;
+	// The trace of the running turn, from the agent getting its message until the turn ends.
+	turn: Tracer.Span | undefined;
 }
+
+class TurnFailedError extends Schema.TaggedError<TurnFailedError>()("TurnFailedError", {}) {}
 
 interface Published {
 	readonly event: SessionEvent;
@@ -692,6 +699,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				);
 			}).pipe((effect) => (changesPause ? pauseLock.withPermit(effect) : effect));
 			runtime.nextSequence++;
+			yield* traceTurn(runtime, event);
 			yield* publish(new SessionEvent({ sessionId, sequence, event, createdAt }));
 			if (patched !== undefined) yield* PubSub.publish(sessionChanges, toSession(patched));
 			switch (event.type) {
@@ -720,6 +728,30 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			if (event.type === "turn.completed" && patched?.limitPause) yield* Queue.offer(pausesChanged, undefined);
 		}, Effect.provide(services));
 
+		const traceTurn = Effect.fnUntraced(function* (runtime: Runtime, event: AgentEvent) {
+			const { agent, sessionId, turn } = runtime;
+			if (event.type === "user.message" && turn === undefined) {
+				runtime.turn = yield* Effect.makeSpan("SessionService.turn", { root: true, attributes: { sessionId, agent } });
+			}
+			if (event.type === "turn.completed") yield* endTurn(runtime, event.result.status);
+		});
+
+		const endTurn = Effect.fnUntraced(function* (runtime: Runtime, status: TurnResult["status"]) {
+			const { agent, turn } = runtime;
+			if (turn === undefined) return;
+			runtime.turn = undefined;
+			const now = clock.currentTimeNanosUnsafe();
+			turn.end(
+				now,
+				status === "completed"
+					? Exit.void
+					: status === "interrupted"
+						? Exit.interrupt()
+						: Exit.fail(new TurnFailedError()),
+			);
+			yield* recordTurn(agent, status, Duration.toMillis(Duration.nanos(now - turn.status.startTime)));
+		});
+
 		const consume = Effect.fnUntraced(
 			function* (runtime: Runtime) {
 				const outcome = yield* runtime.handle.events.pipe(
@@ -727,6 +759,8 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					Effect.result,
 				);
 				runtime.ending = true;
+				// The chat calls a turn cut off by a crash interrupted. The trace tells it apart from a stop by the user.
+				if (Result.isFailure(outcome)) yield* endTurn(runtime, "failed");
 				yield* setQuiet(runtime, undefined);
 				yield* Scope.close(runtime.scope, Exit.void);
 				// Nothing can answer what the process left open, so history closes it instead of offering it forever.
@@ -866,6 +900,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const startLogin = Effect.fn("SessionService.startLogin")(function* (agent: AgentKind, id?: string) {
+			yield* Effect.annotateCurrentSpan({ agent });
 			const login = agent === "claude" ? claude.startLogin : codex.startLogin;
 			if (!id || id === profileId(agent, "subscription")) return { authUrl: yield* login };
 			const error = new AuthModeNotAllowedError({ agent, mode: "subscription" });
@@ -1185,6 +1220,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					quiet: undefined,
 					resting: isBusy(row.status) ? "idle" : row.status,
 					status: row.status,
+					turn: undefined,
 				};
 
 				return created;
@@ -1350,7 +1386,9 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 		});
 
 		const sendMessage = Effect.fn("SessionService.sendMessage")((...args: Parameters<typeof deliver>) =>
-			withProcessLock(args[0], deliver(...args)),
+			Effect.annotateCurrentSpan({ sessionId: args[0] }).pipe(
+				Effect.andThen(withProcessLock(args[0], deliver(...args))),
+			),
 		);
 
 		// Claims the pause before it sends, so Continue now and the timer cannot both send. A crash in between leaves
@@ -1470,6 +1508,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			sessionId: string,
 			messageId: string,
 		) {
+			yield* Effect.annotateCurrentSpan({ sessionId, messageId });
 			const { row, path, checkpoint } = yield* findMessageCheckpoint(sessionId, messageId);
 			const working = yield* database.query((db) =>
 				db
