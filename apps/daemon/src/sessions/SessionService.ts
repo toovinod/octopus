@@ -164,6 +164,16 @@ const CONTINUE_RECHECK = Duration.toMillis("1 minute");
 const HANDOFF_LENGTH = 48_000;
 const HANDOFF_OUTPUT_LENGTH = 2000;
 
+// Events that show an agent got the message it was sent.
+const AGENT_WORKED: ReadonlySet<AgentEvent["type"]> = new Set([
+	"message.completed",
+	"reasoning.completed",
+	"tool.started",
+	"approval.requested",
+	"plan.proposed",
+	"question.asked",
+]);
+
 type SessionRow = typeof agentSession.$inferSelect;
 type SessionPatch = Partial<
 	Pick<
@@ -179,7 +189,7 @@ type SessionPatch = Partial<
 		| "effort"
 		| "mode"
 		| "limitPause"
-		| "handoffFrom"
+		| "workedBy"
 	>
 >;
 type RestingStatus = Extract<AgentSessionStatus, "idle" | "interrupted" | "failed">;
@@ -199,8 +209,9 @@ interface Runtime {
 	ending: boolean;
 	idleSince: bigint;
 	nextSequence: number;
-	priorConversation: string;
-	// Command discovery can start and stop a process before the first prompt delivers history.
+	readonly priorConversation: string;
+	// Until the agent works on the chat. A process that stops before then leaves no conversation to resume, so the next
+	// one gets the history again.
 	pendingResume: { nativeSessionId: string | null } | undefined;
 	// Turns sent and not yet completed, including queued ones.
 	outstanding: number;
@@ -625,7 +636,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					runtime.pendingResume.nativeSessionId = event.nativeSessionId;
 					return undefined;
 				}
-				if (event.type === "user.message") {
+				if (AGENT_WORKED.has(event.type)) {
 					const { nativeSessionId } = runtime.pendingResume;
 					runtime.pendingResume = undefined;
 					return { nativeSessionId };
@@ -707,22 +718,20 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			};
 		});
 
-		// What the first message after a switch of agents adds to the chat. A switch before any message hands nothing over.
+		// What a message changes about who works on the chat, with the line that says so when they only got a copy of it.
 		const handoffOf = Effect.fnUntraced(function* (runtime: Runtime) {
 			const [row] = yield* database.query((db) =>
 				db
-					.select({ from: agentSession.handoffFrom, agent: agentSession.agent, model: agentSession.model })
+					.select({ from: agentSession.workedBy, agent: agentSession.agent, model: agentSession.model })
 					.from(agentSession)
 					.where(eq(agentSession.id, runtime.sessionId)),
 			);
-			if (!row?.from) return undefined;
-			const { from, agent, model } = row;
-			const event: AgentEvent | undefined = runtime.pendingResume && {
-				type: "context.handedOff",
-				from,
-				to: { agent, model },
-			};
-			return { event, patch: { handoffFrom: null } satisfies SessionPatch };
+			if (row === undefined) return undefined;
+			const { from, ...to } = row;
+			if (from?.agent === to.agent && from.model === to.model) return undefined;
+			const event: AgentEvent | undefined =
+				from && runtime.pendingResume ? { type: "context.handedOff", from, to } : undefined;
+			return { event, patch: { workedBy: to } satisfies SessionPatch };
 		});
 
 		// Stored events are written before they are published, so a subscriber never misses one.
@@ -1213,30 +1222,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			);
 			const oldest = messages.at(-1);
 			if (oldest === undefined) return "";
-			const output = sql`json_extract(${sessionEvent.payload}, '$.output')`;
-			const commands = yield* database.query((db) =>
-				db
-					.select({
-						sequence: sessionEvent.sequence,
-						command: sql<string>`substr(json_extract(${sessionEvent.payload}, '$.tool.command'),1,1000)`,
-						status: sql<string>`json_extract(${sessionEvent.payload}, '$.status')`,
-						// The end says how a command went.
-						output: sql<
-							string | null
-						>`case when length(${output})>${HANDOFF_OUTPUT_LENGTH} then '[truncated]'||char(10)||substr(${output},${-HANDOFF_OUTPUT_LENGTH}) else ${output} end`,
-					})
-					.from(sessionEvent)
-					.where(
-						and(
-							eq(sessionEvent.sessionId, sessionId),
-							gt(sessionEvent.sequence, oldest.sequence),
-							eq(sessionEvent.type, "tool.completed"),
-							sql`json_extract(${sessionEvent.payload}, '$.tool.kind')='command'`,
-						),
-					)
-					.orderBy(desc(sessionEvent.sequence))
-					.limit(20),
-			);
 			let space = HANDOFF_LENGTH;
 			const lines: Array<{ readonly sequence: number; readonly line: string }> = [];
 			const keep = (sequence: number, entry: object) => {
@@ -1248,7 +1233,33 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 			const fits = messages.every(({ sequence, type, text }) =>
 				keep(sequence, { role: type === "user.message" ? "user" : "assistant", text }),
 			);
-			if (fits) commands.every(({ sequence, ...command }) => keep(sequence, { role: "assistant", ...command }));
+			if (fits) {
+				const output = sql`json_extract(${sessionEvent.payload}, '$.output')`;
+				const commands = yield* database.query((db) =>
+					db
+						.select({
+							sequence: sessionEvent.sequence,
+							command: sql<string>`substr(json_extract(${sessionEvent.payload}, '$.tool.command'),1,1000)`,
+							status: sql<string>`json_extract(${sessionEvent.payload}, '$.status')`,
+							// The end says how a command went.
+							output: sql<
+								string | null
+							>`case when length(${output})>${HANDOFF_OUTPUT_LENGTH} then '[truncated]'||char(10)||substr(${output},${-HANDOFF_OUTPUT_LENGTH}) else ${output} end`,
+						})
+						.from(sessionEvent)
+						.where(
+							and(
+								eq(sessionEvent.sessionId, sessionId),
+								gt(sessionEvent.sequence, oldest.sequence),
+								eq(sessionEvent.type, "tool.completed"),
+								sql`json_extract(${sessionEvent.payload}, '$.tool.kind')='command'`,
+							),
+						)
+						.orderBy(desc(sessionEvent.sequence))
+						.limit(20),
+				);
+				commands.every(({ sequence, ...command }) => keep(sequence, { role: "assistant", ...command }));
+			}
 			return lines
 				.sort((a, b) => a.sequence - b.sequence)
 				.map(({ line }) => line)
@@ -1659,7 +1670,6 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 					),
 				),
 			);
-			runtime.priorConversation = "";
 			if (sent === "steered") {
 				runtime.outstanding--;
 				yield* refreshStatus(runtime);
@@ -1993,7 +2003,7 @@ export class SessionService extends Context.Service<SessionService>()("octopus/d
 				providerAuthEpoch: profile.authEpoch,
 				nativeSessionId: null,
 				limitPause: null,
-				handoffFrom: null,
+				workedBy: null,
 				authMode,
 				mode: initialMode ?? defaultMode(input.agent),
 				status: "idle",
@@ -2159,8 +2169,7 @@ from sessionEvent where sessionId=${source.id} and type in ('user.message','mess
 						nativeSessionId: null,
 						// The limit was the other account's.
 						limitPause: null,
-						// Kept over several switches, as only an agent that got a message worked on the chat.
-						handoffFrom: row.handoffFrom ?? { agent: row.agent, model: row.model },
+						workedBy: row.workedBy ?? { agent: row.agent, model: row.model },
 					});
 					if (!changed) return yield* new SessionNotFoundError({ sessionId });
 					return changed;

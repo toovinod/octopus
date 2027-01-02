@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "ab4f1030-5ab8-4e28-b102-ed5987fb5d7e",
+  "id": "7423cc84-5005-4b7f-9a78-932c0b782cdb",
   "prevIds": [
     "6301c5ba-8430-4f0c-908a-3a284d8921b6"
   ],
@@ -206,7 +206,7 @@
     },
     {
       "table": "agentSession",
-      "name": "handoffFrom",
+      "name": "workedBy",
       "type": "text",
       "notNull": false,
       "autoincrement": false,

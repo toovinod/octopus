@@ -134,6 +134,8 @@ export interface UserImage {
 }
 
 export interface UserMessage {
+	// What was said before this agent took over the chat. It gets that once, with the first message that reaches it, so
+	// every message carries it.
 	readonly priorConversation?: string;
 	readonly id: string;
 	readonly text: string;

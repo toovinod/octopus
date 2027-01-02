@@ -58,7 +58,9 @@ Trace a request from registration through validation, the service action and the
 | Fork                                     | The new conversation copies selected user and completed assistant messages. The fork clears user-message attachments and assigns new user item IDs. A fork does not grant access to the original provider process. |
 
 The prior text holds the recent messages, and the end of the latest commands' output in the space they leave.
-`context.handedOff` records the switch in the chat, stored together with the first message the new agent gets. Until then `handoffFrom` on the session keeps which agent and model worked last, so trying several agents adds one line.
+`context.handedOff` records the change in the chat, stored together with the first message the new agent gets.
+`workedBy` on the session is who got the last message, so trying several agents adds one line.
+An agent gets the prior text with the first message that reaches it, and its native ID is only stored once it worked, so a message that failed or was cancelled does not lose the conversation.
 
 A bounded prior conversation is not a model-aware context guarantee. Inspect `priorConversation` and the actual outgoing input when diagnosing missing constraints. A portable task handoff builds its own context separately.
 

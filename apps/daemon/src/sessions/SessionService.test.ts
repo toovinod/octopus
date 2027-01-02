@@ -1900,6 +1900,63 @@ describe("SessionService", () => {
 		);
 	});
 
+	test("names the model that worked last, and hands over again when the new agent never worked", async () => {
+		const contexts: Array<string> = [];
+		const codex = makeReplayAdapter(commandWithApproval);
+		const failing = makeReplayAdapter({
+			kind: "claude",
+			nativeSessionId: "claude",
+			turns: [[{ type: "turn.completed", turnId: "t", result: { status: "failed", message: "Overloaded" } }]],
+		});
+		const claude = spyOn({
+			...failing,
+			startSession: (input) =>
+				Effect.map(failing.startSession(input), (handle) => ({
+					...handle,
+					sendMessage: (message, options) => {
+						contexts.push(message.priorConversation ?? "");
+						return handle.sendMessage(message, options);
+					},
+				})),
+		});
+		const listModels: AgentAdapter["listModels"] = (input) =>
+			Effect.map(codex.listModels(input), (found) => ({
+				...found,
+				models: found.models.flatMap((model) => [model, { ...model, id: "other" }]),
+			}));
+		await runInTempDir((tempDir) =>
+			withServices(
+				join(tempDir, "data"),
+				testAgentServices({ codex: { ...codex, listModels }, claude: claude.spy }),
+			)(
+				Effect.gen(function* () {
+					const sessions = yield* SessionService;
+					const { id } = yield* addSession(tempDir);
+					const change = (agent: AgentKind, model: string) =>
+						sessions.updateSettings(id, { model, effort: null, mode: "ask" }, agent);
+					yield* sessions.sendMessage(id, "first prompt", [], false);
+					yield* waitForStatus(id, "awaitingApproval");
+					yield* sessions.stop(id);
+					// Picked, but never sent anything.
+					yield* change("codex", "other");
+					yield* change("claude", "replay");
+					for (const prompt of ["second prompt", "third prompt"]) {
+						yield* sessions.sendMessage(id, prompt, [], false);
+						yield* waitForStatus(id, "failed");
+						yield* sessions.stop(id);
+					}
+					expect(contexts[0]).toContain("first prompt");
+					expect(contexts[1]).toContain("first prompt");
+					expect(claude.inputs.map((input) => input.resumeId)).toEqual([undefined, undefined]);
+					const handoffs = (yield* storedEvents(id)).filter((row) => row.type === "context.handedOff");
+					expect(handoffs.map((row) => row.payload)).toMatchObject([
+						{ from: { agent: "codex", model: "replay" }, to: { agent: "claude", model: "replay" } },
+					]);
+				}),
+			),
+		);
+	});
+
 	test("a task run keeps its provider even while idle", async () => {
 		await runServiceTest((tempDir) =>
 			Effect.gen(function* () {

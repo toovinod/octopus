@@ -5,7 +5,7 @@ import {
 	TurnWatchdogSettings,
 	unsentNotice,
 } from "./makeAgentSession.ts";
-import { AgentProtocolError, type AgentSessionHandle, type UserMessage } from "./AgentAdapter.ts";
+import { AgentProcessError, AgentProtocolError, type AgentSessionHandle, type UserMessage } from "./AgentAdapter.ts";
 import type { AgentEvent, QuestionOutcome, PlanOutcome } from "@repo/contracts/AgentEvent";
 import { Deferred, Duration, Effect, Option, Stream } from "effect";
 import { userMessage } from "../testing/userMessage.ts";
@@ -259,6 +259,47 @@ describe("makeAgentSession queued messages", () => {
 			yield* Effect.sleep("20 millis");
 			expect(started[0]).toContain("earlier answer");
 			expect(started[0]).toEndWith("alternative");
+		}).pipe(Effect.scoped, Effect.runPromise);
+	});
+	test("the earlier conversation goes with the first message that reaches the agent, and only that one", async () => {
+		await Effect.gen(function* () {
+			const session = yield* makeAgentSession(capabilities);
+			const started: string[] = [];
+			const handle = yield* session.start({
+				...quietDriver(session, started),
+				startTurn: (message) =>
+					Effect.suspend(() => {
+						started.push(message.text);
+						return Effect.asVoid(
+							session.emit({ type: "turn.completed", turnId: message.id, result: { status: "completed" } }),
+						);
+					}),
+			});
+			const send = (text: string, options = {}) =>
+				handle.sendMessage({ ...userMessage(text), priorConversation: "earlier answer" }, options);
+			const preparing = yield* Deferred.make<void>();
+			const hold = {
+				beforeTurn: Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Effect.sleep("20 millis"))),
+			};
+			yield* send("cancelled", hold);
+			yield* Deferred.await(preparing);
+			expect(yield* handle.dropQueued).toHaveLength(1);
+			yield* send("refused", {
+				authorize: Effect.fail(new AgentProcessError({ message: "Provider disabled", cause: null })),
+			});
+			yield* send("taken");
+			yield* send("next");
+			yield* handle.events.pipe(
+				Stream.filter((event) => event.type === "user.message"),
+				Stream.take(3),
+				Stream.runDrain,
+				Effect.timeout("2 seconds"),
+			);
+			yield* Effect.sleep("20 millis");
+			expect(started).toHaveLength(2);
+			expect(started[0]).toContain("earlier answer");
+			expect(started[0]).toEndWith("taken");
+			expect(started[1]).toBe("next");
 		}).pipe(Effect.scoped, Effect.runPromise);
 	});
 	const discardInto = (discarded: Array<string>, text: string) => ({

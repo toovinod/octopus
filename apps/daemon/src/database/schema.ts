@@ -70,8 +70,9 @@ export const agentSession = sqliteTable(
 		mode: text({ enum: AgentMode.literals }),
 		title: text(),
 		limitPause: text({ mode: "json" }).$type<LimitPause>(),
-		// What last worked on the chat, from a switch until the new agent gets its first message.
-		handoffFrom: text({ mode: "json" }).$type<ChatAgent>(),
+		// The agent and model that got the last message. Null on sessions from before this existed, until a message or a
+		// switch.
+		workedBy: text({ mode: "json" }).$type<ChatAgent>(),
 		createdAt: text().notNull(),
 		updatedAt: text().notNull(),
 	},
