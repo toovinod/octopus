@@ -145,9 +145,9 @@ export const task = sqliteTable(
 		index("taskWorkspace").on(table.workspaceId),
 		index("taskStatus").on(table.status),
 		index("taskParentLookup").on(sql`json_extract(${table.state}, '$.parentId')`, table.id),
-		index("taskActiveSessionLookup")
+		index("taskLiveSessionLookup")
 			.on(sql`json_extract(${table.state}, '$.sessionId')`)
-			.where(sql`${table.status} in ('starting','running','awaitingApproval')`),
+			.where(sql`${table.status} in ('starting','running','awaitingApproval','paused')`),
 	],
 );
 

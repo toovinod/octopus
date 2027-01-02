@@ -150,6 +150,7 @@ export const makeTaskStore = Effect.gen(function* () {
 		messages: readonly string[] = [],
 		command?: Omit<Receipt, "response">,
 		conversationSession?: string,
+		prior?: { changes: readonly Change[]; deliveries: readonly Delivery[] },
 	) {
 		if (!input.prompt.trim() || input.prompt.length > 64000 || !input.model.trim() || input.model.length > 256)
 			return yield* rejectTask("Choose a model and enter a task of up to 64,000 characters.");
@@ -185,8 +186,8 @@ export const makeTaskStore = Effect.gen(function* () {
 			updatedAt: yield* nowIso,
 		};
 		yield* commit(
-			[{ state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
-			[],
+			[...(prior?.changes ?? []), { state, insert: true, kind: state.status, detail: state.prompt.slice(0, 120) }],
+			prior?.deliveries,
 			command ? { ...command, response: state.id } : undefined,
 		);
 		return state;
@@ -399,9 +400,9 @@ export const makeTaskStore = Effect.gen(function* () {
 				.pipe(Effect.map((rows) => rows[0] ?? null)),
 		activeBySession: (sessionId: string) =>
 			read(
-				sql`${task.status} in ('starting','running','awaitingApproval') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,
+				sql`${task.status} in ('starting','running','awaitingApproval','paused') and json_extract(${task.state}, '$.sessionId') = ${sessionId}`,
 			).pipe(Effect.map((rows) => rows[0])),
-		active: read(inArray(task.status, ["starting", "running", "awaitingApproval"])),
+		active: read(inArray(task.status, ["starting", "running", "awaitingApproval", "paused"])),
 		pending: read(inArray(task.status, ["queued", "blocked"])),
 	};
 });

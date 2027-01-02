@@ -13,7 +13,7 @@ A parent link records lineage. Only children delegated by the current lead sessi
 | Create a team                       | [TaskPanel](../../apps/web/components/TaskPanel.tsx) sends a lead and a worker configuration through [TaskRpcs](../../packages/contracts/src/TaskRpcs.ts) | The daemon creates a queued task. The scheduler starts an attempt later.                                                                                                                                                   |
 | Delegate from chat                  | Trusted conversation or instructed coordinator                                                                                                            | Inherit the provider by default. Select a model, effort and role per child. Codex readers can share the current checkout. Research and review can use a snapshot of it. Independent writes use isolated committed sources. |
 | User invokes the `delegate` control | A proposal decoded by [Orchestrator](../../apps/daemon/src/orchestration/Orchestrator.ts)                                                                 | The new task has a parent and its own isolation choice. It lacks the lead-session ownership stamp.                                                                                                                         |
-| User hands off a terminal task      | A target, instructions and optional context selections                                                                                                    | A new related task starts with the source role. There is no native session transfer.                                                                                                                                       |
+| User hands off a task               | A target, instructions and optional context selections                                                                                                    | A new related task starts with the source role. There is no native session transfer.                                                                                                                                       |
 
 Follow [DaemonRpcHandlers](../../apps/daemon/src/rpc/DaemonRpcHandlers.ts) for client entry and [TaskTools](../../apps/daemon/src/agents/TaskTools.ts) for lead entry. The latter rejects unknown fields. `invoke` checks the current lead session and attempt, ownership and permissions. Revalidate those checks after changing delegation or retry. A stale tool registration must never acquire control of a new attempt.
 
@@ -58,6 +58,16 @@ A redirect is accepted only while the task is `starting`, `running` or `awaiting
 - `uncertain` means the send failed without an answer, or the daemon stopped during it. It is never sent again by itself. The user settles it with `resolveDelivery`. If the task completes meanwhile, its result says that the redirect may not have arrived.
 - A redirect never answers an approval, a plan or a question, and never replaces one.
 
+### When a plan limit ends a turn
+
+The chat owns `limitPause`. Reconciliation reads it before deciding whether a failed turn ended the task, including on restart. A waiting or uncertain pause keeps the same attempt, session, files and checkout reservation. Dependents wait. When the chat runs again, the task follows it. Only the chat sends the continuation.
+
+- Each transition to `paused` records one result delivery to the lead in the same transaction. It gives the reset time when known. A paused lead keeps incoming results pending. An idle lead with unfinished helpers stays open.
+- `task_list`, `task_status` and `task_wait` report `resetsAt`, `continueAtReset` and `uncertain` for a paused child. The wait returns immediately. Message stays pending until the chat continues and becomes idle. Redirect needs a working turn. Cancel and handoff clear the pause.
+- For queued work the scheduler checks the provider instance and credential generation. A rejected window with a future reset sets `limitResetsAt` and gives `waitingFor` the kind `limit`. The scheduler wakes on changes or the earliest reset. The stored time survives a restart even when the in-memory windows are gone.
+
+Replay covers task recovery and manual continuation. A live provider reset remains unverified.
+
 ### What a review covers
 
 A review covers one commit, recorded as `startCommit` when the reviewer's checkout is ready.
@@ -97,7 +107,7 @@ Once the review completes, `reviewed` stays set, so a follow-up or a retry canno
 
 ## Handoff and inspection
 
-The handoff control requires a terminal source. Omitting the objective requires explicit instructions when selective context is used. The files option supplies a summary. Choosing a new checkout separately controls which Git state arrives. Copying a separate source worktree requires completed, non-checkpoint work. Context is sliced as text at multiple boundaries. It has no model-aware guarantee that a constraint survives.
+The handoff control accepts a paused or terminal source. For a paused source the cancellation and the new task are committed together, and the old session is stopped. Omitting the objective requires explicit instructions when selective context is used. The files option supplies a summary. Choosing a new checkout separately controls which Git state arrives. Copying a separate source worktree requires completed, non-checkpoint work. Context is sliced as text at multiple boundaries. It has no model-aware guarantee that a constraint survives.
 
 Use `taskDiagnostics` to inspect attempts and grouped dispatch counts. Use `taskOrigin` to relate a historical session to its attempt. [TeamActivity](../../apps/web/components/TeamActivity.tsx) combines a workspace task feed with a short live preview. A fresh subscription or a large journal gap can replace the task list with a snapshot. The recent activity list is bounded. Inspect session history for the actual output.
 

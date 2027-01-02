@@ -3,6 +3,7 @@ import sessionAttachmentBackfill from "./migrations/20261126192017_sessionAttach
 };
 import sessionAttachment from "./migrations/20261126183115_sessionAttachment/migration.sql" with { type: "text" };
 import workspaceFromFork from "./migrations/20261124201152_workspaceFromFork/migration.sql" with { type: "text" };
+import pausedTaskLookup from "./migrations/20270102071026_pausedTaskLookup/migration.sql" with { type: "text" };
 import providerBinding from "./migrations/20261213104702_providerBinding/migration.sql" with { type: "text" };
 import sessionEffort from "./migrations/20261107172147_sessionEffort/migration.sql" with { type: "text" };
 import projectTrust from "./migrations/20261107165335_projectTrust/migration.sql" with { type: "text" };
@@ -38,6 +39,7 @@ const migrationFiles = [
 	{ name: "20261218183421_taskInbox", sql: taskInbox },
 	{ name: "20270101171701_projectKind", sql: projectKind },
 	{ name: "20270102070713_limitPause", sql: limitPause },
+	{ name: "20270102071026_pausedTaskLookup", sql: pausedTaskLookup },
 ] as const;
 
 // Mirrors drizzle's readMigrationFiles so hashes match migrations applied from the folder.
