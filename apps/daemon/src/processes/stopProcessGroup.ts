@@ -8,6 +8,13 @@ export const STOP_GRACE = Duration.seconds(5);
 export const signalProcessGroup = (pgid: number, signal: NodeJS.Signals | 0) =>
 	Effect.try(() => process.kill(-pgid, signal)).pipe(
 		Effect.as(true),
+		// A group disappearing between checks is the expected stop condition. macOS also refuses (EPERM) while a
+		// stopped child waits to be collected, which every ordinary stop can meet, so this is no warning.
+		Effect.tapError(({ cause }) =>
+			Predicate.hasProperty(cause, "code") && cause.code === "ESRCH"
+				? Effect.void
+				: Effect.logDebug("Could not signal a process group", cause),
+		),
 		Effect.orElseSucceed(() => false),
 	);
 

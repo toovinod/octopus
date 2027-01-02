@@ -35,6 +35,13 @@ export const copyIndex = Effect.fn("copyIndex")(function* (worktree: string, to:
 	if (Option.isSome(mtime)) yield* fs.utimes(to, mtime.value, mtime.value);
 });
 
+export const removeTemporaryIndex = (fs: FileSystem.FileSystem, temporary: string) =>
+	fs
+		.remove(temporary, { force: true })
+		.pipe(
+			Effect.catchTag("PlatformError", (cause) => Effect.logWarning("Could not remove a temporary Git index", cause)),
+		);
+
 // Every file git would track, ignored ones left out. It hashes from a copy of the real index, so only
 // files that changed since git last looked are read again.
 const snapshotTree = Effect.fn("snapshotTree")(function* (worktree: string) {
@@ -45,7 +52,7 @@ const snapshotTree = Effect.fn("snapshotTree")(function* (worktree: string) {
 		const env = { GIT_INDEX_FILE: temporary };
 		yield* runGit(worktree, ["add", "--all"], env);
 		return yield* runGit(worktree, ["write-tree"], env);
-	}).pipe(Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))));
+	}).pipe(Effect.ensuring(removeTemporaryIndex(fs, temporary)));
 });
 
 // Each checkpoint keeps old copies of files alive in git, so a session keeps only its latest ones.
@@ -105,7 +112,7 @@ const writeTree = Effect.fnUntraced(function* (worktree: string, tree: string) {
 		for (const path of made) {
 			yield* fs.remove(join(worktree, path), { recursive: true, force: true });
 		}
-	}).pipe(Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))));
+	}).pipe(Effect.ensuring(removeTemporaryIndex(fs, temporary)));
 });
 
 // Puts the files back as the checkpoint has them. A revert that fails partway puts back `before`, the files

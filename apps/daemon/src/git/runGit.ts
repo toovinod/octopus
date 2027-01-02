@@ -38,6 +38,13 @@ export const collectText = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>, maxLen
 // These reach a remote, so they get the longer deadline.
 const NETWORK_COMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
 
+// Fork pushes disable hooks with -c before the subcommand. A later "push" in "stash push" stays local.
+const subcommand = (args: ReadonlyArray<string>) => {
+	let index = 0;
+	while (args[index] === "-c") index += 2;
+	return args[index] ?? "";
+};
+
 // Leading whitespace is kept because `git status --porcelain` lines start with a space. With `maxLength`, stdout
 // past it fails the command, since a patch cut short would read as a whole one.
 const gitCommand = Effect.fnUntraced(
@@ -74,7 +81,7 @@ const gitCommand = Effect.fnUntraced(
 	Effect.scoped,
 	(effect, _cwd, args) =>
 		effect.pipe(
-			withGitDeadline(`git ${args[0] ?? ""}`, NETWORK_COMMANDS.has(args[0] ?? "") ? "network" : "local"),
+			withGitDeadline(`git ${subcommand(args)}`, NETWORK_COMMANDS.has(subcommand(args)) ? "network" : "local"),
 			Effect.catchTag("PlatformError", (cause) => Effect.fail(new GitSpawnError({ args: [...args], cause }))),
 		),
 );
@@ -85,7 +92,7 @@ export const runGit = Effect.fn("runGit")(function* (
 	args: ReadonlyArray<string>,
 	env?: Readonly<Record<string, string>>,
 ) {
-	yield* Effect.annotateCurrentSpan({ subcommand: args[0] });
+	yield* Effect.annotateCurrentSpan({ subcommand: subcommand(args) });
 	return yield* gitCommand(cwd, args, env, Number.POSITIVE_INFINITY).pipe(
 		// Without a cap nothing is ever cut.
 		Effect.catchTag("GitOutputTooLargeError", Effect.die),
@@ -98,6 +105,6 @@ export const runGitCapped = Effect.fn("runGitCapped")(function* (
 	args: ReadonlyArray<string>,
 	maxLength: number,
 ) {
-	yield* Effect.annotateCurrentSpan({ subcommand: args[0] });
+	yield* Effect.annotateCurrentSpan({ subcommand: subcommand(args) });
 	return yield* gitCommand(cwd, args, undefined, maxLength);
 });

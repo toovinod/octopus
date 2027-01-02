@@ -10,12 +10,12 @@ import { ClaudeAdapter, ClaudeAdapterConfig, sessionAllowRules } from "./ClaudeA
 import type { AgentSessionHandle, StartSessionInput } from "../AgentAdapter.ts";
 import { testProcessRegistry } from "../../testing/testProcessRegistry.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { ClaudeRequestSettings, ClaudeQuery } from "./ClaudeQuery.ts";
 import { TurnWatchdogSettings } from "../makeAgentSession.ts";
 import type { AgentEvent } from "@repo/contracts/AgentEvent";
+import { afterAll, describe, expect, test } from "bun:test";
 import { userMessage } from "../../testing/userMessage.ts";
 import { BunServices } from "@effect/platform-bun";
-import { describe, expect, test } from "bun:test";
-import { ClaudeQuery } from "./ClaudeQuery.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -506,6 +506,8 @@ const fakeClaude = `${import.meta.dir}/fixtures/fakeClaude.ts`;
 // Stands in for ~/.claude, so no test reads the real user's settings.
 const claudeConfigDir = mkdtempSync(join(tmpdir(), "octopus-claude-config-"));
 
+afterAll(() => rmSync(claudeConfigDir, { recursive: true, force: true }));
+
 const runWithClaude = <A, E>(
 	program: Effect.Effect<A, E, ClaudeAdapter>,
 	permissions: Array<PermissionResult> = [],
@@ -546,6 +548,35 @@ const takeUntil = (handle: AgentSessionHandle, type: AgentEvent["type"]) =>
 	);
 
 describe("ClaudeAdapter", () => {
+	test("an unresponsive SDK initialization fails the session and stops the CLI", async () => {
+		const executable = join(claudeConfigDir, "stalled-claude");
+		writeFileSync(executable, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 60\n', { mode: 0o700 });
+		const error = await Effect.gen(function* () {
+			const claude = yield* ClaudeAdapter;
+			const handle = yield* claude.startSession({ ...newSession, cwd: claudeConfigDir });
+			return yield* Stream.runDrain(handle.events);
+		}).pipe(
+			Effect.scoped,
+			Effect.provide(
+				ClaudeAdapter.layer.pipe(
+					Layer.provide(ClaudeQuery.layer),
+					Layer.provide(testProcessRegistry),
+					Layer.provide(BunServices.layer),
+				),
+			),
+			Effect.provideService(ClaudeAdapterConfig, { executable }),
+			Effect.provideService(ClaudeRequestSettings, { timeout: Duration.millis(1500) }),
+			Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { CLAUDE_CONFIG_DIR: claudeConfigDir } }))),
+			Effect.timeout("4 seconds"),
+			Effect.flip,
+			Effect.runPromise,
+		);
+		const pid = Number(await Bun.file(`${executable}.pid`).text());
+		expect(pid).toBeGreaterThan(1);
+		expect(() => process.kill(pid, 0)).toThrow();
+		expect(error).toMatchObject({ _tag: "AgentProcessError", cause: { _tag: "TimeoutError" } });
+	});
+
 	test("reports the login from claude auth status", async () => {
 		const status = await runWithClaude(
 			Effect.gen(function* () {
@@ -1297,6 +1328,35 @@ describe("sessionAllowRules", () => {
 			{ name: "/review", description: "Review the branch", argumentHint: null },
 			{ name: "/fix-issue", description: "Fix a GitHub issue", argumentHint: "<number>" },
 		]);
+	});
+
+	test("a chat goes on when Claude never answers with its commands", async () => {
+		const fake = makeFakeQuery([]);
+		const silent = ClaudeQuery.of({
+			start: (params) => ({ ...fake.start(params), supportedCommands: () => new Promise(() => {}) }),
+		});
+		const events = await Effect.gen(function* () {
+			const claude = yield* ClaudeAdapter;
+			const handle = yield* claude.startSession(newSession);
+			expect(yield* Effect.flip(handle.listCommands)).toMatchObject({ _tag: "AgentProcessError" });
+			yield* handle.sendMessage(userMessage("hello"));
+			return yield* takeUntil(handle, "turn.completed");
+		}).pipe(
+			Effect.scoped,
+			Effect.provide(
+				ClaudeAdapter.layer.pipe(
+					Layer.provide(Layer.succeed(ClaudeQuery, silent)),
+					Layer.provide(testProcessRegistry),
+					Layer.provide(BunServices.layer),
+				),
+			),
+			Effect.provideService(ClaudeAdapterConfig, { executable: fakeClaude }),
+			Effect.provideService(ClaudeRequestSettings, { timeout: Duration.millis(100) }),
+			Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { CLAUDE_CONFIG_DIR: claudeConfigDir } }))),
+			Effect.timeout("3 seconds"),
+			Effect.runPromise,
+		);
+		expect(events.at(-1)).toMatchObject({ type: "turn.completed", result: { status: "completed" } });
 	});
 
 	test("sends images as image blocks before the text", async () => {

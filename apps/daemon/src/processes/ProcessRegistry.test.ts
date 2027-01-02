@@ -73,6 +73,35 @@ describe("ProcessRegistry", () => {
 		expect(result).toEqual({ left: [], stillRunning: true });
 	});
 
+	test("keeps a recorded child for the next start when ps does not answer, without stopping it", async () => {
+		const path = process.env.PATH;
+		const result = await runInTempDir((dataDir) =>
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const { shell } = yield* spawnDetachedShell(WITH_GRANDCHILD);
+				yield* killGroupOnExit(shell.pid);
+				const entries = [{ pgid: shell.pid, startedAt: yield* Clock.currentTimeMillis }];
+				const bin = join(dataDir, "bin");
+				yield* fs.makeDirectory(bin);
+				yield* fs.writeFileString(join(bin, "ps"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o700 });
+				process.env.PATH = `${bin}:${path}`;
+				const left = yield* startRegistryOn(dataDir, entries);
+				const stillRunning = yield* processExists(shell.pid);
+				process.env.PATH = path;
+				return { kept: left, entries, stillRunning, leftNext: yield* startRegistryOn(dataDir, left) };
+			}).pipe(
+				Effect.ensuring(
+					Effect.sync(() => {
+						process.env.PATH = path;
+					}),
+				),
+			),
+		);
+		expect(result.kept).toEqual(result.entries);
+		expect(result.stillRunning).toBe(true);
+		expect(result.leftNext).toEqual([]);
+	}, 15_000);
+
 	test("a second daemon on the same data directory refuses to start and leaves the first one's children alone", async () => {
 		const result = await runInTempDir((dataDir) =>
 			Effect.gen(function* () {

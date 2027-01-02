@@ -25,18 +25,30 @@ const RegistryFile = Schema.fromJsonString(RegistryEntries);
 // A process group left by a daemon that died without cleaning up. Its leader is ours when it
 // started when we recorded it. A gone leader is safe too: a process group id cannot be reused
 // while any member of the group is alive, so signalling -pgid only reaches our leftovers.
+// Returns whether to keep the entry for the next start, because nothing could tell whose process it is now.
 const reapEntry = Effect.fn("reapEntry")(function* (entry: { readonly pgid: number; readonly startedAt: number }) {
 	if (yield* processExists(entry.pgid)) {
-		if (!(yield* wasStartedAt(entry.pgid, entry.startedAt))) {
-			return yield* Effect.logWarning("A recorded child's pid now belongs to another process, leaving it alone").pipe(
+		const ours = yield* wasStartedAt(entry.pgid, entry.startedAt).pipe(
+			Effect.catchTag(["PlatformError", "TimeoutError"], (cause) =>
+				Effect.logWarning(
+					"Could not tell whether a recorded child is still ours, checking at the next start",
+					cause,
+				).pipe(Effect.as(null)),
+			),
+		);
+		if (ours === null) return true;
+		if (!ours) {
+			yield* Effect.logWarning("A recorded child's pid now belongs to another process, leaving it alone").pipe(
 				Effect.annotateLogs({ pgid: entry.pgid }),
 			);
+			return false;
 		}
 	}
 	yield* Effect.logWarning("Stopping a child left by a previous daemon").pipe(
 		Effect.annotateLogs({ pgid: entry.pgid }),
 	);
 	yield* stopProcessGroup(entry.pgid);
+	return false;
 });
 
 // Records every child process group in a private file in the data directory, so a daemon that
@@ -60,6 +72,8 @@ export class ProcessRegistry extends Context.Service<
 			// Before reaping: only with the lock held is a recorded child known to be a crashed daemon's.
 			yield* lockDataDirectory(dataDir);
 
+			// Kept out of `groups`, since stopping one at shutdown could hit an unrelated process.
+			let unconfirmed: typeof RegistryEntries.Type = [];
 			if (yield* fs.exists(file)) {
 				const entries = yield* fs.readFileString(file).pipe(
 					Effect.flatMap(Schema.decodeUnknownEffect(RegistryFile)),
@@ -69,7 +83,7 @@ export class ProcessRegistry extends Context.Service<
 						),
 					),
 				);
-				yield* Effect.forEach(entries, reapEntry, { concurrency: "unbounded", discard: true });
+				unconfirmed = yield* Effect.filter(entries, reapEntry, { concurrency: "unbounded" });
 			}
 
 			// Every live group with when it started.
@@ -78,7 +92,7 @@ export class ProcessRegistry extends Context.Service<
 			let written: string | null = null;
 			// Written to a temporary file and renamed, so a crash never leaves half a file.
 			const save = Effect.gen(function* () {
-				const entries = [...groups].map(([pgid, { startedAt }]) => ({ pgid, startedAt }));
+				const entries = [...unconfirmed, ...[...groups].map(([pgid, { startedAt }]) => ({ pgid, startedAt }))];
 				const encoded = yield* Schema.encodeEffect(RegistryFile)(entries);
 				if (encoded === written) return;
 				yield* fs.writeFileString(`${file}.tmp`, encoded, { mode: PRIVATE_FILE_MODE });

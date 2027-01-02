@@ -11,13 +11,16 @@ import { continuesLater } from "@repo/contracts/AgentSession";
 import { holdsForkCode } from "../workspaces/forkBranch.ts";
 import { RequiresGitError } from "@repo/contracts/Project";
 import type { ChildProcessSpawner } from "effect/process";
+import { TaskErrorCode } from "@repo/contracts/TaskRpcs";
 import type { SecureRandom } from "effect/crypto";
 import { runGit } from "../git/runGit.ts";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 
 export class TaskWorktreeError extends Schema.TaggedError<TaskWorktreeError>()("TaskWorktreeError", {
+	code: TaskErrorCode,
 	message: Schema.String,
+	cause: Schema.optionalKey(Schema.Defect()),
 }) {}
 
 type Checkpoint = { readonly sessionId: string; readonly messageId: string };
@@ -27,12 +30,13 @@ type Approval = {
 	readonly reviewed: readonly string[];
 };
 const CHECKOUTS_AT_ONCE = 8;
-const refused = (message: string) => new TaskWorktreeError({ message });
+const refused = (code: TaskErrorCode, message: string, cause?: unknown) =>
+	new TaskWorktreeError({ code, message, ...(cause === undefined ? {} : { cause }) });
 
 const clean = Effect.fn("clean")(function* (path: string) {
 	const status = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
 	if (yield* runGit(path, ["--no-optional-locks", ...status]))
-		return yield* refused("Commit or stash all workspace changes before continuing.");
+		return yield* refused("conflict", "Commit or stash all workspace changes before continuing.");
 	const fs = yield* FileSystem.FileSystem;
 	const markers = [
 		"MERGE_HEAD",
@@ -45,7 +49,7 @@ const clean = Effect.fn("clean")(function* (path: string) {
 	].flatMap((marker) => ["--git-path", marker]);
 	for (const marker of (yield* runGit(path, ["rev-parse", ...markers])).split("\n")) {
 		if (yield* fs.exists(resolve(path, marker)))
-			return yield* refused("Finish the active Git operation before continuing.");
+			return yield* refused("conflict", "Finish the active Git operation before continuing.");
 	}
 });
 
@@ -62,16 +66,17 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 		const inspect = Effect.fn("inspect")(function* (id: string) {
 			const workspace = yield* workspaces.get(id);
 			const project = yield* projects.get(workspace.projectId);
-			if (project.kind === "folder") return yield* refused(new RequiresGitError({}).message);
+			if (project.kind === "folder") return yield* refused("conflict", new RequiresGitError({}).message);
 			if (
 				workspace.status !== "active" ||
 				!project.trusted ||
 				!(yield* isWorktreeOf(project.path, yield* fs.realPath(workspace.path))) ||
 				(yield* holdsForkCode(workspace))
 			)
-				return yield* refused("A trusted, active project workspace is required.");
+				return yield* refused("notAllowed", "A trusted, active project workspace is required.");
 			const branch = yield* runGit(workspace.path, ["branch", "--show-current"]);
-			if (!branch || branch !== workspace.branch) return yield* refused("Workspace branch changed or detached.");
+			if (!branch || branch !== workspace.branch)
+				return yield* refused("stale", "Workspace branch changed or detached.");
 			return {
 				...workspace,
 				repositoryPath: project.path,
@@ -100,7 +105,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					Effect.map((name) => name === ownerRef(workspace.branch)),
 				))
 			)
-				return yield* refused("Choose an Octopus task worktree.");
+				return yield* refused("conflict", "Choose an Octopus task worktree.");
 		});
 		const snapshot = Effect.fn("TaskWorktrees.snapshot")(
 			function* (workspaceId: string, ref: string, include: readonly string[]) {
@@ -108,7 +113,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			},
 			(effect, id) =>
 				lock.starting(id, effect).pipe(
-					Effect.catchTag("SnapshotError", (error) => refused(error.message)),
+					Effect.catchTag("SnapshotError", (error) => refused(error.code, error.message, error)),
 					Effect.provide(services),
 				),
 		);
@@ -125,14 +130,15 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				// Asked again once the checkout's turn comes, as the task may be cancelled while it waits.
 				wanted: Effect.Effect<boolean> = Effect.succeed(true),
 			) {
-				if (!(yield* wanted)) return yield* refused("The task was stopped before its checkout was made.");
+				if (!(yield* wanted)) return yield* refused("stale", "The task was stopped before its checkout was made.");
 				const target = yield* inspect(workspaceId);
 				const source = sourceTaskWorkspaceId === undefined ? target : yield* inspect(sourceTaskWorkspaceId);
 				if (sourceTaskWorkspaceId !== undefined) {
 					if (checkpoint || source.projectId !== target.projectId || source.id === target.id)
-						return yield* refused("Choose a separate task in this project without a checkpoint.");
+						return yield* refused("invalidInput", "Choose a separate task in this project without a checkpoint.");
 					yield* owned(source);
-					if (source.branch.startsWith("checkpoint-")) return yield* refused("A checkpoint cannot be a task base.");
+					if (source.branch.startsWith("checkpoint-"))
+						return yield* refused("conflict", "A checkpoint cannot be a task base.");
 				}
 				const key = createHash("sha256")
 					.update(
@@ -159,11 +165,14 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				const pinned = yield* readRef(marker);
 				const tip = yield* readRef(ref);
 				if (tip && tip !== pinned)
-					return yield* refused("The task branch is already in use or changed. Inspect it before retrying.");
+					return yield* refused(
+						"conflict",
+						"The task branch is already in use or changed. Inspect it before retrying.",
+					);
 				let start = pinned || snapshotCommit || source.head;
 				if (!pinned && checkpoint) {
 					if (![checkpoint.sessionId, checkpoint.messageId].every((part) => /^[a-zA-Z0-9_-]+$/.test(part)))
-						return yield* refused("Invalid checkpoint identifier.");
+						return yield* refused("invalidInput", "Invalid checkpoint identifier.");
 					const ref = checkpointRef(workspaceId, checkpoint.sessionId, checkpoint.messageId);
 					const tree = yield* runGit(source.path, ["show-ref", "--hash", "--verify", ref]);
 					start = yield* runGit(source.path, [
@@ -211,7 +220,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			const source = yield* inspect(sourceId);
 			const target = yield* inspect(targetId);
 			if (source.projectId !== target.projectId || source.branch === target.branch)
-				return yield* refused("Choose distinct branches of the same project.");
+				return yield* refused("invalidInput", "Choose distinct branches of the same project.");
 			const base = yield* runGit(target.path, ["merge-base", source.head, target.head]);
 			return { source, target, base };
 		});
@@ -262,11 +271,11 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 						(s) => continuesLater(s.limitPause) || s.status === "running" || s.status === "awaitingApproval",
 					)
 				)
-					return yield* refused("Wait for active agents before continuing.");
+					return yield* refused("busy", "Wait for active agents before continuing.");
 				if (
 					(yield* workspaces.listScriptRuns(id)).some((run) => run.status === "pending" || run.status === "processing")
 				)
-					return yield* refused("Wait for workspace scripts to finish before continuing.");
+					return yield* refused("busy", "Wait for workspace scripts to finish before continuing.");
 			}
 		});
 		const archive = Effect.fn("TaskWorktrees.archive")(
@@ -275,8 +284,9 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				yield* owned(source);
 				yield* idle(sourceId, targetId);
 				yield* clean(source.path);
-				if (base !== source.head) return yield* refused("Integrate the task before archiving.");
-				if ((yield* inspect(sourceId)).head !== source.head) return yield* refused("Workspace changed during archive.");
+				if (base !== source.head) return yield* refused("conflict", "Integrate the task before archiving.");
+				if ((yield* inspect(sourceId)).head !== source.head)
+					return yield* refused("stale", "Workspace changed during archive.");
 				yield* workspaces.archive(sourceId, { force: false });
 				return `Archived ${source.branch}. Branch retained for restore.`;
 			},
@@ -290,7 +300,10 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 			yield* owned(source);
 			yield* idle(sourceId, targetId);
 			if (source.branch.startsWith("checkpoint-"))
-				return yield* refused("Checkpoint branches are for comparison. Cherry-pick only the changes you want.");
+				return yield* refused(
+					"notAllowed",
+					"Checkpoint branches are for comparison. Cherry-pick only the changes you want.",
+				);
 			yield* clean(source.path);
 			yield* clean(target.path);
 
@@ -303,7 +316,9 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				source.head,
 			]).pipe(
 				Effect.catchTag("GitCommandError", (error) =>
-					Effect.fail(error.exitCode === 1 ? refused("Integration conflicts with the target branch.") : error),
+					Effect.fail(
+						error.exitCode === 1 ? refused("conflict", "Integration conflicts with the target branch.") : error,
+					),
 				),
 			);
 
@@ -312,7 +327,8 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 		const resolutionBase = Effect.fn("TaskWorktrees.resolutionBase")(function* (sourceId: string, targetId: string) {
 			const { source, target } = yield* pair(sourceId, targetId);
 			yield* owned(source);
-			if (source.branch.startsWith("checkpoint-")) return yield* refused("A checkpoint cannot be a task base.");
+			if (source.branch.startsWith("checkpoint-"))
+				return yield* refused("conflict", "A checkpoint cannot be a task base.");
 			yield* idle(sourceId, targetId);
 			yield* clean(source.path);
 			yield* clean(target.path);
@@ -329,7 +345,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					error.exitCode === 1 ? Effect.succeed(true) : Effect.fail(error),
 				),
 			);
-			if (!conflicts) return yield* refused("No merge conflict. Check integration readiness again.");
+			if (!conflicts) return yield* refused("conflict", "No merge conflict. Check integration readiness again.");
 			return target.head;
 		}, Effect.provide(services));
 		const plan = Effect.fn("TaskWorktrees.plan")(
@@ -351,9 +367,10 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 				if (base === source.head) return "Already integrated.";
 				const { expected, reviewed } = approval;
 				if (expected && (expected.source !== source.head || expected.target !== target.head))
-					return yield* refused("The branch changed since you checked. Check again.");
+					return yield* refused("stale", "The branch changed since you checked. Check again.");
 				if (reviewed.length && !reviewed.includes(source.head))
 					return yield* refused(
+						"stale",
 						`The review covers ${reviewed.at(-1)?.slice(0, 7)}. This branch is now at ${source.head.slice(0, 7)}, so the newest changes have not been reviewed.`,
 					);
 				let next = source.head;
@@ -375,7 +392,7 @@ export class TaskWorktrees extends Context.Service<TaskWorktrees>()("octopus/dae
 					]);
 				}
 				if ((yield* inspect(targetId)).head !== target.head || (yield* inspect(sourceId)).head !== source.head)
-					return yield* refused("Workspace changed during integration.");
+					return yield* refused("stale", "Workspace changed during integration.");
 				yield* clean(source.path);
 				yield* clean(target.path);
 				yield* runGit(target.path, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", next]);

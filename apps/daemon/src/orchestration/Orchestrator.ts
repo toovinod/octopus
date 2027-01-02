@@ -22,6 +22,7 @@ import {
 	RcMap,
 	PubSub,
 } from "effect";
+import { makeTaskStore, rejectedReceipt, rejectTask } from "./TaskStore.ts";
 import { AgentKind, continuesLater } from "@repo/contracts/AgentSession";
 import { TaskTools, localTargetFields } from "../agents/TaskTools.ts";
 import { TaskWorktrees, TaskWorktreeError } from "./TaskWorktrees.ts";
@@ -31,7 +32,6 @@ import { recordTaskQueueWait } from "../observability/metrics.ts";
 import type { AgentSession } from "@repo/contracts/AgentSession";
 import type { SessionEvent } from "@repo/contracts/SessionEvent";
 import { SessionService } from "../sessions/SessionService.ts";
-import { makeTaskStore, rejectTask } from "./TaskStore.ts";
 import type { ChildProcessSpawner } from "effect/process";
 import { UsageLimits } from "../sessions/UsageLimits.ts";
 import { nowIso } from "../database/nowIso.ts";
@@ -83,10 +83,23 @@ const resultBody = (task: Task) =>
 	});
 const delegated = (child: Task) =>
 	JSON.stringify({ taskId: child.id, ...(child.notIncluded ? { notIncluded: child.notIncluded } : {}) });
+const failed = "The operation failed. Check the workspace and provider in Octopus.";
 const publicError = (error: unknown) =>
-	error instanceof TaskError || error instanceof TaskWorktreeError
+	error instanceof TaskError
 		? error
-		: rejectTask("The operation failed. Check the workspace and provider in Octopus.");
+		: error instanceof TaskWorktreeError
+			? rejectTask(error.code, error.message)
+			: rejectTask("internal", failed);
+// Logs a failed command once, with its cause, where it becomes the answer. The code also goes on the running span.
+const refuse = (error: unknown) => {
+	const refusal = publicError(error);
+	const { code, retryable } = refusal;
+	return Effect.logWarning("Task command failed", error).pipe(
+		Effect.annotateLogs({ code, retryable }),
+		Effect.andThen(Effect.annotateCurrentSpan({ code, retryable })),
+		Effect.as(refusal),
+	);
+};
 const context = (task: Task) =>
 	[...task.messages, "Previous work and remaining issues:", task.result].join("\n").slice(-16000);
 
@@ -121,12 +134,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				if (existing) return yield* store.get(existing);
 			}
 			const workspace = yield* workspaces.get(input.workspaceId);
-			if (workspace.status !== "active") return yield* rejectTask("Open an active workspace first.");
+			if (workspace.status !== "active") return yield* rejectTask("conflict", "Open an active workspace first.");
 			const messages: string[] = [];
 			if (input.checkpoint) {
 				const { sessionId, messageId } = input.checkpoint;
 				if (!(yield* sessions.list(input.workspaceId)).some((item) => item.id === sessionId))
-					return yield* rejectTask("Choose a chat in this workspace.");
+					return yield* rejectTask("notFound", "Choose a chat in this workspace.");
 				let before: number | null = null;
 				let found = false;
 				let remaining = 12000;
@@ -146,7 +159,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					before = events[0]?.sequence ?? null;
 					if (events.length < 100 || before === null) break;
 				}
-				if (!found) return yield* rejectTask("The source message is no longer available.");
+				if (!found) return yield* rejectTask("notFound", "The source message is no longer available.");
 			}
 			const task = yield* store.create(input, null, messages, command);
 			yield* notify;
@@ -327,17 +340,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			if (deliveries.some((d) => d.status === "dispatching" && d.kind === "launch"))
 				return yield* finish(task, "interrupted", "Unconfirmed dispatch. Inspect session before retrying.");
 			const claimed = deliveries.filter((d) => d.status === "dispatching");
-			if (claimed.length) {
-				// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
-				// Without it the provider may still have received it, so it is reported rather than sent again.
-				const sent = (yield* sessions.history(session.id, null, 200)).flatMap(({ event }) =>
-					event.type === "user.message" ? [event.text] : [],
-				);
-				const arrived = (d: (typeof claimed)[number]) =>
-					d.generation !== null && sent.some((text) => text.includes(`(delivery ${d.generation})`));
+			// A wake claimed before the daemon stopped. Its message in the lead's history proves the session took it.
+			// Without it the provider may still have received it, so it is reported rather than sent again.
+			const lost = restarting ? yield* store.unrecorded(task.id, task.attempt, session.id) : [];
+			if (claimed.length || lost.length) {
 				const ids = (rows: typeof claimed) => rows.map((d) => d.id);
-				yield* store.mark(ids(claimed.filter(arrived)), "sent", ["dispatching"]);
-				const lost = claimed.filter((d) => !arrived(d));
+				yield* store.mark(ids(claimed.filter((d) => !lost.some((row) => row.id === d.id))), "sent", ["dispatching"]);
+				// One that was already marked sent is open again until the steps below settle it.
+				yield* store.mark(ids(lost), "dispatching", ["sent"]);
 				// The last completed turn ran before a lost wake, so its reply must not pass as the answer to it.
 				// Finishing also marks the wake uncertain, in one commit, so a second stop cannot separate the two.
 				if (
@@ -414,8 +424,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								Effect.gen(function* () {
 									const latest = yield* store.get(task.id);
 									if (terminal(latest) || latest.attempt !== task.attempt) return;
-									if (sent._tag === "Failure")
+									if (sent._tag === "Failure") {
+										yield* Effect.logError("Could not deliver a follow-up", sent.failure);
 										return yield* finish(latest, "interrupted", "Could not deliver message. Inspect the session.");
+									}
 									yield* store.mark(ids, "sent", ["dispatching"]);
 									yield* store.save(latest, {}, "delivered", ids.join(","));
 									yield* notify;
@@ -478,7 +490,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			yield* Effect.annotateCurrentSpan({ taskId: task.id, agent: task.agent, attempt: task.attempt });
 			const source = task.sourceTaskId ? yield* store.get(task.sourceTaskId) : undefined;
 			if (source && (!source.executionWorkspaceId || source.status !== "completed"))
-				return yield* rejectTask("Review source unavailable.");
+				return yield* rejectTask("conflict", "Review source unavailable.");
 			const executionWorkspaceId =
 				task.executionWorkspaceId ??
 				(task.isolated
@@ -490,7 +502,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							task.snapshot?.commit,
 							store.get(task.id).pipe(
 								Effect.map((row) => row.status === "starting" && row.attempt === task.attempt),
-								Effect.orElseSucceed(() => true),
+								Effect.catch((error) =>
+									Effect.logWarning("Could not check whether a task still wants its checkout", error).pipe(
+										Effect.as(true),
+									),
+								),
 							),
 						)
 					: task.workspaceId);
@@ -517,7 +533,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				const setup = runs.filter((run) => run.kind === "setup").at(-1);
 				if (!setup || setup.status === "completed") break;
 				if (setup.status === "deadLetter" || setup.status === "failed")
-					return yield* rejectTask("Workspace setup failed. Fix setup before retrying.");
+					return yield* rejectTask("conflict", "Workspace setup failed. Fix setup before retrying.");
 				yield* Effect.sleep("500 millis");
 				const row = yield* store.get(task.id);
 				if (row.status !== "starting" || row.attempt !== task.attempt) return;
@@ -627,7 +643,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				yield* store.queuedAt(task.id).pipe(
 					Effect.flatMap((since) => recordTaskQueueWait(task.agent, Date.parse(claimed.updatedAt) - since)),
 					// A missing measurement is no reason to stop the task.
-					Effect.ignore,
+					Effect.ignore({ log: "Warn", message: "Could not measure a task's queue wait" }),
 				);
 			}
 			yield* launch(claimed, deps).pipe(
@@ -716,30 +732,37 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			sender: string,
 			command?: { id: string; fingerprint: string },
 		) {
-			if (!text.trim() || text.length > 12000) return yield* rejectTask("Message must be 1–12000 characters.");
+			if (!text.trim() || text.length > 12000)
+				return yield* rejectTask("invalidInput", "Message must be 1–12000 characters.");
 			if (!["queued", "running", "paused", "completed"].includes(task.status))
-				return yield* rejectTask("Worker unavailable.");
+				return yield* rejectTask(
+					task.status === "starting" || task.status === "awaitingApproval" ? "busy" : "conflict",
+					"Worker unavailable.",
+				);
 			if (
 				task.status === "completed" &&
 				(yield* store.active).some((row) => !task.sharedRead && row.executionWorkspaceId === task.executionWorkspaceId)
 			)
-				return yield* rejectTask("Worker workspace busy.");
+				return yield* rejectTask("busy", "Worker workspace busy.");
 			if (task.status === "completed") {
 				if (
 					maintenance.has(task.executionWorkspaceId ?? "") ||
 					(yield* workspaces.get(task.workspaceId)).status !== "active"
 				)
-					return yield* rejectTask("Workspace unavailable.");
+					return yield* rejectTask(
+						maintenance.has(task.executionWorkspaceId ?? "") ? "busy" : "conflict",
+						"Workspace unavailable.",
+					);
 				if (
 					!task.sessionId ||
 					!task.executionWorkspaceId ||
 					(yield* workspaces.get(task.executionWorkspaceId)).status !== "active"
 				)
-					return yield* rejectTask("Worker workspace unavailable.");
+					return yield* rejectTask("conflict", "Worker workspace unavailable.");
 				if (
 					!(yield* sessions.list(task.executionWorkspaceId)).some((r) => r.id === task.sessionId && r.status === "idle")
 				)
-					return yield* rejectTask("Worker session unavailable.");
+					return yield* rejectTask("unavailable", "Worker session unavailable.");
 			}
 			const queued = task.status === "queued";
 			yield* store.save(
@@ -773,9 +796,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			sender: string,
 			command?: { id: string; fingerprint: string },
 		) {
-			if (!text.trim() || text.length > 12000) return yield* rejectTask("Message must be 1–12000 characters.");
+			if (!text.trim() || text.length > 12000)
+				return yield* rejectTask("invalidInput", "Message must be 1–12000 characters.");
 			if (!["starting", "running", "awaitingApproval"].includes(task.status))
-				return yield* rejectTask("Only a working task can be redirected. Send it a message instead.");
+				return yield* rejectTask("conflict", "Only a working task can be redirected. Send it a message instead.");
 			const id = yield* store.id;
 			yield* store.save(
 				task,
@@ -830,7 +854,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		// Whether a finished review still covers the work it read. A shared reader saw live files, so never a fixed version.
 		const withCoverage = Effect.fnUntraced(function* (id: string, reply: string) {
 			// A conversation with no tasks yet answers without checking the ID.
-			const review = yield* store.get(id).pipe(Effect.catchTag("TaskError", () => Effect.succeed(null)));
+			const review = yield* store.get(id).pipe(
+				Effect.catchIf(
+					(error) => error._tag === "TaskError" && error.code === "notFound",
+					() => Effect.succeed(null),
+				),
+			);
 			if (review?.role !== "review" || review.status !== "completed") return reply;
 			const source = review.sourceTaskId ? yield* store.get(review.sourceTaskId) : undefined;
 			const fixed = review.snapshot
@@ -842,7 +871,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					: undefined;
 			if (!fixed && !review.sharedRead) return reply;
 			const coverage = fixed
-				? (yield* fixed.pipe(Effect.catch(() => Effect.succeed(false))))
+				? (yield* fixed.pipe(
+						Effect.catch((error) =>
+							Effect.logWarning("Could not compare a review with its work", error).pipe(Effect.as(false)),
+						),
+					))
 					? "current"
 					: "stale"
 				: "live";
@@ -881,11 +914,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		) {
 			const task = yield* store.get(id);
 			yield* Effect.annotateCurrentSpan({ taskId: id, action });
-			if (text.length > 64000) return yield* rejectTask("Message too long.");
+			if (text.length > 64000) return yield* rejectTask("invalidInput", "Message too long.");
 			if (["handoff", "message", "retry"].includes(action)) {
 				for (const workspaceId of new Set([task.workspaceId, task.executionWorkspaceId])) {
 					if (workspaceId && (yield* workspaces.get(workspaceId)).status !== "active")
-						return yield* rejectTask("Restore the archived workspace first.");
+						return yield* rejectTask("conflict", "Restore the archived workspace first.");
 				}
 			}
 			switch (action) {
@@ -905,7 +938,10 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						for (const row of children.get(parent) ?? []) {
 							if (!row.delegatedBySessionId || usersWork.has(parent)) usersWork.add(row.id);
 							if (owner && usersWork.has(row.id) && !terminal(row))
-								return yield* rejectTask(`User-created task ${row.id} is active: ${row.prompt.slice(0, 120)}`);
+								return yield* rejectTask(
+									"notAllowed",
+									`User-created task ${row.id} is active: ${row.prompt.slice(0, 120)}`,
+								);
 							ids.add(row.id);
 						}
 					}
@@ -940,13 +976,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					return "Cancelled.";
 				}
 				case "retry": {
-					if (task.conversation) return yield* rejectTask("Continue in the original conversation.");
+					if (task.conversation) return yield* rejectTask("notAllowed", "Continue in the original conversation.");
 					if (!["failed", "cancelled", "interrupted"].includes(task.status))
-						return yield* rejectTask("Only interrupted, failed or cancelled tasks can retry.");
+						return yield* rejectTask("conflict", "Only interrupted, failed or cancelled tasks can retry.");
 					if (owner && task.status === "cancelled" && task.cancelledBySessionId !== owner)
-						return yield* rejectTask("Only the user can retry this cancelled task.");
+						return yield* rejectTask("notAllowed", "Only the user can retry this cancelled task.");
 					if (task.executionWorkspaceId && maintenance.has(task.executionWorkspaceId))
-						return yield* rejectTask("Workspace operation in progress.");
+						return yield* rejectTask("busy", "Workspace operation in progress.");
 					const response = command?.response ?? "Queued.";
 					yield* stopSession(task);
 					yield* store.save(
@@ -969,9 +1005,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					return response;
 				}
 				case "delegate": {
-					const child = yield* decodeProposal(text);
+					const child = yield* decodeProposal(text).pipe(
+						Effect.mapError((cause) => rejectTask("invalidInput", failed, cause)),
+					);
 					if ((yield* workspaces.get(task.workspaceId)).status !== "active")
-						return yield* rejectTask("Restore the archived workspace first.");
+						return yield* rejectTask("conflict", "Restore the archived workspace first.");
 					const delegated = (yield* store.create(
 						{
 							...child,
@@ -989,18 +1027,21 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				}
 				case "handoff": {
 					if (!terminal(task) && task.status !== "paused")
-						return yield* rejectTask("Stop or finish the current run before handing it off.");
-					const target = yield* decodeTarget(text).pipe(Effect.mapError(() => rejectTask("Invalid handoff options.")));
+						return yield* rejectTask("conflict", "Stop or finish the current run before handing it off.");
+					const target = yield* decodeTarget(text).pipe(
+						Effect.mapError((cause) => rejectTask("invalidInput", "Invalid handoff options.", cause)),
+					);
 					const { agent, model, instructions, include } = target;
 					const isolated = target.workspace === "isolated";
 					const source = task.executionWorkspaceId ?? task.workspaceId;
 					const copy = isolated && source !== task.workspaceId;
 					if (copy && (task.status !== "completed" || task.checkpoint || task.snapshot))
 						return yield* rejectTask(
+							"conflict",
 							"Only completed non-checkpoint worktrees can be copied. Continue in the current workspace.",
 						);
 					if (include && !include.objective && !instructions?.trim())
-						return yield* rejectTask("Enter instructions or include the original objective.");
+						return yield* rejectTask("invalidInput", "Enter instructions or include the original objective.");
 					const children =
 						!include || include.progress || include.findings || include.outstanding
 							? (yield* store.children(id)).slice(-12)
@@ -1074,9 +1115,9 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					return next.id;
 				}
 				case "message": {
-					if (!text.trim()) return yield* rejectTask("Enter a message.");
+					if (!text.trim()) return yield* rejectTask("invalidInput", "Enter a message.");
 					if (task.status === "starting" || task.status === "awaitingApproval")
-						return yield* rejectTask("Wait for startup or resolve the approval first.");
+						return yield* rejectTask("busy", "Wait for startup or resolve the approval first.");
 					if ((task.status === "running" || task.status === "paused") && task.sessionId) {
 						yield* enqueue(task, text, "user", command);
 						return "Queued.";
@@ -1115,7 +1156,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				case "review": {
 					const previous = (yield* reviewsOf(task)).at(-1);
 					if (task.status !== "completed" || !previous)
-						return yield* rejectTask("Choose completed work that was reviewed before.");
+						return yield* rejectTask("conflict", "Choose completed work that was reviewed before.");
 					const next = yield* store.create(
 						{
 							agent: previous.agent,
@@ -1147,7 +1188,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						task.checkpoint ||
 						task.snapshot
 					)
-						return yield* rejectTask("Choose a completed isolated task.");
+						return yield* rejectTask("conflict", "Choose a completed isolated task.");
 					const target = yield* trees.resolutionBase(task.executionWorkspaceId, task.workspaceId);
 					const next = yield* store.create({
 						agent: task.agent,
@@ -1166,13 +1207,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				}
 				case "archive": {
 					if (!terminal(task) || !task.executionWorkspaceId || !task.isolated)
-						return yield* rejectTask("Finish an isolated task before archiving.");
+						return yield* rejectTask("conflict", "Finish an isolated task before archiving.");
 					if (
 						(yield* store.list(task.workspaceId)).some(
 							(row) => !terminal(row) && row.executionWorkspaceId === task.executionWorkspaceId,
 						)
 					)
-						return yield* rejectTask("Workspace in use.");
+						return yield* rejectTask("busy", "Workspace in use.");
 					const result = yield* trees.archive(task.executionWorkspaceId, task.workspaceId);
 					yield* lock.withPermit(
 						Effect.flatMap(store.get(id), (latest) =>
@@ -1184,9 +1225,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 				case "conflicts":
 				case "integrate": {
 					const source = task.executionWorkspaceId;
-					if (!source || source === task.workspaceId) return yield* rejectTask("Requires a separate task worktree.");
+					if (!source || source === task.workspaceId)
+						return yield* rejectTask("conflict", "Requires a separate task worktree.");
 					if (action === "integrate") {
-						if (task.status !== "completed") return yield* rejectTask("Only completed work can be integrated.");
+						if (task.status !== "completed")
+							return yield* rejectTask("conflict", "Only completed work can be integrated.");
 						for (const workspaceId of [source, task.workspaceId]) {
 							if (
 								(yield* sessions.list(workspaceId)).some(
@@ -1194,13 +1237,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 										continuesLater(row.limitPause) || row.status === "running" || row.status === "awaitingApproval",
 								)
 							)
-								return yield* rejectTask("Wait for active agents before integrating.");
+								return yield* rejectTask("busy", "Wait for active agents before integrating.");
 						}
 						const { expected, acceptStaleReview } = text
-							? yield* decodeIntegrate(text).pipe(Effect.mapError(() => rejectTask("Invalid integration options.")))
+							? yield* decodeIntegrate(text).pipe(
+									Effect.mapError((cause) => rejectTask("invalidInput", "Invalid integration options.", cause)),
+								)
 							: {};
 						if (acceptStaleReview && !expected)
-							return yield* rejectTask("Check this branch again before integrating it.");
+							return yield* rejectTask("invalidInput", "Check this branch again before integrating it.");
 						const reviewed = acceptStaleReview ? [] : (yield* reviewsOf(task)).map((row) => row.startCommit);
 						const result = yield* trees.integrate(source, task.workspaceId, { expected, reviewed });
 						yield* lock.withPermit(
@@ -1235,7 +1280,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					);
 				}
 				default:
-					return yield* rejectTask("Unknown action.");
+					return yield* rejectTask("invalidInput", "Unknown action.");
 			}
 		});
 		tools.bindChats((session) => (name, args) => invoke(session, name, args));
@@ -1247,20 +1292,20 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					const id = "attempt" in caller ? caller.sessionId : caller.id;
 					const workspaceId =
 						"attempt" in caller ? (caller.executionWorkspaceId ?? caller.workspaceId) : caller.workspaceId;
-					if (!id) return yield* rejectTask("Inactive session.");
+					if (!id) return yield* rejectTask("stale", "Inactive session.");
 					const session = yield* sessions.findSession(workspaceId, id);
 					if (!session || !["running", "awaitingApproval"].includes(session.status))
-						return yield* rejectTask("Inactive session.");
+						return yield* rejectTask("stale", "Inactive session.");
 					if ("attempt" in caller) {
 						const owner = yield* store.get(caller.id);
 						if (!coordinator(owner) || owner.sessionId !== id || owner.attempt !== caller.attempt || terminal(owner))
-							return yield* rejectTask("Inactive lead.");
+							return yield* rejectTask("stale", "Inactive lead.");
 					}
 					const projectId = (yield* workspaces.get(workspaceId)).projectId;
 
 					const registry = yield* sessions.registry
 						.list({ version: 2, projectId })
-						.pipe(Effect.mapError(() => new TaskError({ message: "Provider registry unavailable." })));
+						.pipe(Effect.mapError((cause) => rejectTask("unavailable", "Provider registry unavailable.", cause)));
 					const agents = yield* sessions.profileAgents(registry);
 					return JSON.stringify(
 						agents.flatMap((a) => {
@@ -1301,7 +1346,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									current.attempt !== caller.attempt ||
 									terminal(current)
 								)
-									return yield* rejectTask("Inactive lead.");
+									return yield* rejectTask("stale", "Inactive lead.");
 							} else {
 								const session = yield* sessions.findSession(caller.workspaceId, caller.id);
 								if (
@@ -1309,20 +1354,22 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									session.agent !== caller.agent ||
 									!["running", "awaitingApproval"].includes(session.status)
 								)
-									return yield* rejectTask("Inactive conversation.");
+									return yield* rejectTask("stale", "Inactive conversation.");
 								const origin = yield* store.origin(session.id);
 								const existing = origin ? yield* store.get(origin.taskId) : undefined;
 								if (existing && (!existing.conversation || existing.sessionId !== session.id))
-									return yield* rejectTask("This task was not instructed to delegate.");
+									return yield* rejectTask("notAllowed", "This task was not instructed to delegate.");
 								if (!existing && name !== "delegate_task")
-									return name === "task_list" || name === "task_status" ? "[]" : yield* rejectTask("Unknown child.");
+									return name === "task_list" || name === "task_status"
+										? "[]"
+										: yield* rejectTask("notFound", "Unknown child.");
 								if (
 									name === "delegate_task" &&
 									(session.mode === "readOnly" || session.mode === "plan") &&
 									input.role !== "research" &&
 									input.role !== "review"
 								)
-									return yield* rejectTask("Read-only sessions cannot authorize edits or coordinators.");
+									return yield* rejectTask("notAllowed", "Read-only sessions cannot authorize edits or coordinators.");
 								current =
 									existing ??
 									(yield* store.create(
@@ -1351,7 +1398,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 										"resumed",
 									);
 							}
-							if (!current.sessionId) return yield* rejectTask("Inactive lead.");
+							if (!current.sessionId) return yield* rejectTask("stale", "Inactive lead.");
 							const lead = { ...current, sessionId: current.sessionId };
 							const rows = yield* owned(current);
 							const command = {
@@ -1363,7 +1410,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								(name === "task_cancel" && input.requestId !== undefined)
 							) {
 								if (!input.requestId?.trim() || input.requestId.length > 160)
-									return yield* rejectTask("Use a unique requestId.");
+									return yield* rejectTask("invalidInput", "Use a unique requestId.");
 								const previous = yield* store.receipt(command.id, command.fingerprint);
 								if (previous !== null && name === "task_redirect") return { deliveryId: previous };
 								if (previous !== null)
@@ -1374,15 +1421,15 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									input.sourceTaskId &&
 									!rows.some((r) => r.id === input.sourceTaskId && r.status === "completed" && r.executionWorkspaceId)
 								)
-									return yield* rejectTask("Choose a completed child as source.");
+									return yield* rejectTask("conflict", "Choose a completed child as source.");
 								const dependsOn = input.dependsOn ?? [];
 								const ownedIds = new Set(rows.map((row) => row.id));
 								if (dependsOn.some((id) => !ownedIds.has(id)))
-									return yield* rejectTask("Choose dependencies in this team.");
+									return yield* rejectTask("notFound", "Choose dependencies in this team.");
 								const agent = input.agent ?? current.team?.agent ?? current.agent;
 								const projectId = (yield* workspaces.get(current.workspaceId)).projectId;
 								if (input.environmentId !== undefined && input.environmentId !== "local")
-									return yield* rejectTask("Remote execution is unavailable.");
+									return yield* rejectTask("invalidInput", "Remote execution is unavailable.");
 								const model =
 									input.model ??
 									(agent === current.team?.agent
@@ -1390,12 +1437,12 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 										: agent === current.agent
 											? current.model
 											: undefined);
-								if (!model) return yield* rejectTask("Choose a model for the destination provider.");
+								if (!model) return yield* rejectTask("invalidInput", "Choose a model for the destination provider.");
 								const sourceSession = yield* sessions.findSession(
 									lead.executionWorkspaceId ?? lead.workspaceId,
 									lead.sessionId,
 								);
-								if (!sourceSession) return yield* rejectTask("Inactive session.");
+								if (!sourceSession) return yield* rejectTask("stale", "Inactive session.");
 								const inherited = agent === current.agent ? sourceSession.providerInstanceId : undefined;
 								const target =
 									input.providerInstanceId === `${agent}:default` ? inherited : (input.providerInstanceId ?? inherited);
@@ -1404,22 +1451,26 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									`${agent}:${agent === current.agent ? sourceSession.authMode : yield* sessions.authModeOf(agent)}`;
 								const registry = yield* sessions.registry
 									.list({ version: 2, projectId })
-									.pipe(Effect.mapError(() => new TaskError({ message: "Provider registry unavailable." })));
+									.pipe(Effect.mapError((cause) => rejectTask("unavailable", "Provider registry unavailable.", cause)));
 								const instance = registry.instances.find((p) => p.agent === agent && p.id === selected);
-								if (!instance?.enabled) return yield* rejectTask("Provider not enabled for this project.");
+								if (!instance?.enabled)
+									return yield* rejectTask("notAllowed", "Provider not enabled for this project.");
 								const { billing } = instance;
 								if (agent !== current.agent && billing === "apiKey" && input.providerInstanceId !== instance.id)
-									return yield* rejectTask("Select the metered provider instance explicitly before delegating.");
+									return yield* rejectTask(
+										"invalidInput",
+										"Select the metered provider instance explicitly before delegating.",
+									);
 								if (
 									input.providerInstanceId !== undefined &&
 									input.providerInstanceId !== instance.id &&
 									input.providerInstanceId !== `${agent}:default`
 								)
-									return yield* rejectTask("Provider instance unavailable.");
+									return yield* rejectTask("notFound", "Provider instance unavailable.");
 								const reader = input.role === "research" || input.role === "review";
 								const mode = reader ? (agent === "codex" ? "readOnly" : "plan") : "ask";
 								if (input.permission !== undefined && input.permission !== mode)
-									return yield* rejectTask("Incompatible role or permission.");
+									return yield* rejectTask("invalidInput", "Incompatible role or permission.");
 								if (
 									(sourceSession.mode === "plan" ||
 										sourceSession.mode === "readOnly" ||
@@ -1428,19 +1479,22 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 										current.role === "review") &&
 									!reader
 								)
-									return yield* rejectTask("A reader cannot grant write access.");
+									return yield* rejectTask("notAllowed", "A reader cannot grant write access.");
 								const fromSnapshot = input.isolation === "snapshot";
 								if (fromSnapshot && !reader)
 									return yield* rejectTask(
+										"invalidInput",
 										"Snapshots are for research and review only. Integrating work built on one would commit the user's unfinished edits. Commit them first or use isolated.",
 									);
 								if (fromSnapshot && input.sourceTaskId)
-									return yield* rejectTask("Use either a snapshot of this checkout or a sourceTaskId.");
-								if (input.include && !fromSnapshot) return yield* rejectTask("include requires isolation snapshot.");
+									return yield* rejectTask("invalidInput", "Use either a snapshot of this checkout or a sourceTaskId.");
+								if (input.include && !fromSnapshot)
+									return yield* rejectTask("invalidInput", "include requires isolation snapshot.");
 								const sharedRead =
 									reader && agent === "codex" && !input.sourceTaskId && !fromSnapshot && input.isolation !== "isolated";
 								if (input.isolation === "shared" && !sharedRead)
 									return yield* rejectTask(
+										"invalidInput",
 										"Shared delegation requires a read-only Codex task without a separate source.",
 									);
 
@@ -1457,7 +1511,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 											ancestor.dependsOn.length === 0 &&
 											dependsOn.length === 0
 										)
-											return yield* rejectTask("Repeating delegation detected.");
+											return yield* rejectTask("notAllowed", "Repeating delegation detected.");
 										ancestor = ancestor.parentId ? yield* store.get(ancestor.parentId) : undefined;
 									}
 								}
@@ -1567,7 +1621,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 							if (name === "task_list" || (!input.taskId && name === "task_status"))
 								return JSON.stringify(yield* Effect.forEach(rows, summary));
 							const child = rows.find((row) => row.id === input.taskId);
-							if (!child) return yield* rejectTask("Unknown child.");
+							if (!child) return yield* rejectTask("notFound", "Unknown child.");
 							if (name === "task_cancel")
 								return yield* control(child.id, "cancel", "", lead.sessionId, input.requestId ? command : undefined);
 							// The same limit as for starting a writer, since a chat can enter plan mode after it delegated one.
@@ -1581,7 +1635,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									lead.sessionId,
 								);
 								if (session?.mode === "readOnly" || session?.mode === "plan")
-									return yield* rejectTask("Read-only sessions cannot authorize edits.");
+									return yield* rejectTask("notAllowed", "Read-only sessions cannot authorize edits.");
 							}
 							if (name === "task_retry") {
 								const failedDependents = rows
@@ -1658,7 +1712,11 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 			}).pipe(
 				Effect.scoped,
 				Effect.provide(services),
-				Effect.catch((error) => Effect.succeed(JSON.stringify({ error: publicError(error).message }))),
+				Effect.catch((error) =>
+					Effect.map(refuse(error), ({ code, message, retryable }) =>
+						JSON.stringify({ error: message, code, retryable }),
+					),
+				),
 			);
 		}
 		for (const previous of yield* store.active) {
@@ -1704,10 +1762,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 		);
 		yield* notify;
 		const guard = <A, E>(effect: Effect.Effect<A, E>) =>
-			effect.pipe(
-				Effect.tapError((error) => Effect.logWarning("Task command failed", error)),
-				Effect.mapError((error) => rejectTask(publicError(error).message)),
-			);
+			effect.pipe(Effect.catch((error) => Effect.flatMap(refuse(error), Effect.fail)));
 		return {
 			create: (input: TaskInput) => guard(lock.withPermit(create(input))),
 			list: (id: string) => guard(store.list(id)),
@@ -1717,7 +1772,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 					Effect.gen(function* () {
 						const task = yield* store.get(id);
 						if (!task.executionWorkspaceId || task.executionWorkspaceId === task.workspaceId)
-							return yield* rejectTask("Requires a separate task worktree.");
+							return yield* rejectTask("conflict", "Requires a separate task worktree.");
 						const now = yield* trees.revisions(task.executionWorkspaceId, task.workspaceId);
 						const reviews = yield* reviewsOf(task);
 						const current = now.clean && reviews.some((row) => row.startCommit === now.source);
@@ -1757,18 +1812,23 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								// A resend waits for the lead's next wake, which a stopped or retried lead never takes.
 								const lead = yield* store.get(row.taskId);
 								if (terminal(lead) || lead.attempt !== row.attempt)
-									return yield* rejectTask("The lead cannot receive a resend. Dismiss it or read the result.");
+									return yield* rejectTask(
+										"conflict",
+										"The lead cannot receive a resend. Dismiss it or read the result.",
+									);
 							}
 							const changed =
 								action === "resend"
 									? yield* store.mark([id], "pending", ["uncertain"], null)
 									: yield* store.mark([id], "dismissed", ["uncertain"]);
-							if (!changed.length) return yield* rejectTask("Only uncertain deliveries can be resolved.");
+							if (!changed.length)
+								return yield* rejectTask(row ? "conflict" : "notFound", "Only uncertain deliveries can be resolved.");
 							yield* notify;
 						}),
 					),
 				),
-			watch: (id: string) => store.watch(id).pipe(Stream.mapError((error) => rejectTask(publicError(error).message))),
+			watch: (id: string) =>
+				store.watch(id).pipe(Stream.catch((error) => Stream.fromEffect(Effect.flatMap(refuse(error), Effect.fail)))),
 			control: (id: string, action: string, text: string, requestId?: string) =>
 				guard(
 					Effect.gen(function* () {
@@ -1783,14 +1843,14 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 									if (prior !== null) return action === "redirect" ? { deliveryId: prior } : { response: prior };
 								}
 								const task = yield* store.get(id);
-								if (text.length > 64000) return yield* rejectTask("Message too long.");
+								if (text.length > 64000) return yield* rejectTask("invalidInput", "Message too long.");
 								if (
 									!external &&
 									action !== "cancel" &&
 									task.executionWorkspaceId &&
 									maintenance.has(task.executionWorkspaceId)
 								)
-									return yield* rejectTask("Workspace operation in progress.");
+									return yield* rejectTask("busy", "Workspace operation in progress.");
 								if (action === "redirect") return { deliveryId: yield* redirect(task, text, "user", command) };
 								if (!external) {
 									const response = yield* control(id, action, text, undefined, command);
@@ -1798,13 +1858,13 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 								}
 								const source = task.executionWorkspaceId;
 								if (!source || source === task.workspaceId)
-									return yield* rejectTask("Requires a separate task worktree.");
+									return yield* rejectTask("conflict", "Requires a separate task worktree.");
 								if (maintenance.has(source) || maintenance.has(task.workspaceId))
-									return yield* rejectTask("Workspace operation in progress.");
+									return yield* rejectTask("busy", "Workspace operation in progress.");
 								if (action === "archive" && !terminal(task))
-									return yield* rejectTask("Finish the task before archiving.");
+									return yield* rejectTask("conflict", "Finish the task before archiving.");
 								if ((action === "resolve" || action === "integrate") && task.status !== "completed")
-									return yield* rejectTask("Only completed work can be integrated.");
+									return yield* rejectTask("conflict", "Only completed work can be integrated.");
 								if (command) yield* store.reserve(task.workspaceId, command.id, command.fingerprint);
 								maintenance.add(source);
 								maintenance.add(task.workspaceId);
@@ -1821,7 +1881,7 @@ export class Orchestrator extends Context.Service<Orchestrator>()("octopus/daemo
 						return yield* control(id, action, text).pipe(
 							Effect.tap((response) => (command ? store.respond(command.id, response) : Effect.void)),
 							Effect.tapError((error) =>
-								command ? store.respond(command.id, `!rejected:${publicError(error).message}`) : Effect.void,
+								command ? store.respond(command.id, rejectedReceipt(publicError(error))) : Effect.void,
 							),
 							Effect.ensuring(
 								Effect.sync(() => {

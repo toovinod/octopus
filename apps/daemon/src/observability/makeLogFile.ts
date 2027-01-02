@@ -85,6 +85,7 @@ export const makeLogFile = Effect.fnUntraced(function* (directory: string, name:
 		Effect.flatMap(flush),
 		Effect.andThen(Deferred.await(closing).pipe(Effect.timeoutOption(WRITE_SPACING))),
 		Effect.forever,
+		// Queue.end signals normal shutdown. flush already reports write errors.
 		Effect.ignore,
 		Effect.forkScoped,
 	);

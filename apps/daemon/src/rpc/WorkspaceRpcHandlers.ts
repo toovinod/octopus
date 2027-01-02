@@ -18,7 +18,13 @@ export const WorkspaceRpcHandlers = WorkspaceRpcs.toLayer(
 		// so the failure is logged only the first time.
 		let busyCheckFailed = false;
 		const countBusyTerminals = Effect.suspend(() =>
-			Effect.forEach(terminals.shellPids(), (pid) => terminalIsBusy(pid), { concurrency: 8 }),
+			Effect.forEach(
+				terminals.shellPids(),
+				(pid) =>
+					// No answer may still be a running command, and quitting must not end one without a warning.
+					terminalIsBusy(pid).pipe(Effect.timeoutOrElse({ duration: "3 seconds", orElse: () => Effect.succeed(true) })),
+				{ concurrency: 8 },
+			),
 		).pipe(
 			Effect.map((busy) => busy.filter(Boolean).length),
 			Effect.catchTag("PlatformError", (cause) => {

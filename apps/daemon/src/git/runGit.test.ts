@@ -41,16 +41,20 @@ describe("git and gh deadlines", () => {
 				const repo = yield* makeTestRepository(join(tempDir, "repo"));
 				// A remote that answers slowly and then hangs up, without touching the network.
 				yield* runGit(repo, ["config", "core.sshCommand", "sh -c 'sleep 0.5' --"]);
-				const push = runGit(repo, ["push", "ssh://octopus.invalid/repo.git", "main"]);
+				const target = ["push", "ssh://octopus.invalid/repo.git", "main"];
+				const push = runGit(repo, target);
+				const forkPush = runGit(repo, ["-c", "core.hooksPath=/dev/null", ...target]);
 				return {
 					withinNetwork: yield* Effect.flip(
 						push.pipe(Effect.provideService(GitTimeoutSettings, deadlines(100, 30_000))),
 					),
+					fork: yield* Effect.flip(forkPush.pipe(Effect.provideService(GitTimeoutSettings, deadlines(30_000, 100)))),
 					pastNetwork: yield* Effect.flip(push.pipe(Effect.provideService(GitTimeoutSettings, deadlines(30_000, 100)))),
 				};
 			}),
 		);
 		expect(result.withinNetwork._tag).toBe("GitCommandError");
+		expect(result.fork).toMatchObject({ _tag: "GitTimeoutError", command: "git push", kind: "network" });
 		expect(result.pastNetwork).toMatchObject({ _tag: "GitTimeoutError", command: "git push", kind: "network" });
 	});
 
